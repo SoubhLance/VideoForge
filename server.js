@@ -7,6 +7,7 @@ const ffmpeg = require('fluent-ffmpeg');
 const aiUpscaler = require('./ai-upscaler');
 const paths = require('./paths');
 const storage = require('./storage');
+const settings = require('./settings');
 const control = require('./job-control');
 const { createGuard } = require('./security');
 const { LABELS, findWorkingEncoders, chooseEncoders, encoderOptions } = require('./encoders');
@@ -64,6 +65,13 @@ let encoderCheck = Promise.resolve([]); // NVENC encoders that work on this PC
 const access = { port: null, token: null }; // set in start()
 app.use(createGuard(access));
 app.use(express.json());
+
+// The page already has the saved theme, so it never starts in the wrong colours
+app.get(['/', '/index.html'], (req, res) => {
+    const page = fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8');
+    res.set('Cache-Control', 'no-store');
+    res.type('html').send(page.replace('data-theme="dark"', `data-theme="${settings.load().theme}"`));
+});
 app.use(express.static(path.join(__dirname, 'public')));
 
 // Multer config
@@ -495,6 +503,19 @@ app.post('/api/set-output-path', (req, res) => {
 // ─── GET /api/output-path (Where exports are saved now) ─────────────
 app.get('/api/output-path', (req, res) => {
     res.json({ path: customOutputDir || OUTPUT_DIR });
+});
+
+// ─── Settings (theme) ───────────────────────────────────────────────
+app.get('/api/settings', (req, res) => {
+    res.json(settings.load());
+});
+
+app.post('/api/settings', (req, res) => {
+    try {
+        res.json(settings.save(req.body));
+    } catch (e) {
+        res.status(400).json({ error: e.message });
+    }
 });
 
 // Helper to discover all available Windows system drives (C:\, D:\, E:\, etc.)

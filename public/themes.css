@@ -1,0 +1,87 @@
+/* The font and the five themes. Page backgrounds are also in settings.js, for the window. */
+@font-face {
+  font-family: 'Hanken Grotesk';
+  src: url('fonts/HankenGrotesk.woff2') format('woff2');
+  font-weight: 100 900;
+}
+
+/* An element with its own data-theme, such as a theme button, shows that theme's colours */
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0c0e;
+  --panel: #16181b;
+  --raised: #222529;
+  --line: #30343a;
+  --text: #eef0f2;
+  --mute: #a2a8b1;
+  --accent: #f9b17a;
+  --on-accent: #24140a;
+  --selected: #4a4f58;
+  --on-selected: #ffffff;
+  --bad: #ff9489;
+  --ok: #8fd0a4;
+}
+
+[data-theme="dusk"] {
+  color-scheme: dark;
+  --bg: #161e2f;
+  --panel: #2d3250;
+  --raised: #424769;
+  --line: #535a83;
+  --text: #ffffff;
+  --mute: #c3c8e4;
+  --accent: #f9b17a;
+  --on-accent: #2b1a0d;
+  --selected: #676f9d;
+  --on-selected: #ffffff;
+  --bad: #ff9fa6;
+  --ok: #a9d9b4;
+}
+
+[data-theme="ocean"] {
+  color-scheme: dark;
+  --bg: #0a1b2e;
+  --panel: #112a46;
+  --raised: #1b3b5a;
+  --line: #34506d;
+  --text: #f2f6fb;
+  --mute: #a9bacb;
+  --accent: #c4d2e1;
+  --on-accent: #0a1b2e;
+  --selected: #557392;
+  --on-selected: #ffffff;
+  --bad: #ffab9c;
+  --ok: #9fd8c0;
+}
+
+[data-theme="forest"] {
+  color-scheme: dark;
+  --bg: #051f20;
+  --panel: #0b2b26;
+  --raised: #163832;
+  --line: #235347;
+  --text: #daf1de;
+  --mute: #9cc0a8;
+  --accent: #8eb69b;
+  --on-accent: #051f20;
+  --selected: #235347;
+  --on-selected: #daf1de;
+  --bad: #f5b18c;
+  --ok: #8eb69b;
+}
+
+[data-theme="arctic"] {
+  color-scheme: light;
+  --bg: #c4d2e1;
+  --panel: #f2f6fb;
+  --raised: #dfe7f0;
+  --line: #c4d2e1;
+  --text: #0a1b2e;
+  --mute: #46607a;
+  --accent: #1b3b5a;
+  --on-accent: #f2f6fb;
+  --selected: #557392;
+  --on-selected: #ffffff;
+  --bad: #a5321f;
+  --ok: #1f7a55;
+}

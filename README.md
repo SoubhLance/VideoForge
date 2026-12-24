@@ -29,8 +29,6 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 <img width="1919" height="953" alt="image" src="https://github.com/user-attachments/assets/beb76d4f-30fd-4996-8301-af9e7cdfd5d4" />
 
 
-**Launch splash screen:**
-
 ---
 
 ## Features
@@ -45,6 +43,8 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 - **Native-style File Browser** — Pick output directories without leaving the app
 - **Encode Queue** — FIFO job queue with real-time progress via Server-Sent Events
 - **One-click Presets** — Web (720p), High Quality (1080p), 4K Master, GIF, Archive, and Audio-only
+- **Five Themes** — Dark (default), Dusk, Ocean, Forest and Arctic. The choice is saved
+- **Works Offline** — The font and all images are part of the app
 - **Keyboard Shortcuts** — `Ctrl+O` Import, `Ctrl+E` Export, `Ctrl+N` Clear workspace
 - **Metadata Probe** — FFprobe integration for codec, resolution, FPS, and bitrate inspection
 
@@ -133,6 +133,7 @@ VideoForge/
 ├── ai-upscaler.js         # Real-ESRGAN integration — GPU check, chunked upscaling, time estimate
 ├── paths.js               # Where exports, uploads and temp files are stored
 ├── storage.js             # Safe cleanup and export naming
+├── settings.js            # Saved choices, such as the theme
 ├── job-control.js         # Tracks and stops running processes
 ├── encoders.js            # NVENC test and encoder choice
 ├── preview.js             # Direct playback or a short preview clip
@@ -144,7 +145,11 @@ VideoForge/
 ├── public/
 │   ├── index.html         # Main UI — desktop shell layout
 │   ├── app.js             # Frontend logic — upload, preview, convert, folder browser
-│   └── styles.css         # Dark theme, modals, animations
+│   ├── styles.css         # Layout, dialogs, animations
+│   ├── themes.css         # Font and the colours of the five themes
+│   ├── themes.js          # Theme buttons
+│   ├── fonts/             # Hanken Grotesk and its license
+│   └── splash/            # Startup screen of the desktop app
 ├── models/                # The Recommended AI model and the Real-ESRGAN licenses
 ├── tools/                 # Real-ESRGAN binary + its own models (auto-installed)
 ├── uploads/                # Copies of imported files in browser mode (auto-cleaned)
@@ -224,6 +229,8 @@ VideoForge uses the fastest tile and thread settings from these tests. It saves 
 | `POST` | `/api/ai-estimate` | Time a few frames and estimate an AI export |
 | `GET` | `/api/output-path` | Get the current output directory |
 | `POST` | `/api/set-output-path` | Set a custom output directory |
+| `GET` | `/api/settings` | Get the saved settings |
+| `POST` | `/api/settings` | Change settings, for example `{"theme":"ocean"}` |
 | `GET` | `/api/browse-dirs` | Browse folders (browser mode only) |
 
 The server only accepts connections from this computer. In the desktop app, every request also needs a token that is created at each start.
@@ -304,4 +311,4 @@ Copyright (c) 2026 Soubhik Sadhu
 
 ## Acknowledgments
 
-Built on [FFmpeg](https://ffmpeg.org/) and [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD 3-Clause). The license notices are in [models/THIRD-PARTY-LICENSES.txt](models/THIRD-PARTY-LICENSES.txt).
+Built on [FFmpeg](https://ffmpeg.org/) and [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD 3-Clause). The license notices are in [models/THIRD-PARTY-LICENSES.txt](models/THIRD-PARTY-LICENSES.txt). The font is [Hanken Grotesk](public/fonts/OFL-LICENSE.txt) (SIL Open Font License).

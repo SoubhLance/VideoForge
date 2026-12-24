@@ -9,6 +9,9 @@ uploads/
 outputs/
 !outputs/.gitkeep
 
+# Saved settings in browser mode
+settings.json
+
 # AI pipeline temp frames
 temp/
 !temp/.gitkeep

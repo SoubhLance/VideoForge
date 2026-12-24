@@ -1,0 +1,29 @@
+@font-face { font-family: 'Hanken Grotesk'; src: url('../fonts/HankenGrotesk.woff2') format('woff2'); font-weight: 100 900; }
+body{margin:0;overflow:hidden;user-select:none}
+@keyframes focus{0%{clip-path:inset(0 0 0 0)}22%{clip-path:inset(0 90px 0 0)}38%{clip-path:inset(0 170px 0 0)}66%{clip-path:inset(0 430px 0 0)}100%{clip-path:inset(0 556px 0 0)}}
+@keyframes push{from{transform:scale(1.07)}to{transform:none}}
+@keyframes lit{from{color:#767d89}to{color:#fff}}
+@keyframes ready{from{opacity:0}to{opacity:1}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}
+.s1 { position: relative; width: 960px; height: 600px; overflow: hidden; border-radius: 18px; background: #0b0c0f; font-family: 'Hanken Grotesk', 'Segoe UI', sans-serif; }
+.s2 { position: absolute; inset: 0; }
+.s3 { position: absolute; inset: 0; animation: push 3.8s cubic-bezier(.2,.6,.3,1) both; }
+.s4 { position: absolute; inset: 0; width: 960px; height: 600px; object-fit: cover; }
+.s5 { position: absolute; inset: 0; width: 960px; height: 600px; object-fit: cover; animation: ready .55s linear 0.15s both; }
+.s6 { position: absolute; inset: 0; width: 960px; height: 600px; object-fit: cover; animation: ready .55s linear 0.60s both; }
+.s7 { position: absolute; inset: 0; width: 960px; height: 600px; object-fit: cover; animation: ready .55s linear 1.05s both; }
+.s8 { position: absolute; inset: 0; width: 960px; height: 600px; object-fit: cover; animation: ready .55s linear 1.50s both; }
+.s9 { position: absolute; inset: 0; width: 960px; height: 600px; object-fit: cover; animation: ready .55s linear 1.95s both; }
+.s10 { position: absolute; inset: 0; width: 960px; height: 600px; object-fit: cover; animation: ready .55s linear 2.40s both; }
+.s11 { position: absolute; inset: 0; background: radial-gradient(ellipse 330px 170px at 490px 346px, rgba(9,13,26,.62), rgba(9,13,26,0)); }
+.s12 { position: absolute; left: 404px; top: 300px; font-size: 76px; line-height: 88px; font-weight: 750; letter-spacing: -.03em; color: #ffbd8a; }
+.s13 { position: absolute; right: 100%; }
+.s14 { position: absolute; inset: 0; clip-path: inset(0 556px 0 0); animation: focus 2.9s cubic-bezier(.45,0,.25,1) .2s both; }
+.s15 { position: absolute; inset: 0; background: rgba(10,11,14,.74); }
+.s16 { margin: 0; position: absolute; left: 404px; top: 300px; font-size: 76px; line-height: 88px; font-weight: 750; letter-spacing: -.03em; color: #fff; }
+.s17 { position: absolute; left: 44px; top: 44px; }
+.s18 { margin: 0; position: absolute; left: 221px; top: 396px; display: flex; gap: 10px; font-size: 15px; line-height: 22px; font-weight: 550; color: #fff; }
+.s19 { animation: lit .5s linear .4s both; }
+.s20 { animation: lit .5s linear 1.3s both; }
+.s21 { animation: lit .5s linear 2.3s both; }
+.s22 { position: absolute; left: 44px; bottom: 40px; font-size: 14px; line-height: 20px; color: #b9bfc9; }

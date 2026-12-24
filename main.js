@@ -1,8 +1,9 @@
-const { app, BrowserWindow, dialog, ipcMain, session, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, nativeTheme, session, shell } = require('electron');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const paths = require('./paths');
+const settings = require('./settings');
 const { TOKEN_HEADER } = require('./security');
 
 // Exports go to the user's Videos folder. Uploads and temp files stay in app data.
@@ -30,8 +31,10 @@ const libraryFile = path.join(app.getPath('userData'), 'library.json');
 
 let serverModule = null;
 let appUrl = null;       // set when the server is ready
-let splashDone = false;  // the startup video ended or was skipped
+let splashDone = false;  // the splash played to the end or was skipped
+let splashWindow = null;
 let mainWindow = null;
+let appPainted = false;  // the app can be shown without a flash
 let quitting = false;    // asking the user, or stopping jobs
 let readyToQuit = false; // everything is stopped
 
@@ -48,8 +51,9 @@ async function startServer() {
 
 async function startApp() {
     registerIpc();
-    createWindow(); // shows the splash while everything else starts
-    await new Promise(resolve => setImmediate(resolve));
+    applyTheme(settings.load());
+    settings.onChange(applyTheme);
+    await showSplash(); // everything else starts behind it
 
     try {
         const server = await startServer();
@@ -59,7 +63,7 @@ async function startApp() {
             callback({ requestHeaders: { ...details.requestHeaders, [TOKEN_HEADER]: token } });
         });
         appUrl = url;
-        openApp();
+        createWindow(); // stays hidden until the splash is done
     } catch (err) {
         console.error(err);
         dialog.showErrorBox('VideoForge could not start', err.message);
@@ -68,17 +72,69 @@ async function startApp() {
     }
 }
 
-/** Leave the splash once it is done and the server is ready. */
-function openApp() {
-    if (appUrl && splashDone && mainWindow) mainWindow.loadURL(appUrl);
+/** Resolves when the splash is on screen. */
+function showSplash() {
+    splashWindow = new BrowserWindow({
+        width: 960,
+        height: 600,
+        useContentSize: true,
+        center: true,
+        frame: false,
+        transparent: true, // for the round corners
+        resizable: false,
+        maximizable: false,
+        fullscreenable: false,
+        show: false,
+        title: 'VideoForge',
+        icon: path.join(__dirname, 'build', 'icon.ico'),
+        webPreferences: {
+            preload: path.join(__dirname, 'preload.js'),
+            nodeIntegration: false,
+            contextIsolation: true
+        }
+    });
+    splashWindow.on('close', (event) => {
+        if (readyToQuit) return;
+        event.preventDefault();
+        quitApp();
+    });
+    splashWindow.on('closed', () => { splashWindow = null; });
+    setTimeout(endSplash, 10000); // in case the splash page does not work
+
+    return new Promise((resolve) => {
+        splashWindow.once('ready-to-show', () => {
+            splashWindow.show();
+            resolve();
+        });
+        splashWindow.loadFile(path.join(__dirname, 'public', 'splash', 'splash.html'), { query: { version: app.getVersion() } })
+            .catch((err) => {
+                console.error(err);
+                resolve();
+            });
+    });
+}
+
+function endSplash() {
+    if (splashDone) return;
+    splashDone = true;
+    showApp();
+}
+
+/** Swap the splash for the app, once the splash is done and the app is painted. */
+function showApp() {
+    if (!splashDone || !appPainted) return;
+    mainWindow.show();
+    splashWindow?.destroy();
+}
+
+/** Title bar, system dialogs and window background follow the theme. */
+function applyTheme({ theme }) {
+    nativeTheme.themeSource = theme === 'arctic' ? 'light' : 'dark';
+    mainWindow?.setBackgroundColor(settings.THEMES[theme]);
 }
 
 function registerIpc() {
-    ipcMain.on('splash-done', () => {
-        if (splashDone) return;
-        splashDone = true;
-        openApp();
-    });
+    ipcMain.on('splash-done', endSplash);
 
     // The rest is only for the app page
     const handle = (name, action) => ipcMain.handle(name, (event, value) => {
@@ -114,6 +170,7 @@ function registerIpc() {
 }
 
 function createWindow() {
+    appPainted = false;
     mainWindow = new BrowserWindow({
         width: 1280,
         height: 850,
@@ -122,7 +179,8 @@ function createWindow() {
         title: 'VideoForge — Video Converter & Upscaler',
         icon: path.join(__dirname, 'build', 'icon.ico'),
         autoHideMenuBar: true,
-        backgroundColor: '#0b0b0b',
+        backgroundColor: settings.THEMES[settings.load().theme],
+        show: false,
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),
             nodeIntegration: false,
@@ -134,9 +192,11 @@ function createWindow() {
     // Remove the extra native Electron top navbar (VideoForge has its own HTML UI navbar)
     mainWindow.setMenu(null);
 
-    // The splash is a local file, so it does not need the server
-    if (splashDone && appUrl) openApp();
-    else mainWindow.loadFile(path.join(__dirname, 'public', 'splash.html'));
+    mainWindow.once('ready-to-show', () => {
+        appPainted = true;
+        showApp();
+    });
+    mainWindow.loadURL(appUrl);
 
     // Open external links in system browser, and never leave the app page
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -193,9 +253,10 @@ if (!app.requestSingleInstanceLock()) {
     app.quit();
 } else {
     app.on('second-instance', () => {
-        if (!mainWindow) return;
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.focus();
+        const window = splashWindow || mainWindow;
+        if (!window) return;
+        if (window.isMinimized()) window.restore();
+        window.focus();
     });
 
     app.on('ready', startApp);
@@ -211,6 +272,6 @@ if (!app.requestSingleInstanceLock()) {
     });
 
     app.on('activate', () => {
-        if (mainWindow === null && app.isReady()) createWindow();
+        if (mainWindow === null && appUrl) createWindow();
     });
 }

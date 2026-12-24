@@ -1,7 +1,7 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('videoforge', {
-    /** The startup video ended or was skipped. */
+    /** The splash played to the end or was skipped. */
     splashDone: () => ipcRenderer.send('splash-done'),
 
     /** Opens the system folder dialog. Resolves to a path, or null if closed. */

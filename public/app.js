@@ -414,7 +414,7 @@ function showMonitorMessage(title, text) {
     Object.assign(monitorOverlay.style, { display: 'flex', flexDirection: 'column', gap: '8px', padding: '20px', textAlign: 'center' });
     monitorOverlay.innerHTML = `
         <div style="font-size: 28px; margin-bottom: 2px;">🎬</div>
-        <div style="font-size: 14px; font-weight: 700; color: #f39c12;">${escapeHtml(title)}</div>
+        <div style="font-size: 14px; font-weight: 700; color: var(--text);">${escapeHtml(title)}</div>
         <div style="font-size: 12px; color: var(--text-secondary); max-width: 520px; line-height: 1.5;">${escapeHtml(text)}</div>
     `;
 }
@@ -619,7 +619,7 @@ function renderProbeInfo(info) {
     html += '</div>';
 
     if (info.preview === 'clip') {
-        html += `<div style="margin-top: 12px; background: rgba(243, 156, 18, 0.12); border: 1px solid rgba(243, 156, 18, 0.35); border-radius: var(--radius); padding: 10px 14px; font-size: 12px; color: var(--text-primary); line-height: 1.4;">
+        html += `<div style="margin-top: 12px; background: var(--raised); border-radius: var(--radius); padding: 10px 14px; font-size: 12px; color: var(--text-primary); line-height: 1.4;">
             <strong>💡 Short preview:</strong> The player cannot open this format, so the monitor shows the first ${Number(info.clipSeconds)} seconds. Exports always use the whole file.
         </div>`;
     }
@@ -1032,12 +1032,12 @@ function openAboutModal() {
     closeActiveModal();
 
     const modal = document.createElement('div');
-    modal.className = 'vf-modal-overlay vf-glass-overlay';
+    modal.className = 'vf-modal-overlay';
     modal.id = 'vfActiveModal';
 
     modal.innerHTML = `
-        <div class="vf-modal vf-modal-md vf-modal-glass">
-            <div class="vf-modal-header" style="background: rgba(0, 0, 0, 0.3); border-bottom: 1px solid rgba(255, 255, 255, 0.1);">
+        <div class="vf-modal vf-modal-md">
+            <div class="vf-modal-header">
                 <div class="vf-modal-title">✨ About VideoForge Workstation</div>
                 <button class="vf-modal-close" type="button">✕</button>
             </div>
@@ -1045,7 +1045,7 @@ function openAboutModal() {
                 <img src="logo.png" alt="VideoForge Logo" class="vf-about-logo">
                 <h3 style="font-size: 22px; font-weight: 800; color: var(--text-primary); margin-bottom: 4px; letter-spacing: -0.02em;">
                     VideoForge 
-                    <span style="font-size: 11px; font-family: var(--font-mono); background: rgba(243, 156, 18, 0.2); color: #f39c12; border: 1px solid rgba(243, 156, 18, 0.4); border-radius: 12px; padding: 3px 10px; font-weight: 700; vertical-align: middle; margin-left: 6px;">v1.0.0 (Build 2026.1)</span>
+                    <span style="font-size: 12px; font-family: var(--font-mono); background: var(--raised); color: var(--mute); border-radius: 12px; padding: 3px 10px; font-weight: 700; vertical-align: middle; margin-left: 6px;">v1.0.0 (Build 2026.1)</span>
                 </h3>
                 <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 20px;">Next-Generation Video Transcoding & AI Super-Resolution Workstation</p>
 
@@ -1062,13 +1062,13 @@ function openAboutModal() {
                 </div>
 
                 <div style="display: flex; align-items: center; justify-content: center; gap: 12px;">
-                    <a href="https://github.com/SoubhLance/VideoForge" target="_blank" rel="noopener noreferrer" class="vf-btn vf-btn-primary" style="display: inline-flex; align-items: center; gap: 8px; text-decoration: none; padding: 10px 22px; font-size: 13px; font-weight: 600; border-radius: 6px; box-shadow: 0 4px 14px rgba(243, 156, 18, 0.3);">
+                    <a href="https://github.com/SoubhLance/VideoForge" target="_blank" rel="noopener noreferrer" class="vf-btn vf-btn-primary" style="display: inline-flex; align-items: center; gap: 8px; text-decoration: none; padding: 10px 22px; font-size: 13px; font-weight: 600; border-radius: 6px;">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/></svg>
                         GitHub: SoubhLance/VideoForge
                     </a>
                 </div>
             </div>
-            <div class="vf-modal-footer" style="background: rgba(0, 0, 0, 0.3); border-top: 1px solid rgba(255, 255, 255, 0.1);">
+            <div class="vf-modal-footer">
                 <button class="vf-btn vf-btn-secondary vf-modal-cancel" type="button">Close</button>
             </div>
         </div>
@@ -1362,7 +1362,7 @@ function openHistoryModal() {
                 </div>
             </div>
             <div class="vf-modal-footer">
-                <button class="vf-btn vf-btn-danger" id="vfPurgeCacheBtn" type="button" style="background: var(--warning); border-color: var(--warning); color: #000; font-weight: 600;">🧹 Clear Cache & Free Space</button>
+                <button class="vf-btn vf-btn-danger" id="vfPurgeCacheBtn" type="button">🧹 Clear Cache & Free Space</button>
                 ${history.length > 0 ? `<button class="vf-btn vf-btn-danger" id="vfClearHistBtn" type="button">Clear History</button>` : ''}
                 <button class="vf-btn vf-btn-secondary vf-modal-cancel" type="button">Close</button>
             </div>
@@ -1529,7 +1529,7 @@ function openSettingsModal() {
                             <span>AI Upscaling:</span>
                             <span class="status-tag status-off">${aiData?.checking ? 'Checking GPU…' : aiData?.installed ? 'No GPU' : 'AI not installed'}</span>
                         </div>
-                        <div style="margin-top: 10px; padding: 8px 12px; background: rgba(243, 156, 18, 0.15); border: 1px solid #f39c12; border-radius: 4px; color: #f39c12; font-size: 11px;">
+                        <div style="margin-top: 10px; padding: 8px 12px; background: var(--raised); border-radius: 8px; color: var(--text); font-size: 12px;">
                             ⚠️ ${escapeHtml(aiData?.checking ? 'The first check can take a while.' : aiData?.warning || 'Could not check if AI is installed.')} Normal exports still work.
                         </div>
                         <button class="path-browse-btn" id="settingAiCheckBtn" type="button" style="margin-top: 8px;">Check again</button>

@@ -10,8 +10,8 @@ const TOKEN_HEADER = 'x-videoforge-token';
 const CONTENT_POLICY = [
     "default-src 'none'",
     "script-src 'self'",
-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-    'font-src https://fonts.gstatic.com',
+    "style-src 'self' 'unsafe-inline'",
+    "font-src 'self'",
     "img-src 'self' data:",
     "media-src 'self' blob:",
     "connect-src 'self'",

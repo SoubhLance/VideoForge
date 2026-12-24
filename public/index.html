@@ -1,16 +1,14 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>VideoForge — Professional Video Processing</title>
     <meta name="description" content="Professional video conversion and AI upscaling workstation. Powered by FFmpeg and Real-ESRGAN.">
-    <!-- Google Fonts: Inter for UI, JetBrains Mono for metadata/console -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="preload" href="fonts/HankenGrotesk.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="icon" type="image/x-icon" href="favicon.ico">
+    <link rel="stylesheet" href="themes.css">
     <link rel="stylesheet" href="styles.css">
 </head>
 
@@ -36,6 +34,13 @@
             <div class="title-right">
                 <span class="nav-badge engine-badge" id="engineBadge">FFMPEG</span>
                 <span class="nav-badge ai-badge" id="aiBadge">Checking GPU…</span>
+                <div class="theme-picker" role="group" aria-label="Theme">
+                    <button class="theme-btn" type="button" value="dark" aria-label="Dark theme" title="Dark theme"><span class="theme-swatch" data-theme="dark"></span></button>
+                    <button class="theme-btn" type="button" value="dusk" aria-label="Dusk theme" title="Dusk theme"><span class="theme-swatch" data-theme="dusk"></span></button>
+                    <button class="theme-btn" type="button" value="ocean" aria-label="Ocean theme" title="Ocean theme"><span class="theme-swatch" data-theme="ocean"></span></button>
+                    <button class="theme-btn" type="button" value="forest" aria-label="Forest theme" title="Forest theme"><span class="theme-swatch" data-theme="forest"></span></button>
+                    <button class="theme-btn" type="button" value="arctic" aria-label="Arctic theme" title="Arctic theme"><span class="theme-swatch" data-theme="arctic"></span></button>
+                </div>
             </div>
         </header>
 
@@ -255,7 +260,7 @@
                     <div class="upscale-row" id="upscaleRow">
                         <div class="upscale-left">
                             <span class="custom-checkbox"></span>
-                            <span class="panel-title-text" style="margin: 0; font-size: 11px;">NEURAL SUPER-RESOLUTION</span>
+                            <span class="panel-title-text" style="margin: 0; font-size: 12px;">NEURAL SUPER-RESOLUTION</span>
                         </div>
                         <div class="toggle" id="toggleEl" style="display:none;"></div> <!-- hidden dummy to prevent app.js toggleEl error -->
                     </div>
@@ -380,6 +385,7 @@
 
     <!-- Application Controller -->
     <script src="app.js"></script>
+    <script src="themes.js"></script>
 </body>
 
 </html>
