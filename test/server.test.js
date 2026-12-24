@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
+const paths = require('../paths');
 const { startServer, probe, isRunning } = require('./helpers');
 const { createGuard } = require('../security');
 
@@ -191,6 +192,8 @@ test('an AI failure is an error, not a plain resize', async () => {
 });
 
 test('without AI models, AI exports are refused and Denoise still works', async () => {
+    const { modelDirs } = paths;
+    paths.modelDirs = () => []; // the bundled model
     fs.renameSync(toolFile('models'), toolFile('hidden'));
     try {
         await server.api('/api/ai-check', {});
@@ -205,6 +208,7 @@ test('without AI models, AI exports are refused and Denoise still works', async 
         await server.convert(id, { upscale: true, upscaleMode: 'denoise', outputName: 'denoised' });
         assert.equal((await server.waitFor(id, ['done', 'error'])).status, 'done');
     } finally {
+        paths.modelDirs = modelDirs;
         fs.renameSync(toolFile('hidden'), toolFile('models'));
         await server.api('/api/ai-check', {});
         await server.ready();

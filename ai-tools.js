@@ -7,7 +7,7 @@ const path = require('path');
 
 const EXE_NAME = process.platform === 'win32' ? 'realesrgan-ncnn-vulkan.exe' : 'realesrgan-ncnn-vulkan';
 
-// Models used by ai-upscaler.js
+// Models that come with the program. realesr-general-x4v3 is in our own models folder.
 const REQUIRED_MODELS = ['realesr-animevideov3-x2', 'realesr-animevideov3-x4', 'realesrgan-x4plus'];
 
 // The 20220424 zips include the models. The separate v0.2.0 release does not.
@@ -33,4 +33,10 @@ function missingModels(toolsDir) {
         .filter(file => !isFilled(path.join(toolsDir, 'models', file)));
 }
 
-module.exports = { EXE_NAME, DOWNLOADS, isFilled, missingModels };
+/** The first folder that has the .param and .bin file of every named model, or null. */
+function findModelDir(names, dirs) {
+    const files = names.flatMap(name => [`${name}.param`, `${name}.bin`]);
+    return dirs.find(dir => files.every(file => isFilled(path.join(dir, file)))) || null;
+}
+
+module.exports = { EXE_NAME, DOWNLOADS, isFilled, missingModels, findModelDir };

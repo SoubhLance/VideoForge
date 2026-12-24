@@ -50,6 +50,10 @@
     ],
     "extraResources": [
       {
+        "from": "models",
+        "to": "models"
+      },
+      {
         "from": "tools",
         "to": "tools",
         "filter": [

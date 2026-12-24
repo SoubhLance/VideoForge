@@ -24,6 +24,13 @@ const paths = {
             path.join(__dirname, 'tools'), // project folder
         ].filter(Boolean);
     },
+    /** Folders that may hold the bundled AI model. */
+    modelDirs() {
+        return [
+            process.resourcesPath && path.join(process.resourcesPath, 'models'), // packaged app
+            path.join(__dirname, 'models'), // project folder
+        ].filter(Boolean);
+    },
     configure({ exportDir, workDir }) {
         paths.exportDir = exportDir;
         paths.uploadDir = path.join(workDir, 'uploads');

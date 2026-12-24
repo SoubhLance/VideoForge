@@ -10,24 +10,51 @@
  */
 const { spawn } = require('child_process');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const ffmpeg = require('fluent-ffmpeg');
 const control = require('./job-control');
 const paths = require('./paths');
-const { EXE_NAME, missingModels } = require('./ai-tools');
+const { EXE_NAME, findModelDir } = require('./ai-tools');
 const { LABELS, chooseEncoders, encoderOptions, testEncoder } = require('./encoders');
 
 const TEMP_DIR = paths.tempDir;
 const ATTEMPTS = 3;                // per frame
 const CHUNK_PIXELS = 600e6;        // enlarged pixels per chunk, roughly 0.2 to 1 GB of PNG
 const MAX_CHUNK_FRAMES = 240;
+const MAX_JUMP_SECONDS = 60;       // over unreadable parts of the source
 const limits = { gpuCheckMs: 60000, sampleMs: 15000 }; // changed by the tests
 
+/**
+ * tile and threads (load, GPU, save) are the fastest ones measured on an RTX 4060
+ * Laptop with 288p to 1080p input. Light models mostly wait for PNG saving.
+ */
 const MODELS = {
-    // x4plus only gives correct pictures at 4x, so 2x is made by shrinking the 4x result
-    real: { name: 'realesrgan-x4plus', modelScale: () => 4 },
-    fast: { name: 'realesr-animevideov3', modelScale: scale => scale },
+    recommended: {
+        files: ['realesr-general-x4v3'], name: 'realesr-general-x4v3',
+        modelScale: () => 4, tile: 400, threads: [2, 2, 12],
+    },
+    animation: {
+        files: ['realesr-animevideov3-x2', 'realesr-animevideov3-x4'], name: 'realesr-animevideov3',
+        modelScale: scale => scale, tile: 400, threads: [4, 4, 8],
+    },
+    best: {
+        files: ['realesrgan-x4plus'], name: 'realesrgan-x4plus',
+        modelScale: () => 4, tile: 0, threads: [1, 2, 2], // tile 0: chosen by the program
+    },
 };
+// These two models only exist for 4x, so 2x is made by shrinking the 4x result.
+
+// Used one after the other when the GPU runs out of memory or fails
+const LOWER_SETTINGS = [{ tile: 0, threads: [1, 2, 2] }, { tile: 100, threads: [1, 1, 1] }];
+
+/** Tile and thread options. level 0 is the fastest, and uses fewer save threads if RAM is short. */
+function upscalerSettings(model, level, outputPixels, freeRam = os.freemem(), cores = os.cpus().length) {
+    const { tile, threads: [load, gpu, save] } = level === 0 ? model : LOWER_SETTINGS[Math.min(level, LOWER_SETTINGS.length) - 1];
+    // Every save thread holds one uncompressed frame, and up to 8 more wait in line
+    const framesInRam = Math.floor(freeRam * 0.6 / (outputPixels * 3)) - 8;
+    return { tile, threads: [load, gpu, Math.max(1, Math.min(save, cores, framesInRam))].join(':') };
+}
 
 // ─── Processes ──────────────────────────────────────────────────────
 /** Start a program that is stopped by cancel and quit. done never rejects. */
@@ -117,17 +144,16 @@ function findExe(dir) {
 
 async function checkAIAvailability() {
     const exePath = paths.toolDirs().map(findExe).find(Boolean) || null;
-    const missing = exePath ? missingModels(path.dirname(exePath)) : [];
-    if (!exePath || missing.length > 0) {
-        return {
-            available: false, installed: false, path: null, gpu: null, gpus: [],
-            warning: exePath
-                ? `AI not installed: model files are missing (${missing.join(', ')}).`
-                : 'AI not installed: Real-ESRGAN was not found.',
-        };
-    }
+    const notInstalled = { available: false, installed: false, path: null, gpu: null, gpus: [], models: {} };
+    if (!exePath) return { ...notInstalled, warning: 'AI not installed: Real-ESRGAN was not found.' };
+
+    // Folder of each model, or null if a file is missing
+    const dirs = [...paths.modelDirs(), path.join(path.dirname(exePath), 'models')];
+    const models = Object.fromEntries(Object.entries(MODELS).map(([key, { files }]) => [key, findModelDir(files, dirs)]));
+    if (!Object.values(models).some(Boolean)) return { ...notInstalled, warning: 'AI not installed: the model files are missing.' };
+
     const result = await detectGpu(exePath).catch(err => ({ gpu: null, gpus: [], warning: `No GPU for AI: ${err.message}` }));
-    return { available: Boolean(result.gpu), installed: true, path: exePath, ...result };
+    return { available: Boolean(result.gpu), installed: true, path: exePath, models, ...result };
 }
 
 // ─── What is in the source ──────────────────────────────────────────
@@ -164,6 +190,8 @@ function describeSource(metadata) {
     const duration = Number(metadata.format.duration) || Number(video.duration) || 0;
     return {
         width, height, shape, matrix, fps, duration,
+        isMpeg: /^mpeg(ts)?$/.test(metadata.format.format_name),
+        steadyClock: false,
         frames: Math.round(duration * toNumber(fps)),
         hasAudio: metadata.streams.some(s => s.codec_type === 'audio'),
     };
@@ -174,6 +202,23 @@ function probeSource(inputPath) {
         ffmpeg.ffprobe(inputPath, (err, metadata) => {
             if (err) return reject(new Error(`Could not read the video: ${err.message}`));
             try { resolve(describeSource(metadata)); } catch (e) { reject(e); }
+        });
+    });
+}
+
+/**
+ * Damaged discs have a few packets with impossible times. FFmpeg then moves everything
+ * after them, and picture and sound drift apart. If the length fits the number of frames,
+ * the clock is good apart from those packets, so keep it (see skipWrongTimes).
+ * If the clock restarts in the middle, as in some DVD files, FFmpeg's way is needed.
+ */
+function hasSteadyClock(inputPath, source) {
+    if (!source.isMpeg || !source.duration) return Promise.resolve(false);
+    return new Promise((resolve) => {
+        ffmpeg.ffprobe(inputPath, ['-count_packets', '-select_streams', 'V:0'], (err, metadata) => {
+            const packets = Number(metadata?.streams?.[0]?.nb_read_packets);
+            const part = packets / toNumber(source.fps) / source.duration;
+            resolve(!err && part > 0.7 && part < 1.1); // film on DVD stores 24 of 30 frames
         });
     });
 }
@@ -195,21 +240,121 @@ function outputSize({ width, height, shape }, scale, resolution) {
     };
 }
 
-// ─── Read frames ────────────────────────────────────────────────────
-const sourceArgs = (job) => [...(job.inputExt === '.dat' ? ['-f', 'mpeg'] : []), '-i', job.inputPath];
+// ─── Damaged parts of the source ────────────────────────────────────
+/** Collects damaged times, in seconds from the start of the video. */
+class DamageLog {
+    constructor() { this.ranges = []; }
 
-function startReader(job, ffmpegPath, source, { deinterlace, denoise }, { seek = 0, frames = 0 } = {}) {
+    add(from, to = from) {
+        const near = this.ranges.find(range => from <= range.to + 2 && to >= range.from - 2);
+        if (!near) return this.ranges.push({ from, to });
+        near.from = Math.min(near.from, from);
+        near.to = Math.max(near.to, to);
+    }
+}
+
+// Decoder messages about normal files
+const HARMLESS = /mmco: unref short failure|co located POCs unavailable|deprecated pixel format/;
+
+/** Watch FFmpeg's messages. showinfo prints the time of each frame, so errors can be placed. */
+function watchDamage(reader, seek, offset, damage) {
+    let rest = '';
+    let time = seek;
+    reader.lastError = null;    // text
+    reader.lastErrorAt = null;  // seconds
+    reader.proc.stderr.on('data', (data) => {
+        const lines = (rest + data).split(/\r?\n/);
+        rest = lines.pop();
+        for (const line of lines) {
+            const frame = line.match(/ pts_time:(-?[\d.]+)/);
+            if (frame) time = Math.max(0, offset + Number(frame[1]));
+            else if (/\[(error|fatal)\]/.test(line) && !HARMLESS.test(line)) {
+                reader.lastError = line;
+                reader.lastErrorAt = time;
+                damage.add(time);
+            }
+        }
+    });
+}
+
+// ─── Read frames ────────────────────────────────────────────────────
+const sourceArgs = (job) => ['-max_error_rate', '1', ...(job.inputExt === '.dat' ? ['-f', 'mpeg'] : []), '-i', job.inputPath];
+
+const clockArgs = (source) => (source.steadyClock ? ['-copyts', '-start_at_zero'] : []);
+
+/** Filter that drops single frames whose time jumps. A real gap is accepted after a few frames. */
+function skipWrongTimes(filter, start) {
+    return `${filter}='if(isnan(prev_selected_t),lt(t,${start}+10+n),gte(t,prev_selected_t)*lt(t,prev_selected_t+1+n-prev_selected_n))'`;
+}
+
+function startReader(job, ffmpegPath, source, { deinterlace, denoise }, damage, { seek = 0, frames = 0 } = {}) {
+    const start = source.steadyClock ? seek.toFixed(3) : 0; // time of the first frame
     const filters = [
+        source.steadyClock && skipWrongTimes('select', start),
+        'showinfo=checksum=0', // for watchDamage
         deinterlace && 'yadif=0:-1:0',
         denoise && 'hqdn3d=2:1.5:3:3',
         // Fills gaps by repeating a frame, so the picture never runs ahead of the sound
-        `fps=${source.fps}:start_time=0`,
+        `fps=${source.fps}:start_time=${start}`,
         `scale=in_color_matrix=${source.matrix}:flags=lanczos+accurate_rnd+full_chroma_int`,
         'format=rgb24',
     ].filter(Boolean);
-    return run(job, ffmpegPath, ['-v', 'error', '-nostdin', ...(seek ? ['-ss', `${seek}`] : []), ...sourceArgs(job),
+    // One decoder thread keeps errors and frame times in order. It is far faster than the AI.
+    const reader = run(job, ffmpegPath, ['-hide_banner', '-nostats', '-v', 'level+info', '-nostdin', '-threads', '1', ...clockArgs(source),
+        ...(seek ? ['-ss', seek.toFixed(3)] : []), ...sourceArgs(job),
         '-map', '0:V:0', '-vf', filters.join(','), ...(frames ? ['-frames:v', `${frames}`] : []),
         '-c:v', 'png', '-compression_level', '1', '-f', 'image2pipe', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    watchDamage(reader, seek, source.steadyClock ? 0 : seek, damage);
+    return reader;
+}
+
+/**
+ * Every frame of the video as { png, repeat }. FFmpeg hides most damage itself. If it
+ * stops too early, jump over the damage and repeat the last good frame in the gap, so
+ * the length stays the same. session: { closed, processes }
+ */
+async function* readFrames(job, options, source, damage, session) {
+    const rate = toNumber(source.fps);
+    let count = 0;
+    let last = null;
+    let jump = 1; // seconds
+    for (;;) {
+        const reader = startReader(job, options.ffmpegPath, source, options, damage, { seek: count / rate });
+        session.processes.push(reader);
+        const startCount = count;
+        let cutOff = false;
+        try {
+            for await (const png of readPngs(reader.proc.stdout)) {
+                last = png;
+                count++;
+                jump = 1;
+                yield { png, repeat: 1 };
+            }
+        } catch (err) {
+            cutOff = true;
+        }
+        const code = await reader.done;
+        if (session.closed) return;
+        control.throwIfCancelled(job);
+        if (!last) throw new Error(`Reading the video failed: ${reader.startError?.message || reader.lastError || 'no frames found'}`);
+
+        const at = count / rate;
+        const missing = source.frames - count;
+        // After a jump, finding no frames at all means the damage goes on
+        const endedBadly = cutOff || code !== 0 || count === startCount || (reader.lastErrorAt !== null && reader.lastErrorAt > at - 2);
+        if (missing <= 1 || !endedBadly) return;
+
+        // Nothing readable for a while: this is the end. Hold the last frame, but not for hours.
+        const giveUp = jump > MAX_JUMP_SECONDS;
+        const repeat = Math.min(missing, Math.round((giveUp ? MAX_JUMP_SECONDS : jump) * rate));
+        console.warn(`[AI] The source is damaged at ${at.toFixed(1)}s, repeating one frame ${repeat} times`);
+        damage.add(at, at + repeat / rate);
+        yield { png: last, repeat };
+        if (giveUp) return;
+        count += repeat;
+        jump *= 2;
+        if (count >= source.frames) return;
+    }
 }
 
 /** Split FFmpeg's output into PNG files. FFmpeg waits while nobody reads. */
@@ -250,17 +395,23 @@ function isGoodFrame(file, width, height) {
     }
 }
 
-function startUpscaler(job, ai, modelName, modelScale, inDir, outDir) {
-    return run(job, ai.path, ['-i', inDir, '-o', outDir, '-n', modelName, '-s', `${modelScale}`,
-        '-g', `${ai.gpu.id}`, '-f', 'png', '-j', '1:2:2'], { cwd: path.dirname(ai.path), stdio: ['ignore', 'ignore', 'pipe'] });
+function startUpscaler(job, ai, model, scale, level, chunk) {
+    const modelScale = model.modelScale(scale);
+    const { tile, threads } = upscalerSettings(model, level, chunk.width * chunk.height * modelScale ** 2);
+    return run(job, ai.path, ['-i', chunk.inDir, '-o', chunk.outDir, '-m', model.dir, '-n', model.name, '-s', `${modelScale}`,
+        '-g', `${ai.gpu.id}`, '-t', `${tile}`, '-j', threads, '-f', 'png'], { cwd: path.dirname(ai.path), stdio: ['ignore', 'ignore', 'pipe'] });
 }
 
-/** Upscale all frames in chunk.inDir. Retries bad frames, and throws if one stays bad. */
-async function upscaleChunk(job, ai, modelName, modelScale, chunk) {
+/**
+ * Upscale all frames in chunk.inDir. Retries bad frames, and throws if one stays bad.
+ * state.level goes up when the GPU fails, and stays up for the rest of the job.
+ */
+async function upscaleChunk(job, ai, model, scale, chunk, state) {
+    const modelScale = model.modelScale(scale);
     let todo = chunk.names;
     let reason = '';
     for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
-        const upscaler = startUpscaler(job, ai, modelName, modelScale, chunk.inDir, chunk.outDir);
+        const upscaler = startUpscaler(job, ai, model, scale, state.level, chunk);
         const code = await upscaler.done;
         control.throwIfCancelled(job);
 
@@ -272,6 +423,7 @@ async function upscaleChunk(job, ai, modelName, modelScale, chunk) {
         if (bad.length === 0) return;
 
         todo = bad;
+        if (gpuFailed || code !== 0) state.level++; // probably out of memory
         reason = upscaler.startError?.message || (upscaler.output.match(/^.*failed.*$/m) || [])[0] || lastLine(upscaler.output) || `exit code ${code}`;
         console.warn(`[AI] ${bad.length} frame(s) failed, attempt ${attempt} of ${ATTEMPTS}: ${reason}`);
     }
@@ -297,9 +449,9 @@ function startWriter(job, options, source, encoder, { picture, frame }) {
     ];
     const audio = source.hasAudio ? [
         '-map', '1:a:0', '-c:a', settings.acodec, ...(format === '3gp' ? [] : ['-b:a', settings.audioBitrate]),
-        '-af', 'aresample=async=1:first_pts=0', // keeps a late start and gaps in the sound
+        '-af', `${source.steadyClock ? `a${skipWrongTimes('select', 0)},` : ''}aresample=async=1:first_pts=0`, // keeps a late start and gaps in the sound
     ] : [];
-    const writer = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-progress', 'pipe:1',
+    const writer = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-progress', 'pipe:1', ...clockArgs(source),
         '-f', 'image2pipe', '-c:v', 'png', '-framerate', source.fps, '-i', 'pipe:0', ...sourceArgs(job),
         '-map', '0:v:0', '-vf', filters.join(','), '-c:v', encoder, ...encoderOptions(encoder, format, settings),
         ...audio, ...settings.extraArgs, partPath], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -321,7 +473,8 @@ async function writeChunk(writer, chunk) {
     for (const name of chunk.names) {
         const file = path.join(chunk.outDir, name);
         const data = await fs.promises.readFile(file);
-        if (!writer.proc.stdin.write(data)) {
+        for (let i = 0; i < (chunk.repeats[name] || 1); i++) {
+            if (writer.proc.stdin.write(data)) continue;
             await Promise.race([new Promise(resolve => writer.proc.stdin.once('drain', resolve)), writer.failed]);
         }
         await fs.promises.rm(file, { force: true });
@@ -354,11 +507,12 @@ function chunkFrames(source, modelScale) {
 }
 
 /** Save the next frames to disk. Returns null at the end of the video. */
-async function readChunk(pngs, dir, firstFrame, count) {
-    const chunk = { dir, inDir: path.join(dir, 'in'), outDir: path.join(dir, 'out'), names: [] };
+async function readChunk(frames, dir, firstFrame, count) {
+    const chunk = { dir, inDir: path.join(dir, 'in'), outDir: path.join(dir, 'out'), names: [], repeats: {}, total: 0 };
     while (chunk.names.length < count) {
-        const { value: png, done } = await pngs.next();
+        const { value, done } = await frames.next();
         if (done) break;
+        const { png, repeat } = value;
         if (chunk.names.length === 0) {
             for (const d of [chunk.inDir, chunk.outDir]) fs.mkdirSync(d, { recursive: true });
             chunk.width = png.readUInt32BE(16);
@@ -367,6 +521,8 @@ async function readChunk(pngs, dir, firstFrame, count) {
         const name = `${String(firstFrame + chunk.names.length).padStart(8, '0')}.png`;
         await fs.promises.writeFile(path.join(chunk.inDir, name), png);
         chunk.names.push(name);
+        if (repeat > 1) chunk.repeats[name] = repeat;
+        chunk.total += repeat;
     }
     return chunk.names.length > 0 ? chunk : null;
 }
@@ -393,39 +549,41 @@ function watchProgress(job, state, total) {
 // ─── The whole job ──────────────────────────────────────────────────
 /**
  * options: { ai, ffmpegPath, gpuEncoders, format, settings, resolution, scale (2 or 4),
- *            model ('real' or 'fast'), deinterlace, denoise, partPath }
+ *            model (a key of MODELS), deinterlace, denoise, partPath }
+ * Sets job.damaged to the damaged times of the source.
  */
 async function processVideoWithAI(job, options) {
-    const model = MODELS[options.model];
-    const modelScale = model.modelScale(options.scale);
+    const model = { ...MODELS[options.model], dir: options.ai.models[options.model] };
     const dir = path.join(TEMP_DIR, job.id); // not the file name: two sources may share one
-    const processes = [];
+    const session = { closed: false, processes: [] };
+    const damage = new DamageLog();
     let stopWatching = () => {};
+    let next = null;
 
     try {
         job.stage = 'Reading the video';
         const source = await probeSource(job.inputPath);
+        source.steadyClock = await hasSteadyClock(job.inputPath, source);
         const size = outputSize(source, options.scale, options.resolution);
         const encoder = await pickEncoder(options, size.frame);
         control.throwIfCancelled(job);
         job.encoder = LABELS[encoder];
 
-        const reader = startReader(job, options.ffmpegPath, source, options);
         const writer = startWriter(job, options, source, encoder, size);
-        processes.push(reader, writer);
+        session.processes.push(writer);
 
-        const perChunk = chunkFrames(source, modelScale);
-        const pngs = readPngs(reader.proc.stdout);
+        const perChunk = chunkFrames(source, model.modelScale(options.scale));
+        const frames = readFrames(job, options, source, damage, session);
         const read = (index) => {
-            const chunk = readChunk(pngs, path.join(dir, `${index}`), index * perChunk + 1, perChunk);
+            const chunk = readChunk(frames, path.join(dir, `${index}`), index * perChunk + 1, perChunk);
             chunk.catch(() => {}); // handled when awaited below
             return chunk;
         };
 
         // While the GPU works on one chunk, the next is read and the previous is encoded
-        const state = { finished: 0, chunk: null };
+        const state = { finished: 0, chunk: null, level: 0 };
         stopWatching = watchProgress(job, state, source.frames);
-        let next = read(0);
+        next = read(0);
         let writing = Promise.resolve();
         for (let index = 1; ; index++) {
             const chunk = await next;
@@ -433,62 +591,74 @@ async function processVideoWithAI(job, options) {
             if (!chunk) break;
             next = read(index);
             state.chunk = chunk;
-            await upscaleChunk(job, options.ai, model.name, modelScale, chunk);
+            await upscaleChunk(job, options.ai, model, options.scale, chunk, state);
             state.chunk = null;
-            state.finished += chunk.names.length;
+            state.finished += chunk.total;
             await writing;
             writing = writeChunk(writer, chunk);
             writing.catch(() => {}); // handled by the next await
         }
 
-        const code = await reader.done;
-        if (code !== 0) throw new Error(`Reading the video failed: ${lastLine(reader.output) || `exit code ${code}`}`);
-        if (state.finished === 0) throw new Error('No frames could be read from this video.');
         stopWatching();
         job.stage = 'Finishing the video';
         job.speed = job.eta = null;
         await writing;
         await finishWriter(writer, state.finished, encoder);
+        job.damaged = damage.ranges;
     } catch (err) {
         throw job.cancelRequested ? new control.CancelledError() : err;
     } finally {
         stopWatching();
-        await Promise.all(processes.map(stop));
+        session.closed = true;
+        await Promise.all(session.processes.map(stop));
+        await next?.catch(() => {}); // it may still be saving a frame
         removeFolder(dir);
     }
 }
 
 // ─── Time estimate ──────────────────────────────────────────────────
+const SAMPLE_FRAMES = 48;
+
+/** Seconds until the first frame, and per frame after that. times: when each frame was done. */
+function measureSpeed(times) {
+    const first = times[0];
+    if (times.length < 4) return { first, perFrame: times.at(-1) / times.length };
+    // Frames finish in pairs or bursts, so compare the averages of an early and a late group
+    const even = times.slice(0, times.length - times.length % 2);
+    const group = 2 * Math.floor(even.length / 4);
+    const average = (list) => list.reduce((sum, t) => sum + t, 0) / list.length;
+    return { first, perFrame: (average(even.slice(-group)) - average(even.slice(0, group))) / (even.length - group) };
+}
+
 /** Upscale a few frames for real and work out how long the whole video takes. */
 async function estimateTime(target, options) {
     const job = { inputPath: target.inputPath, inputExt: target.inputExt };
-    const model = MODELS[options.model];
-    const modelScale = model.modelScale(options.scale);
+    const model = { ...MODELS[options.model], dir: options.ai.models[options.model] };
     const dir = path.join(TEMP_DIR, `estimate_${target.id}`);
     try {
         const source = await probeSource(job.inputPath);
         const seek = Math.floor(source.duration / 3); // the start is often black
-        const reader = startReader(job, options.ffmpegPath, source, options, { seek, frames: 24 });
-        const sample = await readChunk(readPngs(reader.proc.stdout), dir, 1, 24).finally(() => stop(reader));
+        const reader = startReader(job, options.ffmpegPath, source, options, new DamageLog(), { seek, frames: SAMPLE_FRAMES });
+        const frames = (async function* () {
+            for await (const png of readPngs(reader.proc.stdout)) yield { png, repeat: 1 };
+        })();
+        const sample = await readChunk(frames, dir, 1, SAMPLE_FRAMES).finally(() => stop(reader));
         if (!sample) throw new Error('No frames could be read from this video.');
 
         const started = Date.now();
-        const upscaler = startUpscaler(job, options.ai, model.name, modelScale, sample.inDir, sample.outDir);
+        const upscaler = startUpscaler(job, options.ai, model, options.scale, 0, sample);
         const times = () => fs.readdirSync(sample.outDir).map(name => fs.statSync(path.join(sample.outDir, name)).mtimeMs).sort((a, b) => a - b);
         // Slow models: a few frames are enough
         const timer = setInterval(() => {
-            if (Date.now() - started > limits.sampleMs && times().length >= 5) upscaler.kill();
+            if (Date.now() - started > limits.sampleMs && times().length >= 6) upscaler.kill();
         }, 500);
         await upscaler.done;
         clearInterval(timer);
 
         const done = times();
         if (done.length === 0) throw new Error(`Real-ESRGAN could not upscale a test frame: ${lastLine(upscaler.output)}`);
-        // Two frames are worked on at once and finish in pairs, so measure over whole pairs
-        if (done.length > 2 && done.length % 2 === 0) done.pop();
-        const first = (done[0] - started) / 1000;
-        const perFrame = done.length > 1 ? (done.at(-1) - done[0]) / 1000 / (done.length - 1) : first;
-        const chunks = Math.ceil(source.frames / chunkFrames(source, modelScale));
+        const { first, perFrame } = measureSpeed(done.map(time => (time - started) / 1000));
+        const chunks = Math.ceil(source.frames / chunkFrames(source, model.modelScale(options.scale)));
         const seconds = Math.round(source.frames * perFrame + chunks * Math.max(0, first - perFrame));
         return { seconds, frames: source.frames, secondsPerFrame: Number(perFrame.toFixed(3)) };
     } finally {
@@ -498,5 +668,5 @@ async function estimateTime(target, options) {
 
 module.exports = {
     checkAIAvailability, processVideoWithAI, estimateTime,
-    parseGpus, gpuRank, pickFrameRate, describeSource, outputSize, limits, TEMP_DIR,
+    parseGpus, gpuRank, pickFrameRate, describeSource, outputSize, upscalerSettings, measureSpeed, MODELS, limits, TEMP_DIR,
 };

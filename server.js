@@ -423,9 +423,10 @@ app.post('/api/ai-estimate', async (req, res) => {
 /** Why an AI request cannot run, or null. */
 function aiProblem(upscaleMode, aiModel) {
     if (!AI_SCALES[upscaleMode]) return { status: 400, error: `Invalid AI scale '${upscaleMode}'` };
-    if (!AI_MODELS.includes(aiModel)) return { status: 400, error: `Invalid AI model '${aiModel}'` };
+    if (!Object.hasOwn(aiUpscaler.MODELS, aiModel)) return { status: 400, error: `Invalid AI model '${aiModel}'` };
     if (aiStatus.checking) return { status: 409, error: 'Still checking the GPU. Try again in a moment.' };
     if (!aiStatus.available) return { status: 409, error: aiStatus.warning };
+    if (!aiStatus.models[aiModel]) return { status: 409, error: 'The files of this AI model are missing. Choose another model, or run setup-tools.js.' };
     return null;
 }
 // ─── Codec/format mappings ──────────────────────────────────────────
@@ -591,7 +592,6 @@ const VALID_FORMATS = ['mp4', 'avi', 'mkv', 'mov', 'webm', 'flv', '3gp', 'mpeg',
 const VALID_QUALITIES = ['high', 'medium', 'low'];
 const VALID_RESOLUTIONS = ['source', '3840x2160', '2560x1440', '1920x1080', '1280x720', '854x480'];
 const AI_SCALES = { '2x': 2, '4x': 4 };
-const AI_MODELS = ['real', 'fast'];
 const VALID_UPSCALE_MODES = ['2x', '4x', 'denoise', 'sharpen'];
 const VALID_ENCODERS = ['gpu', 'cpu'];
 
@@ -614,7 +614,7 @@ app.post('/api/convert', (req, res) => {
         upscale = false,
         upscaleMode = '2x',
         aiUpscale = false,
-        aiModel = 'real',
+        aiModel = 'recommended',
         denoise = false, // light denoise before the AI
         encoder = 'gpu',
         deinterlace = false,
@@ -676,7 +676,7 @@ app.post('/api/convert', (req, res) => {
     job.progress = 0;
     job.stage = 'Queued';
     job.warning = job.error = job.speed = job.eta = null;
-    job.startedAt = job.endTime = job.encoder = null;
+    job.startedAt = job.endTime = job.encoder = job.damaged = null;
     job.cancelRequested = false;
     job.outputPath = outputPath;
     job.outputFileName = outputFileName;
@@ -928,6 +928,7 @@ function describeJob(job) {
         info.outputFileName = job.outputFileName;
         info.outputSize = job.outputSize;
         info.outputInfo = job.outputInfo;
+        info.damaged = job.damaged || []; // [{ from, to }] in seconds
     }
     return info;
 }

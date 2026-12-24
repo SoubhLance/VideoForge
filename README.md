@@ -36,10 +36,11 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 ## Features
 
 - **Format Conversion** — MP4, AVI, MKV, MOV, WebM, FLV, 3GP, MPEG, GIF, and audio extraction (MP3, WAV, AAC, FLAC), including legacy DAT (VCD) and VOB (DVD) sources
-- **AI Upscaling** — Neural super-resolution via Real-ESRGAN (2×, 4×, for real footage or animation)
+- **AI Upscaling** — Neural super-resolution via Real-ESRGAN (2×, 4×, with three models)
 - **Enhancement Filters** — FFmpeg-powered noise reduction (`nlmeans`) and edge sharpening (`unsharp`)
 - **Deinterlacing** — YADIF filter for fixing interlacing artifacts on old DAT/VOB/VHS-sourced video
 - **Honest AI Status** — AI options are disabled when Real-ESRGAN or a compatible GPU is missing, never replaced by a plain resize
+- **Damaged Sources** — AI exports go on past damaged frames, stay in sync and list the damaged times in the report
 - **Live Preview** — Built-in player with timeline scrubbing and timecode display
 - **Native-style File Browser** — Pick output directories without leaving the app
 - **Encode Queue** — FIFO job queue with real-time progress via Server-Sent Events
@@ -144,7 +145,8 @@ VideoForge/
 │   ├── index.html         # Main UI — desktop shell layout
 │   ├── app.js             # Frontend logic — upload, preview, convert, folder browser
 │   └── styles.css         # Dark theme, modals, animations
-├── tools/                 # Real-ESRGAN binary + models (auto-installed)
+├── models/                # The Recommended AI model and the Real-ESRGAN licenses
+├── tools/                 # Real-ESRGAN binary + its own models (auto-installed)
 ├── uploads/                # Copies of imported files in browser mode (auto-cleaned)
 ├── outputs/                # Exports in browser mode (never auto-cleaned)
 └── temp/                    # AI pipeline temporary frames
@@ -176,18 +178,32 @@ VideoForge/
 
 VideoForge integrates **Real-ESRGAN NCNN Vulkan** for GPU-accelerated upscaling:
 
-1. Run `node setup-tools.js` to download the portable binary and models
+1. Run `node setup-tools.js` to download the portable binary and its models. The Recommended model is already in `models/`
 2. Enable **Neural Super-Resolution** in Export Settings
 3. Choose a mode:
    - **2× Scale** — Real-ESRGAN, double resolution
    - **4× Scale** — Real-ESRGAN, quadruple resolution
-   - **AI Model** — Real footage (best, slow) or Fast / Animation
+   - **AI Model** — Recommended, Animation or Best quality (see below)
    - **Light denoise** — optional, runs before the AI
    - VideoForge times a few frames first and asks before exports over 30 minutes
    - **Denoise** — `nlmeans` noise reduction
    - **Sharpen** — `unsharp` mask filter
 
-Requires a Vulkan-compatible GPU. If Real-ESRGAN or the GPU is missing, the AI options are disabled.
+Requires a Vulkan-compatible GPU. If Real-ESRGAN or the GPU is missing, the AI options are disabled. A model whose files are missing cannot be chosen.
+
+**Models and measured speed**
+
+| Model in the app | Real-ESRGAN model | 352×288 | 854×480 | 1280×720 | 1920×1080 | GPU memory |
+|---|---|---|---|---|---|---|
+| **Recommended** (default) | `realesr-general-x4v3` | 25 fps | 10 fps | 2.9 fps | 1.8 fps | about 0.7 GB |
+| **Animation** | `realesr-animevideov3` | 70 fps | 17 fps | 7.4 fps | 3.5 fps | about 0.9 GB |
+| **Best quality – very slow** | `realesrgan-x4plus` | 2.0 fps | 0.6 fps | 0.26 fps | 0.11 fps | about 2.5 GB |
+
+These are source frames per second for 2× on an RTX 4060 Laptop GPU (8 GB) with 24 CPU threads and 16 GB of RAM. They cover the AI step only, in short tests with other programs open, so expect them to vary. A whole export is slower than the AI step alone: with Recommended, a damaged 5-minute 352×288 VCD video took 5 min 41 s (22 fps) from start to finished file.
+
+VideoForge uses the fastest tile and thread settings from these tests. It saves fewer frames at once when free RAM is low, and switches to smaller settings for the rest of the export if the GPU fails.
+
+**Damaged sources** — Old discs often have unreadable spots. The export goes on: FFmpeg repairs what it can, and where nothing can be read the last good frame is held, so the length and the sound stay in sync. The export report lists the damaged times.
 
 ---
 
@@ -288,4 +304,4 @@ Copyright (c) 2026 Soubhik Sadhu
 
 ## Acknowledgments
 
-Built on [FFmpeg](https://ffmpeg.org/) and [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN).
+Built on [FFmpeg](https://ffmpeg.org/) and [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD 3-Clause). The license notices are in [models/THIRD-PARTY-LICENSES.txt](models/THIRD-PARTY-LICENSES.txt).

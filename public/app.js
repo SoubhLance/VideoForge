@@ -72,6 +72,7 @@ async function checkAIStatus() {
             else aiBadge.textContent = data.installed ? 'NO GPU' : 'AI not installed';
         }
         updateAIButtons();
+        if (aiAvailable) showAIModels(data.models);
     } catch (e) {
         aiAvailable = false;
         aiData = { warning: 'Could not check if AI is installed.' };
@@ -130,6 +131,17 @@ function updateAIButtons() {
     document.getElementById('aiNote').textContent = aiAvailable || checking ? reason : `${reason} Denoise and Sharpen still work.`;
     document.getElementById('aiCheckBtn').style.display = !checking && reason ? '' : 'none';
     showAIOptions();
+}
+
+// A model without its files cannot be chosen
+function showAIModels(models) {
+    const select = document.getElementById('aiModelSelect');
+    for (const option of select.options) {
+        option.dataset.label ??= option.textContent;
+        option.disabled = !models[option.value];
+        option.textContent = option.dataset.label + (option.disabled ? ' (not installed)' : '');
+    }
+    if (select.selectedOptions[0]?.disabled) select.value = [...select.options].find(option => !option.disabled).value;
 }
 
 // The model and light denoise only apply to 2x and 4x
@@ -924,10 +936,20 @@ function showDoneBox(data, { format, probe }) {
     }
     outHtml += reportRow('Size', formatBytes(data.outputSize));
     if (data.encoder) outHtml += reportRow('Encoder', data.encoder);
+    if (data.damaged?.length) outHtml += reportRow('Damaged source', formatDamage(data.damaged));
     outHtml += reportRow('Saved to', data.outputPath);
     reportOutput.innerHTML = outHtml;
 
     doneBox.classList.add('show');
+}
+
+/** Damaged times of the source, like "0:12, 1:05–1:09". */
+function formatDamage(ranges) {
+    const shown = ranges.slice(0, 40).map(({ from, to }) => {
+        const [a, b] = [formatClock(from), formatClock(to)];
+        return a === b ? a : `${a}–${b}`;
+    });
+    return shown.join(', ') + (ranges.length > 40 ? ` and ${ranges.length - 40} more` : '');
 }
 
 function reportRow(label, value) {

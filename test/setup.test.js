@@ -6,7 +6,7 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
-const { EXE_NAME, DOWNLOADS } = require('../ai-tools');
+const { EXE_NAME, DOWNLOADS, findModelDir } = require('../ai-tools');
 const { install, missingFiles } = require('../setup-tools');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videoforge-setuptest-'));
@@ -47,6 +47,14 @@ after(() => {
 
 test('downloads use the release that includes the models', () => {
     for (const { url } of Object.values(DOWNLOADS)) assert.match(url, /v0\.2\.5\.0\/.*-20220424-/);
+});
+
+test('the bundled model, its license and the build settings are complete', () => {
+    const dir = path.join(__dirname, '..', 'models');
+    assert.equal(findModelDir(['realesr-general-x4v3'], [dir]), dir);
+    assert.equal(fs.statSync(path.join(dir, 'realesr-general-x4v3.bin')).size, 2435272);
+    assert.match(fs.readFileSync(path.join(dir, 'THIRD-PARTY-LICENSES.txt'), 'utf8'), /BSD 3-Clause License[^]*Xintao Wang/);
+    assert.ok(require('../package.json').build.extraResources.some(r => r.from === 'models' && r.to === 'models'));
 });
 
 test('installs the program and models, without the sample files', async () => {
