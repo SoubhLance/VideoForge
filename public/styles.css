@@ -768,11 +768,6 @@ input, button, select, textarea {
   gap: 4px;
 }
 
-/* Make AI enhance span across 2 columns for balance */
-.scale-btn-grid .ai-preset {
-  grid-column: span 2;
-}
-
 .scale-btn {
   background: var(--bg-panel-light);
   border: 1px solid var(--border-default);
@@ -811,17 +806,6 @@ input, button, select, textarea {
 
 .ai-note:empty {
   display: none;
-}
-
-/* AI Enhance gold preset text highlights */
-.scale-btn.ai-preset {
-  border-color: rgba(230, 126, 34, 0.4);
-  color: var(--accent);
-}
-
-.scale-btn.ai-preset.active {
-  background: var(--accent);
-  color: var(--text-inverse);
 }
 
 /* Save path display box */
@@ -1012,7 +996,7 @@ input, button, select, textarea {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-muted);
-  width: 230px;
+  width: 320px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

@@ -1,6 +1,19 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('videoforge', {
+    /** The startup video ended or was skipped. */
+    splashDone: () => ipcRenderer.send('splash-done'),
+
     /** Opens the system folder dialog. Resolves to a path, or null if closed. */
     chooseFolder: (startPath) => ipcRenderer.invoke('choose-folder', startPath),
+
+    /** Use a file where it is, without a copy. Null if the file is not on disk. */
+    importFile: (file) => {
+        const filePath = webUtils.getPathForFile(file);
+        return filePath ? ipcRenderer.invoke('import-file', filePath) : null;
+    },
+
+    /** History and recent files. Kept in a file, because localStorage depends on the port. */
+    loadLibrary: () => ipcRenderer.invoke('load-library'),
+    saveLibrary: (library) => ipcRenderer.invoke('save-library', library),
 });

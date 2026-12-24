@@ -36,7 +36,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 ## Features
 
 - **Format Conversion** — MP4, AVI, MKV, MOV, WebM, FLV, 3GP, MPEG, GIF, and audio extraction (MP3, WAV, AAC, FLAC), including legacy DAT (VCD) and VOB (DVD) sources
-- **AI Upscaling** — Neural super-resolution via Real-ESRGAN (2×, 4×, AI Enhance)
+- **AI Upscaling** — Neural super-resolution via Real-ESRGAN (2×, 4×, for real footage or animation)
 - **Enhancement Filters** — FFmpeg-powered noise reduction (`nlmeans`) and edge sharpening (`unsharp`)
 - **Deinterlacing** — YADIF filter for fixing interlacing artifacts on old DAT/VOB/VHS-sourced video
 - **Honest AI Status** — AI options are disabled when Real-ESRGAN or a compatible GPU is missing, never replaced by a plain resize
@@ -129,12 +129,15 @@ Open **http://localhost:3000** in your browser.
 ```
 VideoForge/
 ├── server.js              # Express server — API routes, FFmpeg pipeline, job queue
-├── ai-upscaler.js         # Real-ESRGAN integration — frame extraction & reassembly
+├── ai-upscaler.js         # Real-ESRGAN integration — GPU check, chunked upscaling, time estimate
 ├── paths.js               # Where exports, uploads and temp files are stored
 ├── storage.js             # Safe cleanup and export naming
 ├── job-control.js         # Tracks and stops running processes
+├── encoders.js            # NVENC test and encoder choice
+├── preview.js             # Direct playback or a short preview clip
+├── ai-tools.js            # Real-ESRGAN download and model list
 ├── security.js            # Request checks and content policy
-├── preload.js             # System folder dialog for the desktop app
+├── preload.js             # Desktop bridge: import in place, folder dialog, history file
 ├── setup-tools.js         # Auto-installer for the Real-ESRGAN portable binary
 ├── package.json
 ├── public/
@@ -142,7 +145,7 @@ VideoForge/
 │   ├── app.js             # Frontend logic — upload, preview, convert, folder browser
 │   └── styles.css         # Dark theme, modals, animations
 ├── tools/                 # Real-ESRGAN binary + models (auto-installed)
-├── uploads/                # Temporary uploaded files (auto-cleaned)
+├── uploads/                # Copies of imported files in browser mode (auto-cleaned)
 ├── outputs/                # Exports in browser mode (never auto-cleaned)
 └── temp/                    # AI pipeline temporary frames
 ```
@@ -155,7 +158,7 @@ VideoForge/
 
 | Variable | Default | Description |
 |---|---|---|
-| `PORT` | `3000` | Server port |
+| `PORT` | `3000` | Server port. The desktop app uses a free port if it is taken |
 
 **Output directory** — the desktop app saves to `Videos/VideoForge` and browser mode saves to `outputs/`. Existing files are never overwritten. To change it, click **Choose…** in Export Settings to pick any writable directory. The server validates write permissions before accepting.
 
@@ -178,7 +181,9 @@ VideoForge integrates **Real-ESRGAN NCNN Vulkan** for GPU-accelerated upscaling:
 3. Choose a mode:
    - **2× Scale** — Real-ESRGAN, double resolution
    - **4× Scale** — Real-ESRGAN, quadruple resolution
-   - **AI Enhance** — 4× scale with enhanced detail recovery
+   - **AI Model** — Real footage (best, slow) or Fast / Animation
+   - **Light denoise** — optional, runs before the AI
+   - VideoForge times a few frames first and asks before exports over 30 minutes
    - **Denoise** — `nlmeans` noise reduction
    - **Sharpen** — `unsharp` mask filter
 
@@ -190,7 +195,8 @@ Requires a Vulkan-compatible GPU. If Real-ESRGAN or the GPU is missing, the AI o
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `POST` | `/api/upload` | Upload a video file |
+| `POST` | `/api/upload` | Upload a copy (browser mode; the desktop app reads files in place) |
+| `GET` | `/api/preview/:id` | Short preview clip for formats the player cannot open |
 | `GET` | `/api/probe/:id` | Get video metadata (FFprobe) |
 | `GET` | `/api/stream/:id` | Stream uploaded video for preview |
 | `POST` | `/api/convert` | Start a conversion/upscaling job |
@@ -198,6 +204,8 @@ Requires a Vulkan-compatible GPU. If Real-ESRGAN or the GPU is missing, the AI o
 | `POST` | `/api/cancel/:id` | Cancel a queued or running export |
 | `GET` | `/api/download/:id` | Download the converted file |
 | `GET` | `/api/ai-status` | Check Real-ESRGAN availability |
+| `POST` | `/api/ai-check` | Look for the GPU and AI files again |
+| `POST` | `/api/ai-estimate` | Time a few frames and estimate an AI export |
 | `GET` | `/api/output-path` | Get the current output directory |
 | `POST` | `/api/set-output-path` | Set a custom output directory |
 | `GET` | `/api/browse-dirs` | Browse folders (browser mode only) |

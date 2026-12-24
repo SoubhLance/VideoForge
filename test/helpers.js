@@ -11,10 +11,12 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videoforge-real-'));
 // This must happen before the server is loaded.
 const spawned = [];
 const realSpawn = childProcess.spawn;
+let brokenEncoder = null;
+const breakEncoder = (name) => { brokenEncoder = name; };
 childProcess.spawn = (command, args, options) => {
     const child = path.basename(command).startsWith('realesrgan')
         ? realSpawn(process.execPath, [path.join(__dirname, 'fake-realesrgan.js'), ...args], options)
-        : realSpawn(command, args, options);
+        : realSpawn(command, args.includes(brokenEncoder) ? ['-broken'] : args, options);
     spawned.push(child);
     return child;
 };
@@ -26,9 +28,9 @@ function isRunning(pid) {
 function installFakeAI(dir) {
     const models = path.join(dir, 'models');
     fs.mkdirSync(models, { recursive: true });
-    fs.writeFileSync(path.join(dir, process.platform === 'win32' ? 'realesrgan-ncnn-vulkan.exe' : 'realesrgan-ncnn-vulkan'), '');
-    for (const model of ['realesr-animevideov3-x2', 'realesrgan-x4plus']) {
-        for (const ext of ['.param', '.bin']) fs.writeFileSync(path.join(models, model + ext), '');
+    fs.writeFileSync(path.join(dir, process.platform === 'win32' ? 'realesrgan-ncnn-vulkan.exe' : 'realesrgan-ncnn-vulkan'), 'x');
+    for (const model of ['realesr-animevideov3-x2', 'realesr-animevideov3-x4', 'realesrgan-x4plus']) {
+        for (const ext of ['.param', '.bin']) fs.writeFileSync(path.join(models, model + ext), 'x');
     }
 }
 
@@ -73,6 +75,14 @@ async function startServer({ token = null, ai = false } = {}) {
             const res = await fetch(`${base}/api/upload`, { method: 'POST', headers: auth, body: form });
             return (await res.json()).id;
         },
+        /** Wait for the startup checks. */
+        async ready() {
+            for (;;) {
+                const status = await api('/api/ai-status');
+                if (!status.checking && status.encoders) return status;
+                await new Promise(r => setTimeout(r, 50));
+            }
+        },
         convert: (id, options) => api('/api/convert', { id, ...options }),
         async waitFor(id, states, timeoutMs = 30000) {
             for (const end = Date.now() + timeoutMs; Date.now() < end;) {
@@ -89,4 +99,4 @@ async function startServer({ token = null, ai = false } = {}) {
     };
 }
 
-module.exports = { startServer, probe, isRunning };
+module.exports = { startServer, probe, isRunning, root, breakEncoder };

@@ -53,15 +53,8 @@ jobs:
         run: |
           mkdir -p tools
           
-          echo "⬇ Downloading Real-ESRGAN ncnn Vulkan for macOS..."
-          curl -L -o realesrgan-macos.zip "https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan/releases/download/v0.2.0/realesrgan-ncnn-vulkan-v0.2.0-macos.zip"
-          mkdir -p temp_realesrgan
-          unzip -q realesrgan-macos.zip -d temp_realesrgan
-          
-          # Copy executable and models folder into tools/
-          find temp_realesrgan -type f -name "realesrgan-ncnn-vulkan" -exec cp {} tools/ \;
-          find temp_realesrgan -type d -name "models" -exec cp -R {} tools/ \;
-          rm -rf temp_realesrgan realesrgan-macos.zip
+          # Fails the build if the program or a model is missing
+          node setup-tools.js
 
           echo "⬇ Downloading FFmpeg & FFprobe static binaries for macOS..."
           curl -L -o ffmpeg.zip "https://evermeet.cx/ffmpeg/getrelease/zip"
@@ -90,6 +83,7 @@ jobs:
           ./tools/ffmpeg -version | head -n 1
           ./tools/ffprobe -version | head -n 1
           ./tools/realesrgan-ncnn-vulkan -h | head -n 5 || true
+          ls -l tools/models
 
       - name: Build macOS Universal DMG
         env:

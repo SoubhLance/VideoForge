@@ -15,16 +15,6 @@
 </head>
 
 <body>
-    <!-- App Startup Loader -->
-    <div id="appLoader" class="app-loader">
-        <video id="startupVideo" class="loader-video" autoplay muted playsinline preload="auto">
-            <source src="loading.mp4" type="video/mp4">
-        </video>
-    </div>
-
-    <!-- Startup Loading Screen Handler -->
-    <script src="splash.js"></script>
-
     <div class="desktop-shell">
         <!-- TOP APPLICATION BAR -->
         <header class="title-bar">
@@ -44,8 +34,8 @@
                 </div>
             </div>
             <div class="title-right">
-                <span class="nav-badge engine-badge">FFMPEG STABLE</span>
-                <span class="nav-badge ai-badge" id="aiBadge">Checking AI…</span>
+                <span class="nav-badge engine-badge" id="engineBadge">FFMPEG</span>
+                <span class="nav-badge ai-badge" id="aiBadge">Checking GPU…</span>
             </div>
         </header>
 
@@ -241,6 +231,16 @@
                         </div>
                     </div>
 
+                    <div class="control-group">
+                        <label class="control-label" for="encoderSelect">ENCODER</label>
+                        <div class="select-wrapper">
+                            <select id="encoderSelect">
+                                <option value="gpu" selected>Fast (GPU)</option>
+                                <option value="cpu">Smaller file (CPU)</option>
+                            </select>
+                        </div>
+                    </div>
+
                     <!-- Deinterlacing filter for old VCD/VHS/DVD rips -->
                     <div class="control-group" style="margin-top: 10px;">
                         <label class="vf-checkbox-row" style="cursor: pointer;">
@@ -266,11 +266,28 @@
                             <div class="scale-btn-grid">
                                 <button class="scale-btn active" data-scale="2x" disabled>2× Scale</button>
                                 <button class="scale-btn" data-scale="4x" disabled>4× Scale</button>
-                                <button class="scale-btn ai-preset" data-scale="ai-enhance" disabled>AI Enhance</button>
                                 <button class="scale-btn" data-scale="denoise">Denoise</button>
                                 <button class="scale-btn" data-scale="sharpen">Sharpen</button>
                             </div>
-                            <div class="ai-note" id="aiNote">Checking AI…</div>
+                            <div class="ai-note" id="aiNote">Checking GPU…</div>
+                            <button class="path-browse-btn" id="aiCheckBtn" type="button" style="display: none; margin-top: 8px;">Check again</button>
+                        </div>
+                        <div id="aiOptions">
+                            <div class="control-group" style="margin-top: 14px;">
+                                <label class="control-label" for="aiModelSelect">AI MODEL</label>
+                                <div class="select-wrapper">
+                                    <select id="aiModelSelect">
+                                        <option value="real" selected>Real footage (best, slow)</option>
+                                        <option value="fast">Fast / Animation</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="control-group">
+                                <label class="vf-checkbox-row" style="cursor: pointer;">
+                                    <input type="checkbox" id="aiDenoiseCheck">
+                                    <span>Light denoise <small style="color: var(--text-muted);">(Before the AI, for noisy old video)</small></span>
+                                </label>
+                            </div>
                         </div>
                     </div>
                 </div>

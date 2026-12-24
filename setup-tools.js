@@ -1,162 +1,92 @@
 /**
- * setup-tools.js — Downloads and installs Real-ESRGAN portable CLI
- * 
+ * setup-tools.js - Downloads Real-ESRGAN and its models into ./tools
+ *
  * Usage: node setup-tools.js
- * 
- * Downloads realesrgan-ncnn-vulkan from GitHub releases,
- * extracts to ./tools/, and verifies the executable.
+ *
+ * Safe to run again: it does nothing when everything is there, and repairs
+ * an older install that has the program but no models.
  */
-
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
+const { Readable } = require('stream');
+const { pipeline } = require('stream/promises');
+const { EXE_NAME, DOWNLOADS, isFilled, missingModels } = require('./ai-tools');
 
 const TOOLS_DIR = path.join(__dirname, 'tools');
-const RELEASE_URL = 'https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan/releases/download/v0.2.0/realesrgan-ncnn-vulkan-v0.2.0-windows.zip';
-const ZIP_PATH = path.join(TOOLS_DIR, 'realesrgan.zip');
-const EXE_NAME = 'realesrgan-ncnn-vulkan.exe';
 
-function log(msg) {
-  console.log(`  ${msg}`);
+function missingFiles(toolsDir) {
+    const exe = isFilled(path.join(toolsDir, EXE_NAME)) ? [] : [EXE_NAME];
+    return [...exe, ...missingModels(toolsDir)];
 }
 
-function downloadFile(url, dest) {
-  return new Promise((resolve, reject) => {
-    log('Using PowerShell to download (handles redirects automatically)...');
+async function download({ url, size }, file) {
+    const res = await fetch(url, { signal: AbortSignal.timeout(10 * 60 * 1000) });
+    if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
+    await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(file));
+    const actual = fs.statSync(file).size;
+    if (actual !== size) throw new Error(`Download is damaged: ${actual} bytes instead of ${size}`);
+}
+
+function extract(zip, dir) {
+    if (process.platform === 'linux') return execFileSync('unzip', ['-q', zip, '-d', dir]);
+    // Windows and macOS include a tar that reads zip files
+    const tar = process.platform === 'win32' ? path.join(process.env.SystemRoot, 'System32', 'tar.exe') : 'tar';
+    execFileSync(tar, ['-xf', zip, '-C', dir]);
+}
+
+/** Returns true if files were installed, false if nothing was missing. */
+async function install(toolsDir, source) {
+    if (missingFiles(toolsDir).length === 0) return false;
+
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'videoforge-setup-'));
     try {
-      execSync(
-        `powershell -Command "Invoke-WebRequest -Uri '${url}' -OutFile '${dest}' -UseBasicParsing"`,
-        { stdio: 'inherit', timeout: 300000 } // 5 min timeout
-      );
-      resolve();
-    } catch (err) {
-      reject(new Error(`Download failed: ${err.message}`));
+        const zip = path.join(work, 'realesrgan.zip');
+        const files = path.join(work, 'files');
+        fs.mkdirSync(files);
+        await download(source, zip);
+        extract(zip, files);
+
+        const missing = missingFiles(files);
+        if (missing.length > 0) throw new Error(`The download is incomplete. Missing: ${missing.join(', ')}`);
+
+        // Only what the app needs, not the sample images and video
+        fs.mkdirSync(toolsDir, { recursive: true });
+        for (const name of fs.readdirSync(files)) {
+            if (name === EXE_NAME || name === 'models' || name.endsWith('.dll')) {
+                fs.cpSync(path.join(files, name), path.join(toolsDir, name), { recursive: true });
+            }
+        }
+        fs.chmodSync(path.join(toolsDir, EXE_NAME), 0o755);
+    } finally {
+        fs.rmSync(work, { recursive: true, force: true });
     }
-  });
+
+    const missing = missingFiles(toolsDir);
+    if (missing.length > 0) throw new Error(`Install failed. Missing: ${missing.join(', ')}`);
+    return true;
 }
 
 async function main() {
-  console.log('\n🔧 VideoForge — Tool Setup\n');
-  console.log('━'.repeat(50));
+    const source = DOWNLOADS[process.platform];
+    if (!source) throw new Error(`Real-ESRGAN is not available for ${process.platform}`);
 
-  if (process.platform !== 'win32') {
-    console.log('ℹ️  Automated downloader currently defaults to Windows portable Real-ESRGAN binary.');
-    console.log('   For Linux or macOS, please download the platform binary from:');
-    console.log('   https://github.com/xinntao/Real-ESRGAN/releases');
-    console.error(`   Place the executable into: ${TOOLS_DIR}\n`);
-    process.exit(0);
-  }
-
-  // Create tools directory
-  if (!fs.existsSync(TOOLS_DIR)) {
-    fs.mkdirSync(TOOLS_DIR, { recursive: true });
-    log('📁 Created tools/ directory');
-  }
-
-  // Check if already installed
-  const exePath = findExe();
-  if (exePath) {
-    log(`✅ Real-ESRGAN already installed at: ${exePath}`);
-    verifyExe(exePath);
-    return;
-  }
-
-  // Download
-  log('⬇ Downloading Real-ESRGAN ncnn-vulkan (Windows portable)...');
-  log(`  Source: ${RELEASE_URL}`);
-  console.log('');
-
-  try {
-    await downloadFile(RELEASE_URL, ZIP_PATH);
-    log('✅ Download complete');
-  } catch (err) {
-    console.error(`\n❌ Download failed: ${err.message}`);
-    console.error('   Please download manually from:');
-    console.error('   https://github.com/xinntao/Real-ESRGAN/releases');
-    console.error(`   Extract to: ${TOOLS_DIR}`);
-    process.exit(1);
-  }
-
-  // Extract using PowerShell
-  log('📦 Extracting archive...');
-  try {
-    execSync(
-      `powershell -Command "Expand-Archive -Path '${ZIP_PATH}' -DestinationPath '${TOOLS_DIR}' -Force"`,
-      { stdio: 'pipe' }
-    );
-    log('✅ Extraction complete');
-  } catch (err) {
-    console.error(`❌ Extraction failed: ${err.message}`);
-    process.exit(1);
-  }
-
-  // Clean up zip
-  try {
-    fs.unlinkSync(ZIP_PATH);
-    log('🗑 Cleaned up zip file');
-  } catch (e) { /* ignore */ }
-
-  // Find and verify exe
-  const installedExe = findExe();
-  if (installedExe) {
-    log(`✅ Installed at: ${installedExe}`);
-    verifyExe(installedExe);
-  } else {
-    console.error('❌ Could not find realesrgan-ncnn-vulkan.exe after extraction');
-    console.error(`   Check contents of: ${TOOLS_DIR}`);
-    process.exit(1);
-  }
+    console.log(`Checking Real-ESRGAN in ${TOOLS_DIR}`);
+    const missing = missingFiles(TOOLS_DIR);
+    if (missing.length > 0) {
+        console.log(`Missing: ${missing.join(', ')}`);
+        console.log(`Downloading ${Math.round(source.size / 1e6)} MB from ${source.url}`);
+    }
+    const installed = await install(TOOLS_DIR, source);
+    console.log(installed ? 'Installed the program and its models.' : 'Already installed, nothing to do.');
 }
 
-function findExe() {
-  // Search in tools/ and its subdirectories
-  function searchDir(dir) {
-    if (!fs.existsSync(dir)) return null;
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isFile() && entry.name === EXE_NAME) {
-        return fullPath;
-      }
-      if (entry.isDirectory()) {
-        const found = searchDir(fullPath);
-        if (found) return found;
-      }
-    }
-    return null;
-  }
-  return searchDir(TOOLS_DIR);
+if (require.main === module) {
+    main().catch(err => {
+        console.error(`Setup failed: ${err.message}`);
+        process.exit(1);
+    });
 }
 
-function verifyExe(exePath) {
-  log('🔍 Verifying installation...');
-  try {
-    const output = execSync(`"${exePath}" -h`, {
-      stdio: 'pipe',
-      timeout: 10000
-    }).toString();
-    
-    if (output.includes('upscale') || output.includes('ESRGAN') || output.includes('scale')) {
-      log('✅ Real-ESRGAN CLI is working!');
-    } else {
-      log('✅ Executable runs (output verification inconclusive)');
-    }
-  } catch (err) {
-    // realesrgan-ncnn-vulkan exits with non-zero for -h, but still prints help
-    const stderr = err.stderr ? err.stderr.toString() : '';
-    const stdout = err.stdout ? err.stdout.toString() : '';
-    if (stderr.includes('Usage') || stdout.includes('Usage') || stderr.includes('scale') || stdout.includes('scale')) {
-      log('✅ Real-ESRGAN CLI is working!');
-    } else {
-      log('⚠️  Could not fully verify executable (may still work)');
-    }
-  }
-
-  console.log('\n━'.repeat(50));
-  console.log('🎬 Setup complete! You can now run: npm start\n');
-}
-
-main().catch(err => {
-  console.error('Fatal error:', err);
-  process.exit(1);
-});
+module.exports = { install, missingFiles };

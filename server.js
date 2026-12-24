@@ -9,6 +9,8 @@ const paths = require('./paths');
 const storage = require('./storage');
 const control = require('./job-control');
 const { createGuard } = require('./security');
+const { LABELS, findWorkingEncoders, chooseEncoders, encoderOptions } = require('./encoders');
+const { CLIP_SECONDS, CLIP_OPTIONS, directPlayType } = require('./preview');
 
 // Prevent server crashes from unhandled errors
 process.on('uncaughtException', (err) => {
@@ -26,24 +28,20 @@ const PORT = process.env.PORT || 3000;
 const UPLOAD_DIR = paths.uploadDir;
 const OUTPUT_DIR = paths.exportDir;
 const WORK_DIRS = [UPLOAD_DIR, aiUpscaler.TEMP_DIR];
-WORK_DIRS.forEach(d => fs.mkdirSync(d, { recursive: true }));
 
 // Automatically detect and set bundled FFmpeg/FFprobe binaries if available
-function configureBundledFFmpeg() {
-    const candidateDirs = [];
-    if (process.resourcesPath) candidateDirs.push(path.join(process.resourcesPath, 'tools'));
-    if (process.env.PORTABLE_EXECUTABLE_DIR) candidateDirs.push(path.join(process.env.PORTABLE_EXECUTABLE_DIR, 'tools'));
-    candidateDirs.push(path.join(__dirname, 'tools'));
-    candidateDirs.push(path.join(process.cwd(), 'tools'));
+let ffmpegBinary = process.env.FFMPEG_PATH || 'ffmpeg';
 
+function configureBundledFFmpeg() {
     const ffmpegExe = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
     const ffprobeExe = process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe';
 
-    for (const dir of candidateDirs) {
+    for (const dir of paths.toolDirs()) {
         if (!fs.existsSync(dir)) continue;
         const ffmpegPath = path.join(dir, ffmpegExe);
         const ffprobePath = path.join(dir, ffprobeExe);
         if (fs.existsSync(ffmpegPath)) {
+            ffmpegBinary = ffmpegPath;
             ffmpeg.setFfmpegPath(ffmpegPath);
             console.log(`[FFmpeg Setup] Using bundled FFmpeg binary: "${ffmpegPath}"`);
         }
@@ -56,8 +54,11 @@ function configureBundledFFmpeg() {
 }
 configureBundledFFmpeg();
 
-// AI availability status (set at startup)
-let aiStatus = { available: false, path: null };
+// Results of the startup checks, which run while the app is already open
+let ffmpegFound = null; // null: not known yet
+let aiStatus = { checking: true, available: false };
+let encoders = null;
+let encoderCheck = Promise.resolve([]); // NVENC encoders that work on this PC
 
 // Middleware
 const access = { port: null, token: null }; // set in start()
@@ -107,7 +108,7 @@ const jobs = new Map();
 function workFilesOf(jobEntries) {
     return jobEntries.flatMap(([id, job]) => [
         job.inputPath,
-        path.join(aiUpscaler.TEMP_DIR, aiUpscaler.getTempJobId(job.inputPath)),
+        path.join(aiUpscaler.TEMP_DIR, id), // AI frames
         path.join(aiUpscaler.TEMP_DIR, `preview_${id}.mp4`),
     ]);
 }
@@ -126,6 +127,7 @@ function getOrCreateJob(id) {
                 const inputPath = path.join(UPLOAD_DIR, match);
                 const ext = path.extname(match).toLowerCase();
                 job = {
+                    id,
                     originalName: match,
                     inputPath: inputPath,
                     inputExt: ext,
@@ -202,6 +204,34 @@ function checkFFmpeg() {
     });
 }
 
+// ─── Import ─────────────────────────────────────────────────────────
+function addJob(id, originalName, inputPath) {
+    const inputExt = path.extname(originalName).toLowerCase();
+    jobs.set(id, { id, originalName, inputPath, inputExt, status: 'uploaded', progress: 0, stage: '' });
+}
+
+/**
+ * Desktop import: read the user's file where it is. Nothing in the app writes to
+ * or deletes job.inputPath, and cleanup only looks inside the work folders.
+ * Called by main.js, never over HTTP, so a web request cannot name a file.
+ */
+function importFile(filePath) {
+    if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) throw new Error('Invalid file path');
+    const ext = path.extname(filePath).toLowerCase();
+    if (!ALLOWED_EXTS.includes(ext)) throw new Error(`Unsupported format: ${ext || 'none'}`);
+    const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+    if (!stat || !stat.isFile()) throw new Error('File not found');
+    if (WORK_DIRS.some(dir => storage.isInside(filePath, dir))) {
+        throw new Error('This file is in a temporary folder that VideoForge cleans. Move it to another folder first.');
+    }
+
+    const id = uuidv4();
+    const originalName = path.basename(filePath);
+    addJob(id, originalName, filePath);
+    return { id, originalName, size: stat.size, ext };
+}
+
+// Browser mode cannot see file paths, so it still sends a copy
 // ─── POST /api/upload ───────────────────────────────────────────────
 app.post('/api/upload', upload.single('video'), (req, res) => {
     if (!req.file) {
@@ -210,14 +240,7 @@ app.post('/api/upload', upload.single('video'), (req, res) => {
     const fileId = path.basename(req.file.filename, path.extname(req.file.filename));
     const ext = path.extname(req.file.originalname).toLowerCase();
 
-    jobs.set(fileId, {
-        originalName: req.file.originalname,
-        inputPath: req.file.path,
-        inputExt: ext,
-        status: 'uploaded',
-        progress: 0,
-        stage: '',
-    });
+    addJob(fileId, req.file.originalname, req.file.path);
 
     res.json({
         id: fileId,
@@ -227,158 +250,62 @@ app.post('/api/upload', upload.single('video'), (req, res) => {
     });
 });
 
-// ─── GET /api/stream/:id ────────────────────────────────────────────
-// Stream the uploaded file back for video preview in the browser
+// ─── GET /api/stream/:id (The original file, for direct preview) ────
 app.get('/api/stream/:id', (req, res) => {
     const job = getOrCreateJob(req.params.id);
     if (!job) return res.status(404).json({ error: 'File not found' });
-
-    const filePath = job.inputPath;
-    if (!fs.existsSync(filePath)) {
-        return res.status(404).json({ error: 'File not found on disk' });
-    }
-
-    const stat = fs.statSync(filePath);
-    const fileSize = stat.size;
-    const range = req.headers.range;
-
-    // Determine MIME type
-    const extToMime = {
-        '.mp4': 'video/mp4',
-        '.avi': 'video/x-msvideo',
-        '.mkv': 'video/x-matroska',
-        '.mov': 'video/quicktime',
-        '.webm': 'video/webm',
-        '.flv': 'video/x-flv',
-        '.mpeg': 'video/mpeg',
-        '.mpg': 'video/mpeg',
-        '.3gp': 'video/3gpp',
-        '.dat': 'video/mpeg',
-    };
-    const mime = extToMime[job.inputExt] || 'video/mp4';
-
-    if (range) {
-        const parts = range.replace(/bytes=/, '').split('-');
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-        const chunkSize = end - start + 1;
-
-        const file = fs.createReadStream(filePath, { start, end });
-        const head = {
-            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-            'Accept-Ranges': 'bytes',
-            'Content-Length': chunkSize,
-            'Content-Type': mime,
-        };
-
-        res.writeHead(206, head);
-        file.pipe(res);
-    } else {
-        const head = {
-            'Content-Length': fileSize,
-            'Content-Type': mime,
-        };
-        res.writeHead(200, head);
-        fs.createReadStream(filePath).pipe(res);
-    }
+    sendMedia(res, job.inputPath, job.playType);
 });
 
-// ─── GET /api/stream/:id (Stream original file with HTTP Range support for seeking) ───
-app.get('/api/stream/:id', (req, res) => {
+// sendFile handles seeking, invalid ranges and closed connections
+function sendMedia(res, file, type) {
+    const headers = type ? { 'Content-Type': type } : {};
+    res.sendFile(path.resolve(file), { headers, dotfiles: 'allow' }, (err) => {
+        if (err && !res.headersSent) res.status(404).json({ error: 'File not found' });
+    });
+}
+
+// ─── GET /api/preview/:id (Short clip for files the player cannot open) ───
+app.get('/api/preview/:id', async (req, res) => {
     const job = getOrCreateJob(req.params.id);
     if (!job) return res.status(404).json({ error: 'File not found' });
 
-    const filePath = job.inputPath;
-    if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'Source file missing' });
-
-    const stat = fs.statSync(filePath);
-    const fileSize = stat.size;
-    const range = req.headers.range;
-
-    // Determine MIME type
-    const extToMime = {
-        '.mp4': 'video/mp4', '.webm': 'video/webm', '.mkv': 'video/x-matroska',
-        '.avi': 'video/x-msvideo', '.mov': 'video/quicktime', '.flv': 'video/x-flv',
-        '.mpeg': 'video/mpeg', '.mpg': 'video/mpeg', '.3gp': 'video/3gpp',
-        '.vob': 'video/mpeg', '.dat': 'video/mpeg'
-    };
-    const mime = extToMime[job.inputExt] || 'application/octet-stream';
-
-    if (range) {
-        const parts = range.replace(/bytes=/, '').split('-');
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-        const chunkSize = end - start + 1;
-
-        res.writeHead(206, {
-            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-            'Accept-Ranges': 'bytes',
-            'Content-Length': chunkSize,
-            'Content-Type': mime,
-        });
-        fs.createReadStream(filePath, { start, end }).pipe(res);
-    } else {
-        res.writeHead(200, {
-            'Content-Length': fileSize,
-            'Content-Type': mime,
-            'Accept-Ranges': 'bytes',
-        });
-        fs.createReadStream(filePath).pipe(res);
+    const file = path.join(aiUpscaler.TEMP_DIR, `preview_${req.params.id}.mp4`);
+    try {
+        // The player asks several times, but the clip is made once
+        if (!fs.existsSync(file)) {
+            job.previewClip ??= makePreviewClip(job, file).finally(() => { job.previewClip = null; });
+            await job.previewClip;
+        }
+        sendMedia(res, file, 'video/mp4');
+    } catch (err) {
+        console.error('[Preview] Could not make a clip:', err.message);
+        res.status(500).json({ error: 'No preview for this file' });
     }
 });
 
-// ─── GET /api/preview/:id (Full-duration H.264 preview for legacy .DAT / .VOB / .AVI) ───
-app.get('/api/preview/:id', (req, res) => {
-    const job = getOrCreateJob(req.params.id);
-    if (!job) return res.status(404).json({ error: 'File not found' });
-
-    // For standard web MP4/WebM files, stream the original file directly with Range support
-    if (job.inputExt === '.mp4' || job.inputExt === '.webm') {
-        return res.redirect(`/api/stream/${req.params.id}`);
-    }
-
-    const tempDir = aiUpscaler.TEMP_DIR || path.join(__dirname, 'temp');
-    if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
-
-    const previewPath = path.join(tempDir, `preview_${req.params.id}.mp4`);
-
-    // If preview MP4 already exists, serve directly
-    if (fs.existsSync(previewPath)) {
-        return res.sendFile(previewPath);
-    }
-
-    // For legacy formats (.dat, .vob, .avi, .flv, .3gp, .mpeg), generate a full-duration H.264 MP4 preview
-    console.log(`[Preview] Generating full-duration preview for legacy asset ${req.params.id} (${job.inputExt})...`);
-
-    let cmd = ffmpeg(job.inputPath);
-    if (job.inputExt === '.dat') {
-        cmd = cmd.inputFormat('mpeg');
-    }
-
-    // Tracked so it is stopped when the app quits
-    control.trackCommand({}, cmd);
-    cmd.outputOptions([
-        '-vf', 'scale=640:-2:flags=fast_bilinear',
-        '-c:v', 'libx264',
-        '-preset', 'ultrafast',
-        '-crf', '28',
-        '-pix_fmt', 'yuv420p',
-        '-c:a', 'aac',
-        '-b:a', '96k',
-        '-movflags', '+faststart'
-    ])
-        .output(previewPath)
-        .on('end', () => {
-            console.log(`[Preview] Full-duration MP4 preview generated: ${previewPath}`);
-            res.sendFile(previewPath);
-        })
-        .on('error', (err) => {
-            console.error('[Preview] Preview generation error, falling back to direct stream:', err.message);
-            storage.discardPart(previewPath);
-            res.redirect(`/api/stream/${req.params.id}`);
-        })
-        .run();
-});
+function makePreviewClip(job, file) {
+    const partPath = storage.partPathFor(file, 'clip');
+    return new Promise((resolve, reject) => {
+        const cmd = ffmpeg(job.inputPath);
+        if (job.inputExt === '.dat') cmd.inputFormat('mpeg');
+        control.trackCommand({}, cmd); // stopped when the app quits
+        cmd.outputOptions(CLIP_OPTIONS)
+            .on('end', () => {
+                try {
+                    fs.renameSync(partPath, file); // never serve a half-written clip
+                    resolve();
+                } catch (err) {
+                    reject(err);
+                }
+            })
+            .on('error', (err) => {
+                storage.discardPart(partPath);
+                reject(err);
+            })
+            .save(partPath);
+    });
+}
 
 // ─── POST /api/clear-cache (Free uploads and temp files, never exports) ───
 app.post('/api/clear-cache', (req, res) => {
@@ -407,6 +334,7 @@ app.get('/api/probe/:id', (req, res) => {
             return res.status(500).json({ error: 'Failed to analyze video file metadata.' });
         }
 
+        job.playType = directPlayType(metadata);
         const videoStream = metadata.streams.find(s => s.codec_type === 'video');
         const audioStream = metadata.streams.find(s => s.codec_type === 'audio');
 
@@ -428,6 +356,8 @@ app.get('/api/probe/:id', (req, res) => {
         }
 
         const info = {
+            preview: job.playType ? 'direct' : 'clip',
+            clipSeconds: CLIP_SECONDS,
             container: metadata.format.format_long_name || metadata.format.format_name || 'Unknown',
             duration: metadata.format.duration ? parseFloat(metadata.format.duration).toFixed(2) : 'N/A',
             bitrate: metadata.format.bit_rate ? Math.round(parseInt(metadata.format.bit_rate) / 1000) : 'N/A',
@@ -454,17 +384,57 @@ app.get('/api/probe/:id', (req, res) => {
 });
 
 // ─── GET /api/ai-status ─────────────────────────────────────────────
-app.get('/api/ai-status', async (req, res) => {
-    aiStatus = await aiUpscaler.checkAIAvailability();
-    res.json(aiStatus);
+app.get('/api/ai-status', (req, res) => {
+    res.json({ ...aiStatus, ffmpegFound, encoders: encoders && encoders.map(name => LABELS[name]) });
 });
 
+// Check again, for example after installing AI or a graphics driver
+app.post('/api/ai-check', (req, res) => {
+    if (!aiStatus.checking) checkAI();
+    res.json({ checking: true });
+});
+
+/** Runs in the background. The first use of a GPU can be slow. */
+async function checkAI() {
+    aiStatus = { checking: true, available: false };
+    aiStatus = { checking: false, ...await aiUpscaler.checkAIAvailability() };
+    console.log(`[AI] ${aiStatus.available ? `Using ${aiStatus.gpu.name}` : 'Not available'}${aiStatus.warning ? `. ${aiStatus.warning}` : ''}`);
+}
+
+// ─── POST /api/ai-estimate (Time a few frames before a long export) ─
+app.post('/api/ai-estimate', async (req, res) => {
+    const { id, upscaleMode, aiModel, deinterlace, denoise } = req.body;
+    const job = getOrCreateJob(id);
+    if (!job) return res.status(404).json({ error: 'File not found' });
+    const problem = aiProblem(upscaleMode, aiModel);
+    if (problem) return res.status(problem.status).json({ error: problem.error });
+
+    // Timing next to a running AI export would be wrong and slow both down
+    if ([...jobs.values()].some(other => other.useAI && storage.isRunningOrQueued(other))) return res.json({ busy: true });
+    try {
+        res.json(await aiUpscaler.estimateTime(job, {
+            ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, scale: AI_SCALES[upscaleMode], deinterlace, denoise
+        }));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/** Why an AI request cannot run, or null. */
+function aiProblem(upscaleMode, aiModel) {
+    if (!AI_SCALES[upscaleMode]) return { status: 400, error: `Invalid AI scale '${upscaleMode}'` };
+    if (!AI_MODELS.includes(aiModel)) return { status: 400, error: `Invalid AI model '${aiModel}'` };
+    if (aiStatus.checking) return { status: 409, error: 'Still checking the GPU. Try again in a moment.' };
+    if (!aiStatus.available) return { status: 409, error: aiStatus.warning };
+    return null;
+}
 // ─── Codec/format mappings ──────────────────────────────────────────
 function getCodecSettings(format, quality) {
+    // The NVENC values give about the same quality (VMAF) and size as the CRF values
     const qualityMap = {
-        high: { crf: 18, vp9Crf: 25, mpegQ: 2, audioBitrate: '192k', preset: 'medium' },
-        medium: { crf: 23, vp9Crf: 31, mpegQ: 5, audioBitrate: '128k', preset: 'fast' },
-        low: { crf: 28, vp9Crf: 38, mpegQ: 8, audioBitrate: '96k', preset: 'veryfast' },
+        high: { crf: 18, nvencCq: 19, vp9Crf: 25, mpegQ: 2, audioBitrate: '192k', preset: 'medium' },
+        medium: { crf: 23, nvencCq: 25, vp9Crf: 31, mpegQ: 5, audioBitrate: '128k', preset: 'fast' },
+        low: { crf: 28, nvencCq: 34, vp9Crf: 38, mpegQ: 8, audioBitrate: '96k', preset: 'veryfast' },
     };
 
     const q = qualityMap[quality] || qualityMap.medium;
@@ -620,8 +590,10 @@ let customOutputDir = null;
 const VALID_FORMATS = ['mp4', 'avi', 'mkv', 'mov', 'webm', 'flv', '3gp', 'mpeg', 'gif', 'mp3', 'wav', 'aac', 'flac'];
 const VALID_QUALITIES = ['high', 'medium', 'low'];
 const VALID_RESOLUTIONS = ['source', '3840x2160', '2560x1440', '1920x1080', '1280x720', '854x480'];
-const AI_MODES = ['2x', '4x', 'ai-enhance'];
-const VALID_UPSCALE_MODES = ['2x', '4x', 'ai-enhance', 'denoise', 'sharpen'];
+const AI_SCALES = { '2x': 2, '4x': 4 };
+const AI_MODELS = ['real', 'fast'];
+const VALID_UPSCALE_MODES = ['2x', '4x', 'denoise', 'sharpen'];
+const VALID_ENCODERS = ['gpu', 'cpu'];
 
 function sanitizeFilename(name, fallback) {
     if (!name || typeof name !== 'string') return fallback;
@@ -642,6 +614,9 @@ app.post('/api/convert', (req, res) => {
         upscale = false,
         upscaleMode = '2x',
         aiUpscale = false,
+        aiModel = 'real',
+        denoise = false, // light denoise before the AI
+        encoder = 'gpu',
         deinterlace = false,
         outputDir = null
     } = req.body;
@@ -659,6 +634,9 @@ app.post('/api/convert', (req, res) => {
     if (!VALID_UPSCALE_MODES.includes(upscaleMode)) {
         return res.status(400).json({ error: `Invalid upscale mode '${upscaleMode}'` });
     }
+    if (!VALID_ENCODERS.includes(encoder)) {
+        return res.status(400).json({ error: `Invalid encoder '${encoder}'` });
+    }
 
     const job = getOrCreateJob(id);
     if (!job) return res.status(404).json({ error: 'File not found' });
@@ -666,16 +644,19 @@ app.post('/api/convert', (req, res) => {
         return res.status(409).json({ error: 'Conversion already in progress or queued' });
     }
     if (!fs.existsSync(job.inputPath)) {
-        return res.status(404).json({ error: 'The imported file is no longer available. Please import it again.' });
+        return res.status(404).json({ error: 'The imported file was moved or deleted. Please import it again.' });
     }
 
     // Without AI, refuse the request. A plain resize must never pass as AI.
-    const useAI = (upscale || aiUpscale) && AI_MODES.includes(upscaleMode);
-    if (useAI && !aiStatus.available) {
-        return res.status(409).json({ error: aiStatus.warning || 'AI not installed' });
+    const settings = getCodecSettings(format, quality);
+    const isAudioOnly = !settings.vcodec && format !== 'gif';
+    const useAI = Boolean((upscale || aiUpscale) && AI_SCALES[upscaleMode] && !isAudioOnly);
+    if (useAI) {
+        if (format === 'gif') return res.status(400).json({ error: 'GIFs are always 480 pixels wide, so AI upscaling has no use. Choose a video format.' });
+        const problem = aiProblem(upscaleMode, aiModel);
+        if (problem) return res.status(problem.status).json({ error: problem.error });
     }
 
-    const settings = getCodecSettings(format, quality);
     const defaultBaseName = path.basename(job.originalName, path.extname(job.originalName));
     const finalBaseName = sanitizeFilename(outputName, defaultBaseName);
 
@@ -695,7 +676,7 @@ app.post('/api/convert', (req, res) => {
     job.progress = 0;
     job.stage = 'Queued';
     job.warning = job.error = job.speed = job.eta = null;
-    job.startedAt = job.endTime = null;
+    job.startedAt = job.endTime = job.encoder = null;
     job.cancelRequested = false;
     job.outputPath = outputPath;
     job.outputFileName = outputFileName;
@@ -705,17 +686,16 @@ app.post('/api/convert', (req, res) => {
 
     console.log(`[Convert] Queued ${useAI ? 'AI' : 'FFmpeg'} job ${id}: ${outputPath}`);
     const queue = useAI ? aiQueue : standardQueue;
-    job.finished = queue.add(job, () => runJob(job, partPath, () => useAI
-        ? aiUpscaler.processVideoWithAI(job, {
-            inputPath: job.inputPath,
-            outputPath: partPath,
-            format,
-            quality,
-            scale: upscaleMode === 'ai-enhance' ? '4x' : upscaleMode,
-            formatSettings: settings
-        })
-        : runFFmpegPipeline(job, { format, resolution, upscale, upscaleMode, deinterlace, settings, partPath })
-    ));
+    job.useAI = useAI;
+    const ai = aiStatus; // a new GPU check must not change a waiting job
+    job.finished = queue.add(job, () => runJob(job, partPath, async () => {
+        const gpuEncoders = encoder === 'gpu' ? await encoderCheck : [];
+        if (!useAI) return runFFmpegPipeline(job, { format, resolution, upscale, upscaleMode, deinterlace, settings, partPath, gpuEncoders });
+        return aiUpscaler.processVideoWithAI(job, {
+            ai, ffmpegPath: ffmpegBinary, gpuEncoders, format, settings, resolution,
+            scale: AI_SCALES[upscaleMode], model: aiModel, deinterlace, denoise, partPath
+        });
+    }));
 
     res.json({ message: 'Conversion started', outputFileName });
 });
@@ -801,7 +781,41 @@ app.post('/api/cancel/:id', async (req, res) => {
 });
 
 // ─── Standard FFmpeg Pipeline ───────────────────────────────────────
-function runFFmpegPipeline(job, options) {
+async function runFFmpegPipeline(job, options) {
+    const { format, resolution, settings, partPath } = options;
+    let encoders = [settings.vcodec];
+    if (settings.vcodec === 'libx264') {
+        const maxSide = await longestSide(job.inputPath, resolution);
+        encoders = chooseEncoders(format, maxSide, options.gpuEncoders);
+    }
+
+    for (const [i, encoder] of encoders.entries()) {
+        control.throwIfCancelled(job);
+        job.encoder = LABELS[encoder] || null;
+        try {
+            return await runFFmpeg(job, options, encoder);
+        } catch (err) {
+            if (job.cancelRequested || i === encoders.length - 1) throw err;
+            console.warn(`[Convert] ${encoder} failed, trying ${encoders[i + 1]}: ${err.message}`);
+            storage.discardPart(partPath);
+            job.progress = 0;
+            job.speed = job.eta = null;
+        }
+    }
+}
+
+/** Longest side of the exported video. Infinity (so: CPU) if the source cannot be read. */
+function longestSide(inputPath, resolution) {
+    if (resolution !== 'source') return Math.max(...resolution.split('x').map(Number));
+    return new Promise((resolve) => {
+        ffmpeg.ffprobe(inputPath, (err, metadata) => {
+            const video = err ? null : metadata.streams.find(s => s.codec_type === 'video');
+            resolve(video ? Math.max(video.width, video.height) : Infinity);
+        });
+    });
+}
+
+function runFFmpeg(job, options, encoder) {
     return new Promise((resolve, reject) => {
         const { format, resolution, upscale, upscaleMode, settings, partPath } = options;
 
@@ -816,7 +830,7 @@ function runFFmpegPipeline(job, options) {
         // Handle Audio Extraction or GIF separately
         if (format === 'gif') {
             cmd = cmd
-                .outputOptions(['-vf', 'fps=10,scale=480:-1:flags=lanczos', '-loop', '0'])
+                .outputOptions(['-vf', "fps=10,scale=480:'trunc(480/dar)':flags=lanczos,setsar=1", '-loop', '0'])
                 .toFormat('gif');
         } else if (settings.vcodec === null) {
             // Audio extraction mode
@@ -824,7 +838,7 @@ function runFFmpegPipeline(job, options) {
             if (settings.extraArgs.length > 0) cmd = cmd.outputOptions(settings.extraArgs);
         } else {
             // Video codec
-            cmd = cmd.videoCodec(settings.vcodec);
+            cmd = cmd.videoCodec(encoder);
 
             // Audio codec
             cmd = cmd.audioCodec(settings.acodec);
@@ -833,13 +847,7 @@ function runFFmpegPipeline(job, options) {
             }
 
             // Quality options
-            if (settings.vcodec === 'libx264' || settings.vcodec === 'libx265') {
-                cmd = cmd.outputOptions([`-crf`, `${settings.crf}`, `-preset`, `${settings.preset || 'medium'}`]);
-            } else if (settings.vcodec === 'libvpx-vp9') {
-                cmd = cmd.outputOptions([`-crf`, `${settings.vp9Crf || 31}`, '-b:v', '0']);
-            } else if (settings.vcodec === 'mpeg2video') {
-                cmd = cmd.outputOptions([`-q:v`, `${settings.mpegQ || 5}`]);
-            }
+            cmd = cmd.outputOptions(encoderOptions(encoder, format, settings));
 
             // Build video filter chain
             const vfFilters = [];
@@ -851,11 +859,13 @@ function runFFmpegPipeline(job, options) {
 
             // Resolution scaling
             if (resolution !== 'source') {
+                // 'dar' is the shape the video is shown in. DVD and VCD pixels are not
+                // square, so using the stored width and height would distort them.
                 const [w, h] = resolution.split('x');
-                vfFilters.push(`scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2`);
+                vfFilters.push(`scale='trunc(min(${w},${h}*dar)/2)*2':'trunc(min(${h},${w}/dar)/2)*2',setsar=1,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2`);
             }
 
-            // FFmpeg filters. 2x, 4x and AI Enhance always use the AI pipeline.
+            // FFmpeg filters. 2x and 4x always use the AI pipeline.
             if (upscale) {
                 if (upscaleMode === 'denoise') {
                     vfFilters.push('hqdn3d=4:3:6:4.5');
@@ -908,6 +918,7 @@ function describeJob(job) {
         elapsed: job.startedAt ? Math.round(((job.endTime || Date.now()) - job.startedAt) / 1000) : 0,
         speed: job.speed || null,
         eta: job.eta ?? null,
+        encoder: job.encoder || null,
         warning: job.warning || null,
         error: job.error || null,
     };
@@ -988,18 +999,21 @@ function cleanupOldFiles() {
 
 // ─── Start server ───────────────────────────────────────────────────
 async function start(port = PORT, { token = null } = {}) {
-    await checkFFmpeg();
+    WORK_DIRS.forEach(d => fs.mkdirSync(d, { recursive: true }));
+    const server = await listen(port, token);
+    runStartupChecks(); // not awaited, so the app opens at once
+    return server;
+}
 
-    // Check AI tool availability
-    aiStatus = await aiUpscaler.checkAIAvailability();
-    if (aiStatus.available) {
-        const gpuName = aiStatus.gpu ? aiStatus.gpu.name : 'Default GPU';
-        console.log(`✅ Real-ESRGAN detected at: ${aiStatus.path}`);
-        console.log(`🚀 GPU Acceleration Enabled: "${gpuName}"`);
-    } else {
-        console.log(`⚠️  AI upscaling disabled. ${aiStatus.warning}`);
-    }
+async function runStartupChecks() {
+    encoderCheck = findWorkingEncoders(ffmpegBinary);
+    checkAI();
+    ffmpegFound = await checkFFmpeg();
+    encoders = await encoderCheck;
+    console.log(`[Startup] GPU encoders: ${encoders.join(', ') || 'none, using the CPU'}`);
+}
 
+function listen(port, token) {
     return new Promise((resolve, reject) => {
         // This computer only, never the network
         const server = app.listen(port, '127.0.0.1', () => {
@@ -1014,12 +1028,7 @@ async function start(port = PORT, { token = null } = {}) {
         });
 
         server.on('error', (err) => {
-            if (err.code === 'EADDRINUSE') {
-                console.error(`\n❌ Port ${port} is already in use.`);
-                console.error(`   Either stop the other process or use a different port.`);
-            } else {
-                console.error('Server error:', err);
-            }
+            console.error(err.code === 'EADDRINUSE' ? `Port ${port} is already in use.` : `Server error: ${err.message}`);
             reject(err);
         });
     });
@@ -1044,5 +1053,5 @@ if (require.main === module) {
     start().catch(() => process.exit(1));
 }
 
-module.exports = { app, start, shutdown, activeJobs, jobs, cleanupOldFiles };
+module.exports = { app, start, shutdown, importFile, activeJobs, jobs, cleanupOldFiles };
 

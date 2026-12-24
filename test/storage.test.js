@@ -165,6 +165,7 @@ test('jobs queued together with one name get _1, _2, _3', async () => {
     write(path.join(exportDir, 'clip.mp4'), 'first export');
     const names = ['a', 'b', 'c'].map(id => { addJob(id); return convert(id).outputFileName; });
     assert.deepEqual(names, ['clip_1.mp4', 'clip_2.mp4', 'clip_3.mp4']);
+    await tick();
     assert.equal(encodes.length, 2); // two run, the third waits
 
     while (encodes.length) { encodes.shift().succeed(); await tick(); }
@@ -177,6 +178,7 @@ test('a file that appears during the encode is not overwritten', async () => {
     const job = addJob('a');
     assert.equal(convert('a').outputFileName, 'clip.mp4');
     write(path.join(exportDir, 'clip.mp4'), 'from another program');
+    await tick();
     encodes.shift().succeed();
     await tick();
     assert.equal(read('clip.mp4'), 'from another program');
@@ -188,6 +190,7 @@ test('a failed export leaves existing files alone and no partial file', async ()
     write(path.join(exportDir, 'clip.mp4'), 'first export');
     const job = addJob('a');
     convert('a');
+    await tick();
     encodes.shift().fail();
     await tick();
     assert.equal(job.status, 'error');
@@ -204,6 +207,7 @@ test('files in the old outputs folder stay untouched', async () => {
     Object.values(cleaners).forEach(clean => clean());
     addJob('a');
     convert('a');
+    await tick();
     encodes.shift().succeed();
     await tick();
 

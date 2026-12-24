@@ -18,7 +18,6 @@ let upscaleOn = false;
 let selectedScale = '2x';
 let probeData = null;
 let aiAvailable = false;
-let currentObjectUrl = null; // For video preview blob URL
 
 // DOM refs
 const dropZone = document.getElementById('dropZone');
@@ -61,40 +60,81 @@ async function checkAIStatus() {
         const res = await fetch(`${API}/api/ai-status`);
         const data = await res.json();
         aiData = data;
-        aiAvailable = data.available && data.gpuDetected;
+        if (data.checking || data.ffmpegFound === null || !data.encoders) setTimeout(checkAIStatus, 300);
+        showEngineStatus(data);
 
+        aiAvailable = !data.checking && data.available;
         if (aiBadge) {
             aiBadge.classList.toggle('ai-ready', aiAvailable);
-            aiBadge.classList.toggle('ai-off', !aiAvailable);
-            if (aiAvailable) aiBadge.textContent = `AI Ready (${data.gpu.name})`;
+            aiBadge.classList.toggle('ai-off', !aiAvailable && !data.checking);
+            if (data.checking) aiBadge.textContent = 'Checking GPU…';
+            else if (aiAvailable) aiBadge.textContent = `AI Ready (${data.gpu.name})`;
             else aiBadge.textContent = data.installed ? 'NO GPU' : 'AI not installed';
         }
-        updateAIButtons(data.warning);
+        updateAIButtons();
     } catch (e) {
         aiAvailable = false;
+        aiData = { warning: 'Could not check if AI is installed.' };
         if (aiBadge) {
             aiBadge.textContent = 'AI status unknown';
             aiBadge.classList.remove('ai-ready');
             aiBadge.classList.add('ai-off');
         }
-        updateAIButtons('Could not check if AI is installed.');
+        updateAIButtons();
     }
 }
 checkAIStatus();
 
-// 2x, 4x and AI Enhance need Real-ESRGAN. Denoise and Sharpen are FFmpeg filters.
-const AI_SCALES = ['2x', '4x', 'ai-enhance'];
+let ffmpegWarningShown = false;
+function showEngineStatus({ ffmpegFound, encoders }) {
+    if (ffmpegFound !== null) document.getElementById('engineBadge').textContent = ffmpegFound ? 'FFMPEG STABLE' : 'FFMPEG MISSING';
+    if (ffmpegFound === false && !ffmpegWarningShown) {
+        ffmpegWarningShown = true;
+        showError('FFmpeg was not found, so files cannot be opened or exported.');
+    }
+    if (encoders && encoders.length === 0) {
+        const select = document.getElementById('encoderSelect');
+        select.options[0].disabled = true;
+        select.options[0].textContent = 'Fast (GPU) – not available';
+        select.value = 'cpu';
+    }
+}
 
-function updateAIButtons(reason) {
-    if (!aiAvailable && AI_SCALES.includes(selectedScale)) selectedScale = null;
-    if (aiAvailable && !selectedScale) selectedScale = '2x';
+// Look for the GPU again, for example after a driver update
+async function recheckAI() {
+    try {
+        await fetch(`${API}/api/ai-check`, { method: 'POST' });
+    } catch (e) { /* checkAIStatus reports it */ }
+    checkAIStatus();
+}
+document.getElementById('aiCheckBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    recheckAI();
+});
+
+// 2x and 4x need Real-ESRGAN. Denoise and Sharpen are FFmpeg filters.
+const AI_SCALES = ['2x', '4x'];
+
+function updateAIButtons() {
+    const checking = Boolean(aiData.checking);
+    if (!checking) {
+        if (!aiAvailable && AI_SCALES.includes(selectedScale)) selectedScale = null;
+        if (aiAvailable && !selectedScale) selectedScale = '2x';
+    }
+    const reason = checking ? 'Checking GPU…' : aiData.warning || '';
     document.querySelectorAll('.scale-btn').forEach(btn => {
         btn.disabled = !aiAvailable && AI_SCALES.includes(btn.dataset.scale);
         btn.title = btn.disabled ? reason : '';
         btn.classList.toggle('active', btn.dataset.scale === selectedScale);
     });
-    const note = document.getElementById('aiNote');
-    if (note) note.textContent = aiAvailable ? '' : `${reason} Denoise and Sharpen still work.`;
+    document.getElementById('aiNote').textContent = aiAvailable || checking ? reason : `${reason} Denoise and Sharpen still work.`;
+    document.getElementById('aiCheckBtn').style.display = !checking && reason ? '' : 'none';
+    showAIOptions();
+}
+
+// The model and light denoise only apply to 2x and 4x
+function showAIOptions() {
+    document.getElementById('aiOptions').style.display = aiAvailable && AI_SCALES.includes(selectedScale) ? '' : 'none';
 }
 
 // ─── Drag & Drop & Import Handler ──────────────────────────
@@ -131,36 +171,42 @@ if (fileInput) {
 }
 
 // ─── History & Recent Asset Persistence ────────────────────
-function saveToHistory(id, jobData, format) {
+function readStored(key) {
     try {
-        const history = JSON.parse(localStorage.getItem('vf_history') || '[]');
-        const record = {
-            id,
-            name: jobData.fileName,
-            format: format.toUpperCase(),
-            outputSize: jobData.outputSize || 0,
-            conversionTime: jobData.conversionTime || '0',
-            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            date: new Date().toLocaleDateString()
-        };
-        history.unshift(record);
-        if (history.length > 30) history.pop();
-        localStorage.setItem('vf_history', JSON.stringify(history));
-    } catch (e) {
-        console.error('Failed to save history', e);
-    }
-}
-
-function getHistory() {
-    try {
-        return JSON.parse(localStorage.getItem('vf_history') || '[]');
+        return JSON.parse(localStorage.getItem(key)) || [];
     } catch (e) {
         return [];
     }
 }
 
+let library = { history: readStored('vf_history'), recent: readStored('vf_recent') };
+
+// The desktop app keeps the lists in a file. localStorage is lost when the port changes.
+window.videoforge?.loadLibrary().then(saved => { if (saved) library = saved; });
+
+function saveLibrary() {
+    localStorage.setItem('vf_history', JSON.stringify(library.history));
+    localStorage.setItem('vf_recent', JSON.stringify(library.recent));
+    window.videoforge?.saveLibrary(library);
+}
+
+function saveToHistory(id, jobData, format) {
+    library.history.unshift({
+        id,
+        name: jobData.fileName,
+        format: format.toUpperCase(),
+        outputSize: jobData.outputSize || 0,
+        conversionTime: jobData.conversionTime || '0',
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        date: new Date().toLocaleDateString()
+    });
+    library.history.length = Math.min(library.history.length, 30);
+    saveLibrary();
+}
+
 function clearHistory() {
-    localStorage.removeItem('vf_history');
+    library.history = [];
+    saveLibrary();
 }
 
 async function clearServerCache() {
@@ -179,34 +225,20 @@ async function clearServerCache() {
 }
 
 function saveToRecent(fileData) {
-    try {
-        const recent = JSON.parse(localStorage.getItem('vf_recent') || '[]');
-        const record = {
-            id: fileData.id,
-            name: fileData.originalName,
-            size: fileData.size,
-            ext: fileData.ext,
-            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-        };
-        const filtered = recent.filter(r => r.id !== record.id);
-        filtered.unshift(record);
-        if (filtered.length > 20) filtered.pop();
-        localStorage.setItem('vf_recent', JSON.stringify(filtered));
-    } catch (e) {
-        console.error('Failed to save recent', e);
-    }
-}
-
-function getRecent() {
-    try {
-        return JSON.parse(localStorage.getItem('vf_recent') || '[]');
-    } catch (e) {
-        return [];
-    }
+    library.recent.unshift({
+        id: fileData.id,
+        name: fileData.originalName,
+        size: fileData.size,
+        ext: fileData.ext,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    });
+    library.recent.length = Math.min(library.recent.length, 20);
+    saveLibrary();
 }
 
 function clearRecent() {
-    localStorage.removeItem('vf_recent');
+    library.recent = [];
+    saveLibrary();
 }
 
 // ─── Format buttons ─────────────────────────────────────────
@@ -233,6 +265,7 @@ document.querySelectorAll('.scale-btn').forEach(btn => {
         document.querySelectorAll('.scale-btn').forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
         selectedScale = btn.dataset.scale;
+        showAIOptions();
 
         // Auto-enable upscaling when any scale preset button is clicked
         upscaleOn = true;
@@ -362,67 +395,39 @@ if (dlBtn) {
     document.addEventListener('click', () => closeActiveMenu());
 })();
 
-// ─── Optimized Video Preview Player (Big Files & Legacy Codecs) ───
-let isNativeBrowserFormat = false;
+// ─── Video Preview Player ───────────────────────────────────
+function showMonitorMessage(title, text) {
+    videoPlayer.style.display = 'none';
+    if (!monitorOverlay) return;
+    Object.assign(monitorOverlay.style, { display: 'flex', flexDirection: 'column', gap: '8px', padding: '20px', textAlign: 'center' });
+    monitorOverlay.innerHTML = `
+        <div style="font-size: 28px; margin-bottom: 2px;">🎬</div>
+        <div style="font-size: 14px; font-weight: 700; color: #f39c12;">${escapeHtml(title)}</div>
+        <div style="font-size: 12px; color: var(--text-secondary); max-width: 520px; line-height: 1.5;">${escapeHtml(text)}</div>
+    `;
+}
 
-function setupVideoPreview(file) {
+// Play the original if possible, otherwise a short clip made by the server
+function setupVideoPreview(id, preview) {
     if (!videoPlayer) return;
+    let usingClip = preview === 'clip';
 
-    // Revoke old blob URL
-    if (currentObjectUrl) {
-        URL.revokeObjectURL(currentObjectUrl);
-        currentObjectUrl = null;
-    }
-
-    const ext = file.name.split('.').pop().toLowerCase();
-    isNativeBrowserFormat = ['mp4', 'webm'].includes(ext);
-
-    if (isNativeBrowserFormat) {
-        currentObjectUrl = URL.createObjectURL(file);
-        videoPlayer.src = currentObjectUrl;
+    const load = () => {
+        videoPlayer.src = `${API}/api/${usingClip ? 'preview' : 'stream'}/${id}`;
         videoPlayer.preload = 'metadata';
-        videoPlayer.style.display = 'block';
-        if (monitorOverlay) monitorOverlay.style.display = 'none';
-    } else {
-        videoPlayer.style.display = 'none';
-        if (monitorOverlay) {
-            monitorOverlay.style.display = 'flex';
-            monitorOverlay.style.flexDirection = 'column';
-            monitorOverlay.style.gap = '8px';
-            monitorOverlay.style.padding = '20px';
-            monitorOverlay.style.textAlign = 'center';
-            monitorOverlay.innerHTML = `
-                <div style="font-size: 28px; margin-bottom: 2px;">🎬</div>
-                <div style="font-size: 14px; font-weight: 700; color: #f39c12;">LEGACY MEDIA CONTAINER (.${escapeHtml(ext.toUpperCase())})</div>
-                <div style="font-size: 12px; color: var(--text-secondary); max-width: 520px; line-height: 1.5;">
-                    If video preview is not loading, it's because the browser cannot natively render legacy file formats.<br>
-                    <strong style="color: var(--accent);">Don't force the app! You may proceed directly to convert or upscale your video to make it better!</strong>
-                </div>
-            `;
-        }
-    }
+        if (usingClip) showMonitorMessage('Preparing preview…', 'You can export without waiting for it.');
+    };
 
     videoPlayer.onerror = () => {
-        console.warn('[Player] HTML5 browser cannot render raw legacy video container');
-        videoPlayer.style.display = 'none';
-        if (monitorOverlay) {
-            monitorOverlay.style.display = 'flex';
-            monitorOverlay.style.flexDirection = 'column';
-            monitorOverlay.style.gap = '8px';
-            monitorOverlay.style.padding = '20px';
-            monitorOverlay.style.textAlign = 'center';
-            monitorOverlay.innerHTML = `
-                <div style="font-size: 28px; margin-bottom: 2px;">🎬</div>
-                <div style="font-size: 14px; font-weight: 700; color: #f39c12;">LEGACY MEDIA CONTAINER (.${escapeHtml(ext.toUpperCase())})</div>
-                <div style="font-size: 12px; color: var(--text-secondary); max-width: 520px; line-height: 1.5;">
-                    If video preview is not loading, it's because the browser cannot natively render legacy file formats.<br>
-                    <strong style="color: var(--accent);">Don't force the app! You may proceed directly to convert or upscale your video to make it better!</strong>
-                </div>
-            `;
-        }
+        if (id !== currentFileId || !videoPlayer.getAttribute('src')) return;
+        if (usingClip) return showMonitorMessage('No preview for this file', 'You can still export it.');
+        usingClip = true; // the player could not open the original after all
+        load();
     };
 
     videoPlayer.onloadedmetadata = () => {
+        videoPlayer.style.display = 'block';
+        if (monitorOverlay) monitorOverlay.style.display = 'none';
         updateTimecode(0, videoPlayer.duration);
     };
 
@@ -438,6 +443,8 @@ function setupVideoPreview(file) {
         if (monitorPlayBtn) monitorPlayBtn.style.display = '';
         if (monitorPauseBtn) monitorPauseBtn.style.display = 'none';
     };
+
+    load();
 }
 
 if (monitorPlayBtn) {
@@ -513,6 +520,20 @@ function sanitizeOutputName(name, fallbackName = 'output') {
     return clean;
 }
 
+// The desktop app opens the file where it is. A browser has to send a copy.
+async function sendToServer(file) {
+    const imported = await window.videoforge?.importFile(file);
+    if (imported?.error) throw new Error(imported.error);
+    if (imported) return imported;
+
+    const formData = new FormData();
+    formData.append('video', file);
+    const res = await fetch(`${API}/api/upload`, { method: 'POST', body: formData });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Upload failed');
+    return data;
+}
+
 // ─── Upload File ────────────────────────────────────────────
 async function uploadFile(file) {
     resetUI();
@@ -532,25 +553,10 @@ async function uploadFile(file) {
         outputNameInput.value = baseName;
     }
 
-    // Setup video preview with the local file
-    setupVideoPreview(file);
-
-    // Show loading state
-    probeInfoEl.innerHTML = '<div class="probe-loading"><span class="spinner"></span> Uploading & analyzing…</div>';
-
-    showToast('Uploading file…');
+    probeInfoEl.innerHTML = '<div class="probe-loading"><span class="spinner"></span> Analyzing…</div>';
 
     try {
-        const formData = new FormData();
-        formData.append('video', file);
-
-        const uploadRes = await fetch(`${API}/api/upload`, { method: 'POST', body: formData });
-        if (!uploadRes.ok) {
-            const err = await uploadRes.json();
-            throw new Error(err.error || 'Upload failed');
-        }
-
-        const data = await uploadRes.json();
+        const data = await sendToServer(file);
         currentFileId = data.id;
         saveToRecent(data);
 
@@ -566,13 +572,7 @@ async function uploadFile(file) {
         probeData = await probeRes.json();
         renderProbeInfo(probeData);
 
-        // Fast H.264 preview setup for legacy browser formats (.dat, .vob, .avi, .flv, .3gp)
-        if (videoPlayer && !isNativeBrowserFormat) {
-            videoPlayer.src = `${API}/api/preview/${data.id}`;
-            videoPlayer.preload = 'metadata';
-            videoPlayer.style.display = 'block';
-            if (monitorOverlay) monitorOverlay.style.display = 'none';
-        }
+        setupVideoPreview(data.id, probeData.preview);
 
         convertBtn.disabled = false;
         showToast('File ready for conversion');
@@ -606,9 +606,9 @@ function renderProbeInfo(info) {
 
     html += '</div>';
 
-    if (!isNativeBrowserFormat) {
+    if (info.preview === 'clip') {
         html += `<div style="margin-top: 12px; background: rgba(243, 156, 18, 0.12); border: 1px solid rgba(243, 156, 18, 0.35); border-radius: var(--radius); padding: 10px 14px; font-size: 12px; color: var(--text-primary); line-height: 1.4;">
-            <strong>💡 Legacy Format Notice:</strong> If video preview is not loading, it's because the browser cannot natively access raw legacy codecs. <strong>Don't force the app preview — you may proceed directly to convert or upscale your video to make it better!</strong>
+            <strong>💡 Short preview:</strong> The player cannot open this format, so the monitor shows the first ${Number(info.clipSeconds)} seconds. Exports always use the whole file.
         </div>`;
     }
 
@@ -675,7 +675,20 @@ async function startConvert() {
             upscaleMode: selectedScale || undefined,
             aiUpscale: isAIUpscale,
             deinterlace: deinterlaceChecked,
+            aiModel: document.getElementById('aiModelSelect').value,
+            denoise: document.getElementById('aiDenoiseCheck').checked,
+            encoder: document.getElementById('encoderSelect').value,
         };
+
+        const isAudioFormat = document.querySelector(`.fmt-btn[data-fmt="${format}"]`).classList.contains('fmt-audio');
+        let estimate = '';
+        if (isAIUpscale && !isAudioFormat && format !== 'gif') {
+            estimate = await confirmAITime(body);
+            if (estimate === null) {
+                if (id === currentFileId) convertBtn.style.display = '';
+                return;
+            }
+        }
 
         const res = await fetch(`${API}/api/convert`, {
             method: 'POST',
@@ -688,7 +701,7 @@ async function startConvert() {
             throw new Error(err.error || 'Conversion failed');
         }
 
-        showToast('Conversion started…');
+        showToast(`Conversion started… ${estimate}`);
 
         addQueueRow(id, currentOriginalName, format, probeData);
 
@@ -696,6 +709,70 @@ async function startConvert() {
         if (id === currentFileId) convertBtn.style.display = '';
         showError(err.message);
     }
+}
+
+// ─── Time estimate for AI exports ───────────────────────────
+const LONG_EXPORT_SECONDS = 30 * 60;
+
+/** Time a few frames. Returns a text with the estimate, or null if the user says no. */
+async function confirmAITime(body) {
+    convertBtn.style.display = '';
+    convertBtn.disabled = true;
+    convertBtn.textContent = 'TIMING A FEW FRAMES…';
+    let data;
+    try {
+        const res = await fetch(`${API}/api/ai-estimate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+        data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not estimate the time');
+    } finally {
+        convertBtn.disabled = !currentFileId;
+        convertBtn.textContent = 'START EXPORT';
+    }
+
+    if (data.busy) {
+        const text = 'Another AI export is running, so the time cannot be measured now. Add this one to the queue anyway?';
+        if (!await askToStart(text)) return null;
+        if (body.id === currentFileId) convertBtn.style.display = 'none';
+        return '';
+    }
+    const time = `Estimated time: ${formatEstimate(data.seconds)}`;
+    if (data.seconds > LONG_EXPORT_SECONDS && !await askToStart(`${time} for ${data.frames} frames. Start anyway?`)) return null;
+    if (body.id === currentFileId) convertBtn.style.display = 'none';
+    return time;
+}
+
+function formatEstimate(seconds) {
+    if (seconds < 60) return 'under 1 min';
+    const minutes = Math.round(seconds / 60);
+    if (minutes < 60) return `about ${minutes} min`;
+    return `about ${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+function askToStart(text) {
+    closeActiveModal();
+    return new Promise((resolve) => {
+        const modal = document.createElement('div');
+        modal.className = 'vf-modal-overlay';
+        modal.id = 'vfActiveModal';
+        modal.innerHTML = `
+            <div class="vf-modal vf-modal-md">
+                <div class="vf-modal-header"><div class="vf-modal-title">⏱️ Long export</div></div>
+                <div class="vf-modal-body"><p class="vf-modal-desc">${escapeHtml(text)}</p></div>
+                <div class="vf-modal-footer">
+                    <button class="vf-btn vf-btn-primary" type="button">Start export</button>
+                    <button class="vf-btn vf-btn-secondary" type="button">Cancel</button>
+                </div>
+            </div>
+        `;
+        const answer = (yes) => { modal.remove(); resolve(yes); };
+        modal.querySelector('.vf-btn-primary').addEventListener('click', () => answer(true));
+        modal.querySelector('.vf-btn-secondary').addEventListener('click', () => answer(false));
+        document.body.appendChild(modal);
+    });
 }
 
 // ─── Encode queue: one row per export ───────────────────────
@@ -774,7 +851,7 @@ function updateQueueRow(id, row, data) {
     row.el.querySelector('.progress-bar').style.width = `${data.progress}%`;
     row.el.querySelector('.progress-pct').textContent = `${data.progress}%`;
     row.el.querySelector('.detail-col').textContent = running
-        ? [formatClock(data.elapsed), data.speed || '–', `ETA ${data.eta === null ? '–' : formatClock(data.eta)}`].join(' • ')
+        ? [formatClock(data.elapsed), data.speed || '–', `ETA ${data.eta === null ? '–' : formatClock(data.eta)}`, data.encoder].filter(Boolean).join(' • ')
         : 'Waiting';
 }
 
@@ -846,6 +923,7 @@ function showDoneBox(data, { format, probe }) {
         outHtml += reportRow('Bitrate', (data.outputInfo.bitrate || 'N/A') + ' kbps');
     }
     outHtml += reportRow('Size', formatBytes(data.outputSize));
+    if (data.encoder) outHtml += reportRow('Encoder', data.encoder);
     outHtml += reportRow('Saved to', data.outputPath);
     reportOutput.innerHTML = outHtml;
 
@@ -1021,11 +1099,6 @@ function resetAll() {
     if (timelineHead) timelineHead.style.left = '0%';
     if (timecodeEl) timecodeEl.textContent = '00:00:00 / 00:00:00';
 
-    // Revoke object URL
-    if (currentObjectUrl) {
-        URL.revokeObjectURL(currentObjectUrl);
-        currentObjectUrl = null;
-    }
 }
 
 // ─── Keyboard shortcuts ─────────────────────────────────────
@@ -1218,7 +1291,7 @@ function openPresetsModal() {
 function openHistoryModal() {
     closeActiveModal();
 
-    const history = getHistory();
+    const history = library.history;
     const modal = document.createElement('div');
     modal.className = 'vf-modal-overlay';
     modal.id = 'vfActiveModal';
@@ -1306,7 +1379,7 @@ function openHistoryModal() {
 function openRecentModal() {
     closeActiveModal();
 
-    const recent = getRecent();
+    const recent = library.recent;
     const modal = document.createElement('div');
     modal.className = 'vf-modal-overlay';
     modal.id = 'vfActiveModal';
@@ -1410,9 +1483,13 @@ function openSettingsModal() {
                     <div class="vf-status-box">
                         <div class="vf-status-line">
                             <span>FFmpeg Engine:</span>
-                            <span class="status-tag status-ready">DETECTED & READY</span>
+                            <span class="status-tag ${aiData && aiData.ffmpegFound ? 'status-ready">DETECTED & READY' : 'status-off">NOT FOUND'}</span>
                         </div>
-                        ${aiData && aiData.gpuDetected && aiData.gpu ? `
+                        <div class="vf-status-line" style="margin-top: 6px;">
+                            <span>GPU Encoding:</span>
+                            <span class="status-tag ${aiData && aiData.encoders?.length ? 'status-ready' : 'status-off'}">${escapeHtml(aiData && aiData.encoders?.length ? aiData.encoders.join(', ') : 'Not available, using CPU')}</span>
+                        </div>
+                        ${aiData && aiData.available ? `
                         <div class="vf-status-line" style="margin-top: 6px;">
                             <span>GPU Device:</span>
                             <strong style="color: var(--accent); font-size: 12px;">${escapeHtml(aiData.gpu.name)}</strong>
@@ -1428,11 +1505,12 @@ function openSettingsModal() {
                         ` : `
                         <div class="vf-status-line" style="margin-top: 6px;">
                             <span>AI Upscaling:</span>
-                            <span class="status-tag status-off">${aiData && aiData.installed ? 'No compatible GPU' : 'AI not installed'}</span>
+                            <span class="status-tag status-off">${aiData?.checking ? 'Checking GPU…' : aiData?.installed ? 'No GPU' : 'AI not installed'}</span>
                         </div>
                         <div style="margin-top: 10px; padding: 8px 12px; background: rgba(243, 156, 18, 0.15); border: 1px solid #f39c12; border-radius: 4px; color: #f39c12; font-size: 11px;">
-                            ⚠️ ${escapeHtml(aiData ? aiData.warning : 'Could not check if AI is installed.')} Normal exports still work.
+                            ⚠️ ${escapeHtml(aiData?.checking ? 'The first check can take a while.' : aiData?.warning || 'Could not check if AI is installed.')} Normal exports still work.
                         </div>
+                        <button class="path-browse-btn" id="settingAiCheckBtn" type="button" style="margin-top: 8px;">Check again</button>
                         `}
                     </div>
                 </div>
@@ -1457,6 +1535,12 @@ function openSettingsModal() {
     modal.querySelector('.vf-modal-close').addEventListener('click', closeActiveModal);
     modal.querySelector('.vf-modal-cancel').addEventListener('click', closeActiveModal);
     modal.addEventListener('click', e => { if (e.target === modal) closeActiveModal(); });
+
+    modal.querySelector('#settingAiCheckBtn')?.addEventListener('click', () => {
+        closeActiveModal();
+        recheckAI();
+        showToast('Checking GPU…');
+    });
 
     modal.querySelector('#settingBrowseBtn').addEventListener('click', () => {
         openFolderBrowser();

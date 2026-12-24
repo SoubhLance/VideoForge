@@ -15,6 +15,7 @@ let server, longClip, shortClip;
 
 before(async () => {
     server = await startServer({ token, ai: true });
+    await server.ready();
     longClip = server.makeClip({ seconds: 20, size: '1280x720' });
     shortClip = server.makeClip({ seconds: 2 });
 });
@@ -24,6 +25,8 @@ afterEach(async () => {
 after(() => server.close());
 
 const idOf = (job) => [...server.app.jobs].find(([, j]) => j === job)[0];
+// FFprobe also runs during a job, so find a process by its output
+const lastProcess = (output) => server.spawned.findLast(p => p.spawnargs.some(arg => arg.includes(output)));
 const cancel = (id) => server.api(`/api/cancel/${id}`, {});
 const state = async (id) => (await server.api('/api/jobs'))[id];
 const partFiles = () => fs.existsSync(server.exportDir)
@@ -108,7 +111,7 @@ test('cancel mid-encode stops FFmpeg, cleans up and allows exporting again', asy
     assert.match(running.speed, /^[\d.]+x$/);
     assert.ok(running.eta >= 0 && running.elapsed >= 0);
     assert.equal(partFiles().length, 1);
-    const pid = server.spawned.at(-1).pid;
+    const { pid } = lastProcess('.part.webm');
     assert.ok(isRunning(pid));
 
     assert.equal((await cancel(id)).status, 'cancelled');
@@ -156,7 +159,7 @@ test('cancel during AI upscaling stops it, removes the frames and frees the slot
         return s.speed && s;
     }, 'AI progress');
     assert.match(running.speed, /fps$/);
-    const pid = server.spawned.at(-1).pid;
+    const { pid } = lastProcess(path.join(id, '0', 'out'));
     assert.ok(isRunning(pid));
     assert.ok(tempFiles().includes(id));
 
@@ -182,7 +185,7 @@ test('an AI failure is an error, not a plain resize', async () => {
     const job = await server.waitFor(id, ['done', 'error']);
     fs.unlinkSync(toolFile('fail'));
     assert.equal(job.status, 'error');
-    assert.match(job.error, /Real-ESRGAN failed/);
+    assert.match(job.error, /Real-ESRGAN failed on frame 1 after 3 attempts: out of memory/);
     assert.ok(!fs.existsSync(path.join(server.exportDir, 'ai-fail.mp4')));
     assert.deepEqual([...partFiles(), ...tempFiles()], []);
 });
@@ -190,19 +193,21 @@ test('an AI failure is an error, not a plain resize', async () => {
 test('without AI models, AI exports are refused and Denoise still works', async () => {
     fs.renameSync(toolFile('models'), toolFile('hidden'));
     try {
-        const status = await server.api('/api/ai-status');
+        await server.api('/api/ai-check', {});
+        const status = await server.ready();
         assert.equal(status.installed, false);
         assert.match(status.warning, /^AI not installed/);
 
         const id = await server.upload(shortClip);
-        for (const upscaleMode of ['2x', '4x', 'ai-enhance']) {
+        for (const upscaleMode of ['2x', '4x']) {
             await assert.rejects(server.convert(id, { upscale: true, upscaleMode }), /AI not installed/);
         }
         await server.convert(id, { upscale: true, upscaleMode: 'denoise', outputName: 'denoised' });
         assert.equal((await server.waitFor(id, ['done', 'error'])).status, 'done');
     } finally {
         fs.renameSync(toolFile('hidden'), toolFile('models'));
-        await server.api('/api/ai-status');
+        await server.api('/api/ai-check', {});
+        await server.ready();
     }
 });
 

@@ -1,5 +1,6 @@
 const { app, BrowserWindow, dialog, ipcMain, session, shell } = require('electron');
 const crypto = require('crypto');
+const fs = require('fs');
 const path = require('path');
 const paths = require('./paths');
 const { TOKEN_HEADER } = require('./security');
@@ -18,35 +19,74 @@ paths.configure({
     workDir: path.join(app.getPath('userData'), 'work')
 });
 
-const serverModule = require('./server');
-
 // Set Windows App User Model ID so Task Manager / Taskbar shows "VideoForge"
 app.setAppUserModelId('com.videoforge.app');
 
-const port = process.env.PORT || 3000;
-const appUrl = `http://localhost:${port}`;
-const token = crypto.randomBytes(32).toString('hex');
+// Another program may own the same port on ::1, so always reach our own server
+app.commandLine.appendSwitch('host-resolver-rules', 'MAP localhost 127.0.0.1');
 
+const token = crypto.randomBytes(32).toString('hex');
+const libraryFile = path.join(app.getPath('userData'), 'library.json');
+
+let serverModule = null;
+let appUrl = null;       // set when the server is ready
+let splashDone = false;  // the startup video ended or was skipped
 let mainWindow = null;
 let quitting = false;    // asking the user, or stopping jobs
 let readyToQuit = false; // everything is stopped
 
-async function startApp() {
+/** Start on the usual port, or on any free one if it is taken. */
+async function startServer() {
+    serverModule = require('./server');
     try {
-        await serverModule.start(port, { token });
+        return await serverModule.start(process.env.PORT || 3000, { token });
     } catch (err) {
-        const reason = err.code === 'EADDRINUSE' ? `Port ${port} is used by another program.` : err.message;
-        dialog.showErrorBox('VideoForge could not start', reason);
-        readyToQuit = true;
-        return app.quit();
+        if (err.code !== 'EADDRINUSE') throw err;
+        return serverModule.start(0, { token });
     }
+}
 
-    // The server refuses requests without this token
-    session.defaultSession.webRequest.onBeforeSendHeaders({ urls: [`${appUrl}/*`] }, (details, callback) => {
-        callback({ requestHeaders: { ...details.requestHeaders, [TOKEN_HEADER]: token } });
+async function startApp() {
+    registerIpc();
+    createWindow(); // shows the splash while everything else starts
+    await new Promise(resolve => setImmediate(resolve));
+
+    try {
+        const server = await startServer();
+        const url = `http://localhost:${server.address().port}`;
+        // The server refuses requests without this token
+        session.defaultSession.webRequest.onBeforeSendHeaders({ urls: [`${url}/*`] }, (details, callback) => {
+            callback({ requestHeaders: { ...details.requestHeaders, [TOKEN_HEADER]: token } });
+        });
+        appUrl = url;
+        openApp();
+    } catch (err) {
+        console.error(err);
+        dialog.showErrorBox('VideoForge could not start', err.message);
+        readyToQuit = true;
+        app.quit();
+    }
+}
+
+/** Leave the splash once it is done and the server is ready. */
+function openApp() {
+    if (appUrl && splashDone && mainWindow) mainWindow.loadURL(appUrl);
+}
+
+function registerIpc() {
+    ipcMain.on('splash-done', () => {
+        if (splashDone) return;
+        splashDone = true;
+        openApp();
     });
 
-    ipcMain.handle('choose-folder', async (event, startPath) => {
+    // The rest is only for the app page
+    const handle = (name, action) => ipcMain.handle(name, (event, value) => {
+        if (!appUrl || new URL(event.senderFrame.url).origin !== appUrl) throw new Error('Access denied');
+        return action(value);
+    });
+
+    handle('choose-folder', async (startPath) => {
         const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
             title: 'Select export folder',
             defaultPath: typeof startPath === 'string' ? startPath : undefined,
@@ -55,7 +95,22 @@ async function startApp() {
         return canceled ? null : filePaths[0];
     });
 
-    createWindow();
+    handle('import-file', (filePath) => {
+        try {
+            return serverModule.importFile(filePath);
+        } catch (err) {
+            return { error: err.message };
+        }
+    });
+
+    handle('load-library', () => {
+        try {
+            return JSON.parse(fs.readFileSync(libraryFile, 'utf8'));
+        } catch (err) {
+            return null; // first start, or a damaged file
+        }
+    });
+    handle('save-library', (library) => fs.writeFileSync(libraryFile, JSON.stringify(library)));
 }
 
 function createWindow() {
@@ -67,6 +122,7 @@ function createWindow() {
         title: 'VideoForge — Video Converter & Upscaler',
         icon: path.join(__dirname, 'build', 'icon.ico'),
         autoHideMenuBar: true,
+        backgroundColor: '#0b0b0b',
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),
             nodeIntegration: false,
@@ -77,8 +133,9 @@ function createWindow() {
     // Remove the extra native Electron top navbar (VideoForge has its own HTML UI navbar)
     mainWindow.setMenu(null);
 
-    // Load web interface from embedded Express server
-    mainWindow.loadURL(appUrl);
+    // The splash is a local file, so it does not need the server
+    if (splashDone && appUrl) openApp();
+    else mainWindow.loadFile(path.join(__dirname, 'public', 'splash.html'));
 
     // Open external links in system browser, and never leave the app page
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -106,7 +163,7 @@ async function quitApp() {
     if (quitting) return;
     quitting = true;
 
-    const count = serverModule.activeJobs().length;
+    const count = serverModule ? serverModule.activeJobs().length : 0;
     if (count > 0) {
         const options = {
             type: 'warning',
@@ -125,7 +182,7 @@ async function quitApp() {
     }
 
     // Do not hang forever if a process refuses to stop
-    await Promise.race([serverModule.shutdown(), new Promise(resolve => setTimeout(resolve, 10000))]);
+    if (serverModule) await Promise.race([serverModule.shutdown(), new Promise(resolve => setTimeout(resolve, 10000))]);
     readyToQuit = true;
     app.quit();
 }

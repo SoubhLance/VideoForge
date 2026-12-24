@@ -16,6 +16,14 @@ const paths = {
     exportDir: path.join(BASE_DIR, 'outputs'),
     uploadDir: path.join(BASE_DIR, 'uploads'),
     tempDir: path.join(BASE_DIR, 'temp'),
+    /** Folders that may hold FFmpeg and Real-ESRGAN, best first. */
+    toolDirs() {
+        return [
+            process.resourcesPath && path.join(process.resourcesPath, 'tools'), // packaged app
+            process.env.PORTABLE_EXECUTABLE_DIR && path.join(process.env.PORTABLE_EXECUTABLE_DIR, 'tools'),
+            path.join(__dirname, 'tools'), // project folder
+        ].filter(Boolean);
+    },
     configure({ exportDir, workDir }) {
         paths.exportDir = exportDir;
         paths.uploadDir = path.join(workDir, 'uploads');
