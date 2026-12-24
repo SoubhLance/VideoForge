@@ -4,8 +4,11 @@ const path = require('path');
 const fs = require('fs');
 const { v4: uuidv4 } = require('uuid');
 const ffmpeg = require('fluent-ffmpeg');
-const cors = require('cors');
 const aiUpscaler = require('./ai-upscaler');
+const paths = require('./paths');
+const storage = require('./storage');
+const control = require('./job-control');
+const { createGuard } = require('./security');
 
 // Prevent server crashes from unhandled errors
 process.on('uncaughtException', (err) => {
@@ -19,11 +22,11 @@ process.on('unhandledRejection', (reason) => {
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Directories (Writable in packaged desktop / portable executable environment)
-const BASE_DIR = process.env.PORTABLE_EXECUTABLE_DIR || process.cwd();
-const UPLOAD_DIR = path.join(BASE_DIR, 'uploads');
-const OUTPUT_DIR = path.join(BASE_DIR, 'outputs');
-[UPLOAD_DIR, OUTPUT_DIR].forEach(d => { if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true }); });
+// Exports belong to the user. Only uploads and temp are ever cleaned.
+const UPLOAD_DIR = paths.uploadDir;
+const OUTPUT_DIR = paths.exportDir;
+const WORK_DIRS = [UPLOAD_DIR, aiUpscaler.TEMP_DIR];
+WORK_DIRS.forEach(d => fs.mkdirSync(d, { recursive: true }));
 
 // Automatically detect and set bundled FFmpeg/FFprobe binaries if available
 function configureBundledFFmpeg() {
@@ -57,12 +60,13 @@ configureBundledFFmpeg();
 let aiStatus = { available: false, path: null };
 
 // Middleware
-app.use(cors());
+const access = { port: null, token: null }; // set in start()
+app.use(createGuard(access));
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
 // Multer config
-const storage = multer.diskStorage({
+const uploadStorage = multer.diskStorage({
     destination: (req, file, cb) => cb(null, UPLOAD_DIR),
     filename: (req, file, cb) => {
         const id = uuidv4();
@@ -74,7 +78,7 @@ const storage = multer.diskStorage({
 const ALLOWED_EXTS = ['.dat', '.mp4', '.avi', '.mkv', '.mov', '.flv', '.webm', '.mpeg', '.mpg', '.3gp', '.vob', '.mp3', '.wav', '.aac', '.flac'];
 
 const upload = multer({
-    storage,
+    storage: uploadStorage,
     limits: { fileSize: 4 * 1024 * 1024 * 1024 }, // 4 GB
     fileFilter: (req, file, cb) => {
         const ext = path.extname(file.originalname).toLowerCase();
@@ -99,15 +103,13 @@ const upload = multer({
 // In-memory job tracking
 const jobs = new Map();
 
-// Helper to check if a file path is associated with any active or queued job
-function isFileInActiveJob(filePath) {
-    for (const job of jobs.values()) {
-        if ((job.status === 'converting' || job.status === 'queued' || job.status === 'uploaded') &&
-            (job.inputPath === filePath || job.outputPath === filePath)) {
-            return true;
-        }
-    }
-    return false;
+// Everything in the work folders that belongs to the given jobs
+function workFilesOf(jobEntries) {
+    return jobEntries.flatMap(([id, job]) => [
+        job.inputPath,
+        path.join(aiUpscaler.TEMP_DIR, aiUpscaler.getTempJobId(job.inputPath)),
+        path.join(aiUpscaler.TEMP_DIR, `preview_${id}.mp4`),
+    ]);
 }
 
 // Helper to recover job state from disk if server restarted
@@ -150,28 +152,31 @@ class JobQueue {
         this.queue = [];
     }
 
-    add(task) {
-        return new Promise((resolve, reject) => {
-            this.queue.push({ task, resolve, reject });
+    /** Resolves when the task has ended, or when the job is removed before it starts. */
+    add(job, task) {
+        return new Promise((resolve) => {
+            this.queue.push({ job, task, resolve });
             this.next();
         });
     }
 
+    /** Take a waiting job out of the queue. Returns false if it is not waiting. */
+    remove(job) {
+        const index = this.queue.findIndex(entry => entry.job === job);
+        if (index === -1) return false;
+        this.queue.splice(index, 1)[0].resolve();
+        return true;
+    }
+
     next() {
-        if (this.activeCount >= this.concurrencyLimit || this.queue.length === 0) {
-            return;
-        }
-
-        const { task, resolve, reject } = this.queue.shift();
+        if (this.activeCount >= this.concurrencyLimit || this.queue.length === 0) return;
+        const { task, resolve } = this.queue.shift();
         this.activeCount++;
-
-        task()
-            .then(resolve)
-            .catch(reject)
-            .finally(() => {
-                this.activeCount--;
-                this.next();
-            });
+        task().finally(() => {
+            this.activeCount--;
+            resolve();
+            this.next();
+        });
     }
 }
 
@@ -350,6 +355,8 @@ app.get('/api/preview/:id', (req, res) => {
         cmd = cmd.inputFormat('mpeg');
     }
 
+    // Tracked so it is stopped when the app quits
+    control.trackCommand({}, cmd);
     cmd.outputOptions([
         '-vf', 'scale=640:-2:flags=fast_bilinear',
         '-c:v', 'libx264',
@@ -367,59 +374,25 @@ app.get('/api/preview/:id', (req, res) => {
         })
         .on('error', (err) => {
             console.error('[Preview] Preview generation error, falling back to direct stream:', err.message);
+            storage.discardPart(previewPath);
             res.redirect(`/api/stream/${req.params.id}`);
         })
         .run();
 });
 
-// ─── POST /api/clear-cache (Purge uploaded temp files & freed disk space) ───
+// ─── POST /api/clear-cache (Free uploads and temp files, never exports) ───
 app.post('/api/clear-cache', (req, res) => {
-    let freedBytes = 0;
-    let fileCount = 0;
+    const active = [...jobs].filter(([, job]) => storage.isRunningOrQueued(job));
+    const { freedBytes, fileCount } = storage.cleanWorkDirs(WORK_DIRS, workFilesOf(active));
 
-    const tempDir = aiUpscaler.TEMP_DIR || path.join(__dirname, 'temp');
-    [UPLOAD_DIR, OUTPUT_DIR, tempDir].forEach(dir => {
-        try {
-            if (!fs.existsSync(dir)) return;
-            const entries = fs.readdirSync(dir);
-            for (const entry of entries) {
-                const fullPath = path.join(dir, entry);
-                try {
-                    const stat = fs.statSync(fullPath);
-                    if (stat.isDirectory()) {
-                        freedBytes += getDirectorySize(fullPath);
-                        fs.rmSync(fullPath, { recursive: true, force: true });
-                        fileCount++;
-                    } else {
-                        freedBytes += stat.size;
-                        fs.unlinkSync(fullPath);
-                        fileCount++;
-                    }
-                } catch (e) { /* ignore locked files */ }
-            }
-        } catch (e) { /* ignore */ }
-    });
-
-    // Clear jobs map
-    jobs.clear();
+    // Keep active jobs, and finished ones so their export can still be downloaded
+    for (const [id, job] of jobs) {
+        if (!storage.isRunningOrQueued(job) && job.status !== 'done') jobs.delete(id);
+    }
 
     console.log(`[Cache] Cleared ${fileCount} files/folders, freed ${freedBytes} bytes`);
     res.json({ message: 'Cache cleared successfully', freedBytes, fileCount });
 });
-
-function getDirectorySize(dirPath) {
-    let size = 0;
-    try {
-        const files = fs.readdirSync(dirPath);
-        for (const file of files) {
-            const filePath = path.join(dirPath, file);
-            const stat = fs.statSync(filePath);
-            if (stat.isDirectory()) size += getDirectorySize(filePath);
-            else size += stat.size;
-        }
-    } catch (e) { }
-    return size;
-}
 
 // ─── GET /api/probe/:id ─────────────────────────────────────────────
 app.get('/api/probe/:id', (req, res) => {
@@ -515,32 +488,42 @@ function getCodecSettings(format, quality) {
     return { ...(formatSettings[format] || formatSettings.mp4), ...q };
 }
 
+// Work folders are cleaned automatically, so exports must not be saved there
+const WORK_FOLDER_ERROR = 'This folder is used for temporary files. Please choose another folder.';
+const isWorkFolder = (dir) => WORK_DIRS.some(workDir => storage.isInside(dir, workDir));
+
+// Check that exports can be saved in a folder. Returns the full path or throws.
+function prepareOutputDir(dir) {
+    const resolved = path.resolve(String(dir));
+    if (isWorkFolder(resolved)) throw new Error(WORK_FOLDER_ERROR);
+    try {
+        fs.mkdirSync(resolved, { recursive: true });
+        const testFile = path.join(resolved, `.videoforge-${uuidv4()}`);
+        fs.writeFileSync(testFile, '', { flag: 'wx' });
+        fs.unlinkSync(testFile);
+    } catch (e) {
+        throw new Error(`Cannot write to this folder: ${e.message}`);
+    }
+    return resolved;
+}
+
 // ─── POST /api/set-output-path ────────────────────────────────────────
 app.post('/api/set-output-path', (req, res) => {
     const { outputDir } = req.body;
     if (!outputDir) return res.status(400).json({ error: 'No path provided' });
 
-    // Resolve and validate path
-    const resolved = path.resolve(outputDir);
     try {
-        if (!fs.existsSync(resolved)) {
-            fs.mkdirSync(resolved, { recursive: true });
-        }
-        const stat = fs.statSync(resolved);
-        if (!stat.isDirectory()) {
-            return res.status(400).json({ error: 'Path is not a directory' });
-        }
-        // Test write permission
-        const testFile = path.join(resolved, '.vf_write_test');
-        fs.writeFileSync(testFile, 'test');
-        fs.unlinkSync(testFile);
-
-        customOutputDir = resolved;
-        console.log(`[Config] Output directory set to: ${resolved}`);
-        res.json({ path: resolved });
+        customOutputDir = prepareOutputDir(outputDir);
+        console.log(`[Config] Output directory set to: ${customOutputDir}`);
+        res.json({ path: customOutputDir });
     } catch (e) {
-        res.status(400).json({ error: `Cannot write to directory: ${e.message}` });
+        res.status(400).json({ error: e.message });
     }
+});
+
+// ─── GET /api/output-path (Where exports are saved now) ─────────────
+app.get('/api/output-path', (req, res) => {
+    res.json({ path: customOutputDir || OUTPUT_DIR });
 });
 
 // Helper to discover all available Windows system drives (C:\, D:\, E:\, etc.)
@@ -569,6 +552,9 @@ const RESTRICTED_SYSTEM_DIRS = [
 
 // ─── GET /api/browse-dirs ─────────────────────────────────────────────
 app.get('/api/browse-dirs', (req, res) => {
+    // The desktop app uses the system folder dialog instead
+    if (access.token) return res.status(404).json({ error: 'Not available' });
+
     let dirPath = req.query.path || (process.platform === 'win32' ? 'D:\\' : '/');
 
     // Handle "ROOT" virtual path for listing drives
@@ -634,6 +620,7 @@ let customOutputDir = null;
 const VALID_FORMATS = ['mp4', 'avi', 'mkv', 'mov', 'webm', 'flv', '3gp', 'mpeg', 'gif', 'mp3', 'wav', 'aac', 'flac'];
 const VALID_QUALITIES = ['high', 'medium', 'low'];
 const VALID_RESOLUTIONS = ['source', '3840x2160', '2560x1440', '1920x1080', '1280x720', '854x480'];
+const AI_MODES = ['2x', '4x', 'ai-enhance'];
 const VALID_UPSCALE_MODES = ['2x', '4x', 'ai-enhance', 'denoise', 'sharpen'];
 
 function sanitizeFilename(name, fallback) {
@@ -644,6 +631,8 @@ function sanitizeFilename(name, fallback) {
 }
 
 app.post('/api/convert', (req, res) => {
+    if (shuttingDown) return res.status(503).json({ error: 'VideoForge is closing' });
+
     const {
         id,
         format = 'mp4',
@@ -676,170 +665,145 @@ app.post('/api/convert', (req, res) => {
     if (job.status === 'converting' || job.status === 'queued') {
         return res.status(409).json({ error: 'Conversion already in progress or queued' });
     }
+    if (!fs.existsSync(job.inputPath)) {
+        return res.status(404).json({ error: 'The imported file is no longer available. Please import it again.' });
+    }
+
+    // Without AI, refuse the request. A plain resize must never pass as AI.
+    const useAI = (upscale || aiUpscale) && AI_MODES.includes(upscaleMode);
+    if (useAI && !aiStatus.available) {
+        return res.status(409).json({ error: aiStatus.warning || 'AI not installed' });
+    }
 
     const settings = getCodecSettings(format, quality);
     const defaultBaseName = path.basename(job.originalName, path.extname(job.originalName));
     const finalBaseName = sanitizeFilename(outputName, defaultBaseName);
 
-    // Use custom output dir if set, otherwise default
-    const effectiveOutputDir = outputDir || customOutputDir || OUTPUT_DIR;
+    let effectiveOutputDir;
     try {
-        if (!fs.existsSync(effectiveOutputDir)) {
-            fs.mkdirSync(effectiveOutputDir, { recursive: true });
-        }
+        effectiveOutputDir = prepareOutputDir(outputDir || customOutputDir || OUTPUT_DIR);
     } catch (e) {
-        return res.status(400).json({ error: `Cannot create output directory: ${e.message}` });
+        return res.status(400).json({ error: e.message });
     }
 
-    let outputFileName = `${finalBaseName}${settings.ext}`;
-    let outputPath = path.join(effectiveOutputDir, outputFileName);
-
-    let counter = 1;
-    while (fs.existsSync(outputPath) && isFileInActiveJob(outputPath)) {
-        outputFileName = `${finalBaseName}_${counter}${settings.ext}`;
-        outputPath = path.join(effectiveOutputDir, outputFileName);
-        counter++;
-    }
+    // Never reuse a name that is on disk or reserved by another job
+    const outputPath = storage.pickOutputPath(effectiveOutputDir, finalBaseName, settings.ext, jobs.values());
+    const outputFileName = path.basename(outputPath);
+    const partPath = storage.partPathFor(outputPath, id);
 
     job.status = 'queued';
     job.progress = 0;
-    job.stage = 'Queued...';
-    job.warning = null;
+    job.stage = 'Queued';
+    job.warning = job.error = job.speed = job.eta = null;
+    job.startedAt = job.endTime = null;
+    job.cancelRequested = false;
     job.outputPath = outputPath;
     job.outputFileName = outputFileName;
+    job.outputBaseName = finalBaseName;
     job.outputFormat = format;
     job.startTime = Date.now();
 
-    // ─── Decide: AI pipeline or standard FFmpeg pipeline ────────
-    const useAI = aiUpscale && (upscaleMode === '2x' || upscaleMode === '4x' || upscaleMode === 'ai-enhance');
-    const effectiveScale = upscaleMode === 'ai-enhance' ? '4x' : upscaleMode;
-
-    if (useAI && aiStatus.available) {
-        console.log(`[Convert] Queuing AI upscale pipeline (${effectiveScale}) for job ${id}`);
-        console.log(`[Convert] Output: ${outputPath}`);
-        aiQueue.add(async () => {
-            job.status = 'converting';
-            job.stage = 'Starting AI pipeline...';
-            try {
-                await runAIPipeline(job, { format, quality, scale: effectiveScale, settings, outputPath });
-            } catch (err) {
-                console.error(`[Convert] AI pipeline error for job ${id}:`, err.message);
-                job.status = 'error';
-                job.error = job.error || err.message || 'AI upscaling encountered an error during processing.';
-                job.stage = 'Error';
-            }
-        });
-    } else {
-        const isFallback = useAI && !aiStatus.available;
-        if (isFallback) {
-            console.log(`[Convert] AI requested but not available — queuing FFmpeg upscale fallback for job ${id}`);
-            job.warning = 'AI upscaler (Real-ESRGAN) not installed. Used FFmpeg upscale instead. Run "node setup-tools.js" to install.';
-        } else {
-            console.log(`[Convert] Queuing standard FFmpeg pipeline for job ${id}`);
-        }
-        console.log(`[Convert] Output: ${outputPath}`);
-        standardQueue.add(async () => {
-            job.status = 'converting';
-            job.stage = 'Starting FFmpeg pipeline...';
-            try {
-                await runFFmpegPipeline(job, {
-                    format,
-                    resolution,
-                    quality,
-                    upscale: isFallback ? true : upscale,
-                    upscaleMode: isFallback ? effectiveScale : upscaleMode,
-                    deinterlace,
-                    settings,
-                    outputPath
-                });
-            } catch (err) {
-                console.error(`[Convert] FFmpeg pipeline error for job ${id}:`, err.message);
-                job.status = 'error';
-                job.error = job.error || err.message || 'Video processing failed during encoding.';
-                job.stage = 'Error';
-            }
-        });
-    }
+    console.log(`[Convert] Queued ${useAI ? 'AI' : 'FFmpeg'} job ${id}: ${outputPath}`);
+    const queue = useAI ? aiQueue : standardQueue;
+    job.finished = queue.add(job, () => runJob(job, partPath, () => useAI
+        ? aiUpscaler.processVideoWithAI(job, {
+            inputPath: job.inputPath,
+            outputPath: partPath,
+            format,
+            quality,
+            scale: upscaleMode === 'ai-enhance' ? '4x' : upscaleMode,
+            formatSettings: settings
+        })
+        : runFFmpegPipeline(job, { format, resolution, upscale, upscaleMode, deinterlace, settings, partPath })
+    ));
 
     res.json({ message: 'Conversion started', outputFileName });
 });
 
-
-// ─── AI Pipeline ────────────────────────────────────────────────────
-async function runAIPipeline(job, options) {
+// ─── Run one job from start to finish. Never throws. ────────────────
+async function runJob(job, partPath, encode) {
+    job.status = 'converting';
+    job.stage = 'Starting';
+    job.startedAt = Date.now();
     try {
-        await aiUpscaler.processVideoWithAI(job, {
-            inputPath: job.inputPath,
-            outputPath: options.outputPath,
-            format: options.format,
-            quality: options.quality,
-            scale: options.scale,
-            formatSettings: options.settings
-        });
-
-        // Success — finalize job
-        job.progress = 100;
-        job.status = 'done';
-        job.stage = 'Complete!';
-        job.endTime = Date.now();
-        job.conversionTime = ((job.endTime - job.startTime) / 1000).toFixed(1);
-
-        // Get output file info
-        try {
-            const stat = fs.statSync(options.outputPath);
-            job.outputSize = stat.size;
-        } catch (e) {
-            job.outputSize = 0;
-        }
-
-        // Probe output for metadata
-        ffmpeg.ffprobe(options.outputPath, (err, metadata) => {
-            if (!err) {
-                const vs = metadata.streams.find(s => s.codec_type === 'video');
-                job.outputInfo = {
-                    container: metadata.format.format_long_name || options.format,
-                    duration: metadata.format.duration ? parseFloat(metadata.format.duration).toFixed(2) : 'N/A',
-                    bitrate: metadata.format.bit_rate ? Math.round(parseInt(metadata.format.bit_rate) / 1000) : 'N/A',
-                    video: vs ? {
-                        codec: vs.codec_long_name || vs.codec_name,
-                        width: vs.width,
-                        height: vs.height,
-                    } : null
-                };
-            }
-        });
-
+        await encode();
+        control.throwIfCancelled(job);
     } catch (err) {
-        console.error('[AI Pipeline] Error:', err.message);
-        // Fallback to FFmpeg upscale
-        console.log('[AI Pipeline] Falling back to FFmpeg upscale...');
-        job.warning = `AI upscale process encountered an issue. Used FFmpeg high-quality upscale fallback instead.`;
-        job.progress = 0;
-        job.stage = 'Falling back to FFmpeg upscale...';
-
-        try {
-            await runFFmpegPipeline(job, {
-                format: options.format,
-                resolution: 'source',
-                quality: options.quality,
-                upscale: true,
-                upscaleMode: options.scale,
-                settings: options.settings,
-                outputPath: options.outputPath
-            });
-        } catch (fallbackErr) {
-            console.error('[AI Pipeline Fallback] Error:', fallbackErr.message);
-            job.status = 'error';
-            job.error = 'Both AI upscale and FFmpeg fallback pipeline failed.';
-            job.stage = 'Error';
-        }
+        storage.discardPart(partPath);
+        if (job.cancelRequested) return markCancelled(job);
+        console.error('[Convert] Job failed:', err.message);
+        return endJob(job, 'error', 'Error', err.message || 'Video processing failed during encoding.');
     }
+
+    try {
+        const others = [...jobs.values()].filter(other => other !== job);
+        job.outputPath = storage.commitOutput(partPath, job.outputPath, job.outputBaseName, others);
+        job.outputFileName = path.basename(job.outputPath);
+    } catch (err) {
+        // The encode itself worked, so keep the file and say where it is
+        console.error('[Output] Could not rename export:', err.message);
+        return endJob(job, 'error', 'Error', `The export finished but could not be renamed. It is saved as ${partPath}`);
+    }
+
+    try { job.outputSize = fs.statSync(job.outputPath).size; } catch (e) { job.outputSize = 0; }
+    job.outputInfo = await probeOutput(job.outputPath, job.outputFormat);
+    job.progress = 100;
+    endJob(job, 'done', 'Complete!');
 }
+
+function endJob(job, status, stage, error = null) {
+    job.endTime = Date.now();
+    job.conversionTime = job.startedAt ? ((job.endTime - job.startedAt) / 1000).toFixed(1) : '0';
+    job.speed = job.eta = null;
+    job.stage = stage;
+    job.error = error;
+    job.status = status; // last, because this makes the job available again
+}
+
+const markCancelled = (job) => endJob(job, 'cancelled', 'Cancelled');
+
+function probeOutput(file, format) {
+    return new Promise((resolve) => {
+        ffmpeg.ffprobe(file, (err, metadata) => {
+            if (err) return resolve(null);
+            const vs = metadata.streams.find(s => s.codec_type === 'video');
+            resolve({
+                container: metadata.format.format_long_name || format,
+                duration: metadata.format.duration ? parseFloat(metadata.format.duration).toFixed(2) : 'N/A',
+                bitrate: metadata.format.bit_rate ? Math.round(parseInt(metadata.format.bit_rate) / 1000) : 'N/A',
+                video: vs ? {
+                    codec: vs.codec_long_name || vs.codec_name,
+                    width: vs.width,
+                    height: vs.height,
+                } : null
+            });
+        });
+    });
+}
+
+// ─── Cancel ─────────────────────────────────────────────────────────
+const activeJobs = () => [...jobs.values()].filter(storage.isRunningOrQueued);
+
+function cancelJob(job) {
+    const wasWaiting = standardQueue.remove(job) || aiQueue.remove(job);
+    if (wasWaiting) markCancelled(job);
+    else control.cancel(job);
+    return job.finished;
+}
+
+// Replies when the process has ended and its partial files are gone
+app.post('/api/cancel/:id', async (req, res) => {
+    const job = jobs.get(req.params.id);
+    if (!job) return res.status(404).json({ error: 'Job not found' });
+    if (!storage.isRunningOrQueued(job)) return res.status(409).json({ error: 'This job is not running' });
+    await cancelJob(job);
+    res.json({ status: job.status });
+});
 
 // ─── Standard FFmpeg Pipeline ───────────────────────────────────────
 function runFFmpegPipeline(job, options) {
-    return new Promise((resolve) => {
-        const { format, resolution, quality, upscale, upscaleMode, settings, outputPath } = options;
+    return new Promise((resolve, reject) => {
+        const { format, resolution, upscale, upscaleMode, settings, partPath } = options;
 
         // Build FFmpeg command
         let cmd = ffmpeg(job.inputPath).outputOptions('-y');
@@ -891,24 +855,8 @@ function runFFmpegPipeline(job, options) {
                 vfFilters.push(`scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2`);
             }
 
-            // Upscale enhancements (FFmpeg fallback for when AI is off or unavailable)
+            // FFmpeg filters. 2x, 4x and AI Enhance always use the AI pipeline.
             if (upscale) {
-                if (upscaleMode === '2x' || upscaleMode === '4x') {
-                    const scaleFactor = upscaleMode === '4x' ? 4 : 2;
-                    // If no resolution set, scale relative to input
-                    if (resolution === 'source') {
-                        vfFilters.push(`scale=iw*${scaleFactor}:ih*${scaleFactor}:flags=lanczos`);
-                    }
-                    // Apply sharpening after upscale
-                    vfFilters.push('unsharp=5:5:1.0:5:5:0.5');
-                }
-                if (upscaleMode === 'ai-enhance') {
-                    // High-quality FFmpeg fallback for AI Enhance preset
-                    if (resolution === 'source') {
-                        vfFilters.push('scale=iw*4:ih*4:flags=lanczos');
-                    }
-                    vfFilters.push('unsharp=7:7:1.5:7:7:0.8');
-                }
                 if (upscaleMode === 'denoise') {
                     vfFilters.push('hqdn3d=4:3:6:4.5');
                 }
@@ -927,104 +875,55 @@ function runFFmpegPipeline(job, options) {
             }
         }
 
-        job.stage = 'Encoding video...';
+        job.stage = 'Encoding';
+        control.trackCommand(job, cmd);
 
-        // Progress tracking
-        cmd.on('progress', (progress) => {
-            const pct = Math.min(Math.round(progress.percent || 0), 99);
-            job.progress = pct;
-            job.status = 'converting';
-
-            if (pct < 20) job.stage = 'Reading file...';
-            else if (pct < 50) job.stage = 'Decoding & re-encoding...';
-            else if (pct < 80) job.stage = upscale ? 'Applying enhancements...' : 'Optimizing...';
-            else job.stage = 'Finalizing...';
-        });
-
-        cmd.on('end', () => {
-            job.progress = 100;
-            job.status = 'done';
-            job.stage = 'Complete!';
-            job.endTime = Date.now();
-            job.conversionTime = ((job.endTime - job.startTime) / 1000).toFixed(1);
-
-            // Get output file info
-            try {
-                const stat = fs.statSync(outputPath);
-                job.outputSize = stat.size;
-            } catch (e) {
-                job.outputSize = 0;
+        cmd.on('progress', ({ percent, timemark }) => {
+            const elapsed = (Date.now() - job.startedAt) / 1000;
+            const encoded = String(timemark).split(':').reduce((sum, part) => sum * 60 + Number(part), 0);
+            if (encoded > 0) {
+                const speed = encoded / elapsed;
+                job.speed = `${speed.toFixed(speed < 10 ? 2 : 0)}x`;
             }
-
-            // Probe output for metadata
-            ffmpeg.ffprobe(outputPath, (err, metadata) => {
-                if (!err) {
-                    const vs = metadata.streams.find(s => s.codec_type === 'video');
-                    job.outputInfo = {
-                        container: metadata.format.format_long_name || format,
-                        duration: metadata.format.duration ? parseFloat(metadata.format.duration).toFixed(2) : 'N/A',
-                        bitrate: metadata.format.bit_rate ? Math.round(parseInt(metadata.format.bit_rate) / 1000) : 'N/A',
-                        video: vs ? {
-                            codec: vs.codec_long_name || vs.codec_name,
-                            width: vs.width,
-                            height: vs.height,
-                        } : null
-                    };
-                }
-                resolve();
-            });
+            if (percent > 0) {
+                const pct = Math.min(percent, 99);
+                job.progress = Math.round(pct);
+                job.eta = Math.round(elapsed * (100 - pct) / pct);
+            }
         });
-
-        cmd.on('error', (err) => {
-            console.error('[FFmpeg Error]:', err.message);
-            job.status = 'error';
-            job.error = err.message || 'Encoding process encountered an error.';
-            job.stage = 'Error';
-            resolve();
-        });
-
-        cmd.save(outputPath);
+        cmd.on('end', () => resolve());
+        cmd.on('error', reject);
+        cmd.save(partPath);
     });
 }
 
 
-// ─── GET /api/progress/:id ──────────────────────────────────────────
-app.get('/api/progress/:id', (req, res) => {
-    const job = getOrCreateJob(req.params.id);
-    if (!job) return res.status(404).json({ error: 'Job not found' });
+// ─── GET /api/jobs (State of every export, polled by the page) ──────
+function describeJob(job) {
+    const info = {
+        status: job.status,
+        fileName: job.originalName,
+        progress: job.progress,
+        stage: job.stage,
+        elapsed: job.startedAt ? Math.round(((job.endTime || Date.now()) - job.startedAt) / 1000) : 0,
+        speed: job.speed || null,
+        eta: job.eta ?? null,
+        warning: job.warning || null,
+        error: job.error || null,
+    };
+    if (job.status === 'done') {
+        info.conversionTime = job.conversionTime;
+        info.outputPath = job.outputPath;
+        info.outputFileName = job.outputFileName;
+        info.outputSize = job.outputSize;
+        info.outputInfo = job.outputInfo;
+    }
+    return info;
+}
 
-    // Server-Sent Events
-    res.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-    });
-
-    const interval = setInterval(() => {
-        const data = {
-            status: job.status,
-            progress: job.progress,
-            stage: job.stage || null,
-            warning: job.warning || null,
-            error: job.error || null,
-        };
-
-        if (job.status === 'done') {
-            data.conversionTime = job.conversionTime;
-            data.outputFileName = job.outputFileName;
-            data.outputSize = job.outputSize;
-            data.outputInfo = job.outputInfo || null;
-        }
-
-        res.write(`data: ${JSON.stringify(data)}\n\n`);
-
-        if (job.status === 'done' || job.status === 'error') {
-            clearInterval(interval);
-            setTimeout(() => res.end(), 500);
-        }
-    }, 500);
-
-    req.on('close', () => clearInterval(interval));
+app.get('/api/jobs', (req, res) => {
+    const exported = [...jobs].filter(([, job]) => job.status !== 'uploaded');
+    res.json(Object.fromEntries(exported.map(([id, job]) => [id, describeJob(job)])));
 });
 
 // ─── GET /api/download/:id ──────────────────────────────────────────
@@ -1072,43 +971,23 @@ app.use((err, req, res, next) => {
     next();
 });
 
-// ─── Cleanup old files (every 30 minutes) ───────────────────────────
-setInterval(() => {
-    const now = Date.now();
-    const maxAge = 60 * 60 * 1000; // 1 hour
+// ─── Cleanup old work files (every 30 minutes, never exports) ────────
+const CLEANUP_MAX_AGE = 60 * 60 * 1000; // 1 hour
 
-    // Clean up jobs map entries older than 1 hour and not active
-    for (const [id, job] of jobs.entries()) {
-        if (job.startTime && (now - job.startTime > maxAge) && job.status !== 'converting' && job.status !== 'queued') {
-            jobs.delete(id);
-        }
+function cleanupOldFiles() {
+    // Imported files waiting in the workspace are kept as well
+    const inUse = [...jobs].filter(([, job]) => storage.isRunningOrQueued(job) || ['uploaded', 'cancelled'].includes(job.status));
+    storage.cleanWorkDirs(WORK_DIRS, workFilesOf(inUse), CLEANUP_MAX_AGE);
+
+    // Forget old failed jobs. Finished ones stay so their export can still be downloaded.
+    for (const [id, job] of jobs) {
+        if (job.status === 'error' && Date.now() - job.startTime > CLEANUP_MAX_AGE) jobs.delete(id);
     }
-
-    [UPLOAD_DIR, OUTPUT_DIR, aiUpscaler.TEMP_DIR].forEach(dir => {
-        try {
-            if (!fs.existsSync(dir)) return;
-            fs.readdirSync(dir).forEach(file => {
-                const filePath = path.join(dir, file);
-
-                // Do not delete files that belong to an active or queued job
-                if (isFileInActiveJob(filePath)) return;
-
-                const stat = fs.statSync(filePath);
-                if (now - stat.mtimeMs > maxAge) {
-                    if (stat.isDirectory()) {
-                        fs.rmSync(filePath, { recursive: true, force: true });
-                    } else {
-                        fs.unlinkSync(filePath);
-                    }
-                }
-            });
-        } catch (e) { /* ignore */ }
-    });
-}, 30 * 60 * 1000);
+}
 
 
 // ─── Start server ───────────────────────────────────────────────────
-async function start(port = PORT) {
+async function start(port = PORT, { token = null } = {}) {
     await checkFFmpeg();
 
     // Check AI tool availability
@@ -1118,12 +997,17 @@ async function start(port = PORT) {
         console.log(`✅ Real-ESRGAN detected at: ${aiStatus.path}`);
         console.log(`🚀 GPU Acceleration Enabled: "${gpuName}"`);
     } else {
-        console.log(`⚠️  Real-ESRGAN not found (AI upscaling disabled)`);
-        console.log(`   Run "node setup-tools.js" to install automatically`);
+        console.log(`⚠️  AI upscaling disabled. ${aiStatus.warning}`);
     }
 
     return new Promise((resolve, reject) => {
-        const server = app.listen(port, () => {
+        // This computer only, never the network
+        const server = app.listen(port, '127.0.0.1', () => {
+            access.port = server.address().port;
+            access.token = token;
+            httpServer = server;
+            // Only the instance that owns the port may clean the shared work folders
+            setInterval(cleanupOldFiles, 30 * 60 * 1000).unref();
             const actualPort = server.address().port;
             console.log(`\n🎬 VideoForge server running at http://localhost:${actualPort}\n`);
             resolve(server);
@@ -1141,9 +1025,24 @@ async function start(port = PORT) {
     });
 }
 
+// ─── Stop everything (app quit) ─────────────────────────────────────
+let httpServer = null;
+let shuttingDown = false;
+
+async function shutdown() {
+    shuttingDown = true;
+    const stopped = activeJobs().map(cancelJob);
+    control.cancelAll(); // previews
+    await Promise.all(stopped);
+    if (httpServer) {
+        httpServer.close();
+        httpServer.closeAllConnections();
+    }
+}
+
 if (require.main === module) {
     start().catch(() => process.exit(1));
 }
 
-module.exports = { app, start };
+module.exports = { app, start, shutdown, activeJobs, jobs, cleanupOldFiles };
 

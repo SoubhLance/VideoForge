@@ -13,9 +13,9 @@ const { spawn, execSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const ffmpeg = require('fluent-ffmpeg');
+const control = require('./job-control');
 
-const BASE_DIR = process.env.PORTABLE_EXECUTABLE_DIR || process.cwd();
-const TEMP_DIR = path.join(BASE_DIR, 'temp');
+const TEMP_DIR = require('./paths').tempDir;
 const EXE_NAME = process.platform === 'win32' ? 'realesrgan-ncnn-vulkan.exe' : 'realesrgan-ncnn-vulkan';
 
 function getCandidateToolsDirs() {
@@ -146,6 +146,15 @@ function detectBestGpu(exePath) {
   }
 }
 
+// ─── Models used by enhanceFrames ───────────────────────────────────
+const REQUIRED_MODELS = ['realesr-animevideov3-x2', 'realesrgan-x4plus'];
+
+function hasModels(exePath) {
+  const dir = path.join(path.dirname(exePath), 'models');
+  return REQUIRED_MODELS.every(name =>
+    ['.param', '.bin'].every(ext => fs.existsSync(path.join(dir, name + ext))));
+}
+
 // ─── Check if AI upscaler is available ──────────────────────────────
 async function checkAIAvailability() {
   let exePath = null;
@@ -153,16 +162,19 @@ async function checkAIAvailability() {
     exePath = findExe(dir);
     if (exePath) break;
   }
-  if (!exePath) {
+  if (!exePath || !hasModels(exePath)) {
     return {
       available: false,
-      exeAvailable: false,
+      installed: false,
+      exeAvailable: Boolean(exePath),
       path: null,
       gpuDetected: false,
       gpu: null,
       gpus: [],
-      fallback: 'CPU',
-      warning: 'Real-ESRGAN executable not found in tools/. Using CPU fallback.'
+      fallback: null,
+      warning: exePath
+        ? 'AI not installed: the Real-ESRGAN model files are missing.'
+        : 'AI not installed: Real-ESRGAN was not found.'
     };
   }
 
@@ -174,13 +186,14 @@ async function checkAIAvailability() {
 
   return {
     available: isGpuReady,
+    installed: true,
     exeAvailable: true,
     path: exePath,
     gpuDetected: isGpuReady,
     gpu: isGpuReady ? detectedGpu.selectedGpu || { id: detectedGpu.id, name: detectedGpu.name, status: 'Detected ✓' } : null,
     gpus: detectedGpu.gpus || [],
-    fallback: isGpuReady ? null : 'CPU',
-    warning: isGpuReady ? null : (detectedGpu.warning || 'Using CPU: No compatible GPU detected. Rendering videos may take longer.')
+    fallback: null,
+    warning: isGpuReady ? null : 'AI upscaling needs a Vulkan-compatible GPU, and none was found.'
   };
 }
 
@@ -202,6 +215,11 @@ function parseFps(fpsStr) {
   }
 }
 
+// ─── Temp folder name for a job (cleanup uses this to protect it) ───
+function getTempJobId(inputPath) {
+  return path.basename(inputPath, path.extname(inputPath));
+}
+
 // ─── Ensure temp directories exist ──────────────────────────────────
 function ensureTempDirs(jobId) {
   const jobTempDir = path.join(TEMP_DIR, jobId);
@@ -220,7 +238,7 @@ function cleanupTemp(jobId) {
   const jobTempDir = path.join(TEMP_DIR, jobId);
   if (fs.existsSync(jobTempDir)) {
     try {
-      fs.rmSync(jobTempDir, { recursive: true, force: true });
+      fs.rmSync(jobTempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     } catch (e) {
       console.warn(`[Cleanup] Non-fatal cleanup warning for ${jobId}: ${e.message}`);
     }
@@ -228,10 +246,11 @@ function cleanupTemp(jobId) {
 }
 
 // ─── Step 1: Extract frames from video ──────────────────────────────
-function extractFrames(inputPath, framesDir, fps) {
+function extractFrames(inputPath, framesDir, fps, job) {
   return new Promise((resolve, reject) => {
     ffmpeg.ffprobe(inputPath, (err, metadata) => {
       if (err) return reject(new Error(`Probe failed: ${err.message}`));
+      if (job.cancelRequested) return reject(new control.CancelledError());
 
       const videoStream = metadata.streams.find(s => s.codec_type === 'video');
       const duration = parseFloat(metadata.format.duration || 0);
@@ -246,6 +265,7 @@ function extractFrames(inputPath, framesDir, fps) {
           '-q:v', '2'  // High-quality JPEG for fast GPU I/O
         ])
         .output(outputPattern);
+      control.trackCommand(job, cmd);
 
       cmd.on('end', () => {
         const files = fs.readdirSync(framesDir).filter(f => f.endsWith('.jpg'));
@@ -288,7 +308,7 @@ function enhanceFrames(exePath, framesInputDir, framesOutputDir, scale, job, gpu
       '-j', '1:2:2'
     ];
 
-    job.stage = `Enhancing frames with AI on GPU (0/${totalFrames})...`;
+    job.stage = `Enhancing frames (0/${totalFrames})`;
     job.progress = 10;
 
     const proc = spawn(exePath, args, {
@@ -296,19 +316,21 @@ function enhanceFrames(exePath, framesInputDir, framesOutputDir, scale, job, gpu
       stdio: ['pipe', 'pipe', 'pipe']
     });
 
+    const untrack = control.track(job, () => proc.kill('SIGKILL'));
+    const stopWatching = watchFrames(framesOutputDir, totalFrames, job);
+
     let stderrBuffer = '';
-
-    proc.stdout.on('data', (data) => {
-      updateProgressFromOutput(data.toString(), totalFrames, job);
-    });
-
+    proc.stdout.resume();
     proc.stderr.on('data', (data) => {
-      const text = data.toString();
-      stderrBuffer += text;
-      updateProgressFromOutput(text, totalFrames, job);
+      stderrBuffer = (stderrBuffer + data).slice(-2000);
     });
 
     proc.on('close', (code) => {
+      untrack();
+      stopWatching();
+      job.speed = job.eta = null;
+      if (job.cancelRequested) return reject(new control.CancelledError());
+
       const outputFrames = fs.existsSync(framesOutputDir)
         ? fs.readdirSync(framesOutputDir).filter(f => f.endsWith('.jpg'))
         : [];
@@ -325,31 +347,35 @@ function enhanceFrames(exePath, framesInputDir, framesOutputDir, scale, job, gpu
     });
 
     proc.on('error', (err) => {
+      untrack();
+      stopWatching();
       reject(new Error(`Failed to spawn Real-ESRGAN: ${err.message}`));
     });
   });
 }
 
-function updateProgressFromOutput(text, totalFrames, job) {
-  const percentMatch = text.match(/([\d.]+)%/);
-  if (percentMatch) {
-    const rawPct = parseFloat(percentMatch[1]);
-    const mappedProgress = Math.round(10 + (rawPct / 100) * 75);
-    job.progress = Math.min(mappedProgress, 85);
-  }
-
-  const frameMatch = text.match(/(\d+)\/(\d+)/);
-  if (frameMatch) {
-    const done = parseInt(frameMatch[1]);
-    const total = parseInt(frameMatch[2]);
-    job.stage = `Enhancing frames with AI on GPU (${done}/${total})...`;
-    const mappedProgress = Math.round(10 + (done / total) * 75);
-    job.progress = Math.min(mappedProgress, 85);
-  }
+// Real-ESRGAN only prints progress per tile, so count the finished frames instead
+function watchFrames(framesOutputDir, totalFrames, job) {
+  const started = Date.now();
+  let stopped = false;
+  const timer = setInterval(async () => {
+    const files = await fs.promises.readdir(framesOutputDir).catch(() => []);
+    const done = Math.min(files.length, totalFrames);
+    if (done === 0 || stopped) return;
+    const framesPerSecond = done / ((Date.now() - started) / 1000);
+    job.stage = `Enhancing frames (${done}/${totalFrames})`;
+    job.progress = Math.round(10 + (done / totalFrames) * 75);
+    job.speed = `${framesPerSecond.toFixed(1)} fps`;
+    job.eta = Math.round((totalFrames - done) / framesPerSecond);
+  }, 1000);
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
 }
 
 // ─── Step 3: Rebuild video from enhanced frames & Mux Source Audio ──
-function rebuildVideo(framesDir, inputPath, outputPath, fps, formatSettings) {
+function rebuildVideo(framesDir, inputPath, outputPath, fps, formatSettings, job) {
   return new Promise((resolve, reject) => {
     const framePattern = path.join(framesDir, 'frame_%06d.jpg');
 
@@ -398,6 +424,7 @@ function rebuildVideo(framesDir, inputPath, outputPath, fps, formatSettings) {
 
     cmd.outputOptions(outputOpts);
     cmd.output(outputPath);
+    control.trackCommand(job, cmd);
 
     cmd.on('end', () => resolve());
     cmd.on('error', (err) => reject(new Error(`Video rebuild failed: ${err.message}`)));
@@ -416,21 +443,23 @@ async function processVideoWithAI(job, options) {
     formatSettings
   } = options;
 
-  const jobId = path.basename(inputPath, path.extname(inputPath));
-  const { jobTempDir, framesInput, framesOutput } = ensureTempDirs(jobId);
-
+  const jobId = getTempJobId(inputPath);
   const aiCheck = await checkAIAvailability();
   if (!aiCheck.available) {
-    throw new Error(`AI upscaler not available: ${aiCheck.reason || 'Executable not found'}`);
+    throw new Error(`AI upscaler not available: ${aiCheck.warning}`);
   }
 
   try {
+    control.throwIfCancelled(job);
+    const { framesInput, framesOutput } = ensureTempDirs(jobId);
+
     // ── Step 1: Extract frames ──
     job.stage = 'Extracting frames from video...';
     job.progress = 2;
     console.log(`[AI] Extracting frames from: ${inputPath}`);
 
-    const frameInfo = await extractFrames(inputPath, framesInput, null);
+    const frameInfo = await extractFrames(inputPath, framesInput, null, job);
+    control.throwIfCancelled(job);
     console.log(`[AI] Extracted ${frameInfo.frameCount} frames at ${frameInfo.fps.toFixed(2)} FPS`);
 
     job.stage = `Extracted ${frameInfo.frameCount} frames`;
@@ -438,7 +467,6 @@ async function processVideoWithAI(job, options) {
 
     // ── Step 2: AI enhancement ──
     const gpuInfo = detectedGpu || { id: 0, name: 'Default GPU' };
-    job.stage = `Enhancing frames with AI on ${gpuInfo.name} (0/${frameInfo.frameCount})...`;
     console.log(`[AI] Starting Real-ESRGAN on GPU ${gpuInfo.id} (${gpuInfo.name}), Scale: ${scale}, ${frameInfo.frameCount} frames...`);
 
     const enhanceResult = await enhanceFrames(
@@ -451,12 +479,13 @@ async function processVideoWithAI(job, options) {
     );
     console.log(`[AI] Enhanced ${enhanceResult.enhancedCount}/${enhanceResult.totalFrames} frames`);
 
-    job.stage = 'Rebuilding video & muxing audio...';
+    control.throwIfCancelled(job);
+    job.stage = 'Rebuilding video';
     job.progress = 88;
 
     // ── Step 3: Rebuild video ──
     console.log(`[AI] Rebuilding video: ${outputPath}`);
-    await rebuildVideo(framesOutput, inputPath, outputPath, frameInfo.fps, formatSettings);
+    await rebuildVideo(framesOutput, inputPath, outputPath, frameInfo.fps, formatSettings, job);
 
     job.stage = 'Finalizing...';
     job.progress = 98;
@@ -489,5 +518,6 @@ module.exports = {
   rebuildVideo,
   processVideoWithAI,
   cleanupTemp,
+  getTempJobId,
   TEMP_DIR
 };

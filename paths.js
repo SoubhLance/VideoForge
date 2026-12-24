@@ -1,0 +1,26 @@
+/**
+ * paths.js - Where VideoForge keeps its files.
+ *
+ *   exports/  finished videos. Belong to the user, never cleaned.
+ *   uploads/  copies of imported files. App-owned, may be cleaned.
+ *   temp/     AI frames and previews. App-owned, may be cleaned.
+ *
+ * main.js calls configure() before loading the server. In browser mode
+ * (npm start) the defaults below keep everything in the project folder.
+ */
+const path = require('path');
+
+const BASE_DIR = process.env.PORTABLE_EXECUTABLE_DIR || process.cwd();
+
+const paths = {
+    exportDir: path.join(BASE_DIR, 'outputs'),
+    uploadDir: path.join(BASE_DIR, 'uploads'),
+    tempDir: path.join(BASE_DIR, 'temp'),
+    configure({ exportDir, workDir }) {
+        paths.exportDir = exportDir;
+        paths.uploadDir = path.join(workDir, 'uploads');
+        paths.tempDir = path.join(workDir, 'temp');
+    },
+};
+
+module.exports = paths;

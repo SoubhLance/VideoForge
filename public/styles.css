@@ -797,6 +797,22 @@ input, button, select, textarea {
   border-color: transparent;
 }
 
+.scale-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.ai-note {
+  margin-top: 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.ai-note:empty {
+  display: none;
+}
+
 /* AI Enhance gold preset text highlights */
 .scale-btn.ai-preset {
   border-color: rgba(230, 126, 34, 0.4);
@@ -927,6 +943,10 @@ input, button, select, textarea {
   padding: 10px 14px;
 }
 
+.queue-row + .queue-row {
+  margin-top: 6px;
+}
+
 .q-cell {
   font-size: 12px;
 }
@@ -992,7 +1012,7 @@ input, button, select, textarea {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-muted);
-  width: 120px;
+  width: 230px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

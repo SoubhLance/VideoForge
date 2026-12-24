@@ -5,6 +5,12 @@
 
 const API = '';
 
+// Names of files and folders are untrusted text
+function escapeHtml(value) {
+    const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+    return String(value ?? '').replace(/[&<>"']/g, c => entities[c]);
+}
+
 // State
 let currentFileId = null;
 let selectedFormat = 'mp4';
@@ -23,10 +29,6 @@ const fileSizeEl = document.getElementById('fileSize');
 const probeInfoEl = document.getElementById('probeInfo');
 const convertBtn = document.getElementById('convertBtn');
 const progressWrap = document.getElementById('progressWrap');
-const progressBar = document.getElementById('progressBar');
-const progressPct = document.getElementById('progressPct');
-const progressStatus = document.getElementById('progressStatus');
-const progressStage = document.getElementById('progressStage');
 const errorBox = document.getElementById('errorBox');
 const errorText = document.getElementById('errorText');
 const doneBox = document.getElementById('doneBox');
@@ -62,28 +64,38 @@ async function checkAIStatus() {
         aiAvailable = data.available && data.gpuDetected;
 
         if (aiBadge) {
-            if (data.gpuDetected && data.gpu) {
-                aiBadge.textContent = `AI Ready (${data.gpu.name})`;
-                aiBadge.classList.add('ai-ready');
-                aiBadge.classList.remove('ai-off');
-                hideWarning();
-            } else {
-                aiBadge.textContent = 'NO GPU (Using CPU)';
-                aiBadge.classList.remove('ai-ready');
-                aiBadge.classList.add('ai-off');
-                showWarning(data.warning || 'Using CPU: No compatible GPU detected. Rendering videos may take longer.');
-            }
+            aiBadge.classList.toggle('ai-ready', aiAvailable);
+            aiBadge.classList.toggle('ai-off', !aiAvailable);
+            if (aiAvailable) aiBadge.textContent = `AI Ready (${data.gpu.name})`;
+            else aiBadge.textContent = data.installed ? 'NO GPU' : 'AI not installed';
         }
+        updateAIButtons(data.warning);
     } catch (e) {
         aiAvailable = false;
         if (aiBadge) {
-            aiBadge.textContent = 'NO GPU (Using CPU)';
+            aiBadge.textContent = 'AI status unknown';
             aiBadge.classList.remove('ai-ready');
             aiBadge.classList.add('ai-off');
         }
+        updateAIButtons('Could not check if AI is installed.');
     }
 }
 checkAIStatus();
+
+// 2x, 4x and AI Enhance need Real-ESRGAN. Denoise and Sharpen are FFmpeg filters.
+const AI_SCALES = ['2x', '4x', 'ai-enhance'];
+
+function updateAIButtons(reason) {
+    if (!aiAvailable && AI_SCALES.includes(selectedScale)) selectedScale = null;
+    if (aiAvailable && !selectedScale) selectedScale = '2x';
+    document.querySelectorAll('.scale-btn').forEach(btn => {
+        btn.disabled = !aiAvailable && AI_SCALES.includes(btn.dataset.scale);
+        btn.title = btn.disabled ? reason : '';
+        btn.classList.toggle('active', btn.dataset.scale === selectedScale);
+    });
+    const note = document.getElementById('aiNote');
+    if (note) note.textContent = aiAvailable ? '' : `${reason} Denoise and Sharpen still work.`;
+}
 
 // ─── Drag & Drop & Import Handler ──────────────────────────
 if (dropZone) {
@@ -119,13 +131,13 @@ if (fileInput) {
 }
 
 // ─── History & Recent Asset Persistence ────────────────────
-function saveToHistory(jobData) {
+function saveToHistory(id, jobData, format) {
     try {
         const history = JSON.parse(localStorage.getItem('vf_history') || '[]');
         const record = {
-            id: currentFileId,
-            name: fileNameEl ? fileNameEl.textContent : 'Asset',
-            format: selectedFormat.toUpperCase(),
+            id,
+            name: jobData.fileName,
+            format: format.toUpperCase(),
             outputSize: jobData.outputSize || 0,
             conversionTime: jobData.conversionTime || '0',
             timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -381,7 +393,7 @@ function setupVideoPreview(file) {
             monitorOverlay.style.textAlign = 'center';
             monitorOverlay.innerHTML = `
                 <div style="font-size: 28px; margin-bottom: 2px;">🎬</div>
-                <div style="font-size: 14px; font-weight: 700; color: #f39c12;">LEGACY MEDIA CONTAINER (.${ext.toUpperCase()})</div>
+                <div style="font-size: 14px; font-weight: 700; color: #f39c12;">LEGACY MEDIA CONTAINER (.${escapeHtml(ext.toUpperCase())})</div>
                 <div style="font-size: 12px; color: var(--text-secondary); max-width: 520px; line-height: 1.5;">
                     If video preview is not loading, it's because the browser cannot natively render legacy file formats.<br>
                     <strong style="color: var(--accent);">Don't force the app! You may proceed directly to convert or upscale your video to make it better!</strong>
@@ -401,7 +413,7 @@ function setupVideoPreview(file) {
             monitorOverlay.style.textAlign = 'center';
             monitorOverlay.innerHTML = `
                 <div style="font-size: 28px; margin-bottom: 2px;">🎬</div>
-                <div style="font-size: 14px; font-weight: 700; color: #f39c12;">LEGACY MEDIA CONTAINER (.${ext.toUpperCase()})</div>
+                <div style="font-size: 14px; font-weight: 700; color: #f39c12;">LEGACY MEDIA CONTAINER (.${escapeHtml(ext.toUpperCase())})</div>
                 <div style="font-size: 12px; color: var(--text-secondary); max-width: 520px; line-height: 1.5;">
                     If video preview is not loading, it's because the browser cannot natively render legacy file formats.<br>
                     <strong style="color: var(--accent);">Don't force the app! You may proceed directly to convert or upscale your video to make it better!</strong>
@@ -491,6 +503,7 @@ function formatDuration(seconds) {
 }
 
 let currentOriginalBaseName = '';
+let currentOriginalName = '';
 
 function sanitizeOutputName(name, fallbackName = 'output') {
     if (!name || typeof name !== 'string') return fallbackName;
@@ -512,6 +525,7 @@ async function uploadFile(file) {
     const lastDotIndex = file.name.lastIndexOf('.');
     const baseName = lastDotIndex > 0 ? file.name.substring(0, lastDotIndex) : file.name;
     currentOriginalBaseName = baseName;
+    currentOriginalName = file.name;
 
     const outputNameInput = document.getElementById('outputNameInput');
     if (outputNameInput) {
@@ -614,7 +628,7 @@ function renderProbeInfo(info) {
 }
 
 function probeItem(label, value) {
-    return `<div class="probe-item"><div class="probe-label">${label}</div><div class="probe-value">${value}</div></div>`;
+    return `<div class="probe-item"><div class="probe-label">${label}</div><div class="probe-value">${escapeHtml(value)}</div></div>`;
 }
 
 // Global window drag-and-drop handler
@@ -629,19 +643,20 @@ window.addEventListener('drop', e => {
 // ─── Start Conversion ───────────────────────────────────────
 async function startConvert() {
     if (!currentFileId) return;
+    if (upscaleOn && !selectedScale) {
+        showError('Choose Denoise or Sharpen, or turn off Neural Super-Resolution. The AI options are not available.');
+        return;
+    }
 
+    const id = currentFileId;
+    const format = selectedFormat;
     hideError();
     hideWarning();
     convertBtn.style.display = 'none';
     doneBox.classList.remove('show');
-    progressWrap.classList.add('show');
-    progressBar.style.width = '0%';
-    progressPct.textContent = '0%';
-    progressStatus.textContent = 'Starting conversion…';
-    if (progressStage) progressStage.textContent = '';
 
     // Determine if this is an AI upscale request
-    const isAIUpscale = upscaleOn && (selectedScale === '2x' || selectedScale === '4x' || selectedScale === 'ai-enhance');
+    const isAIUpscale = upscaleOn && AI_SCALES.includes(selectedScale);
     const deinterlaceChecked = document.getElementById('deinterlaceCheck')?.checked || false;
 
     // Get and sanitize custom output name
@@ -651,13 +666,13 @@ async function startConvert() {
 
     try {
         const body = {
-            id: currentFileId,
-            format: selectedFormat,
+            id,
+            format,
             outputName: sanitizedName,
             resolution: document.getElementById('resSelect').value,
             quality: document.getElementById('qualSelect').value,
             upscale: upscaleOn,
-            upscaleMode: selectedScale,
+            upscaleMode: selectedScale || undefined,
             aiUpscale: isAIUpscale,
             deinterlace: deinterlaceChecked,
         };
@@ -675,90 +690,130 @@ async function startConvert() {
 
         showToast('Conversion started…');
 
-        // Listen for progress via SSE
-        listenProgress(currentFileId);
+        addQueueRow(id, currentOriginalName, format, probeData);
 
     } catch (err) {
-        progressWrap.classList.remove('show');
-        convertBtn.style.display = '';
+        if (id === currentFileId) convertBtn.style.display = '';
         showError(err.message);
     }
 }
 
-let conversionStartTime = null;
+// ─── Encode queue: one row per export ───────────────────────
+const queueRows = new Map(); // id → { el, format, probe, active }
+let pollTimer = null;
+let failedPolls = 0;
 
-function listenProgress(fileId) {
-    conversionStartTime = Date.now();
-    const evtSource = new EventSource(`${API}/api/progress/${fileId}`);
+function addQueueRow(id, name, format, probe) {
+    queueRows.get(id)?.el.remove();
+    const el = document.getElementById('queueRowTemplate').content.firstElementChild.cloneNode(true);
+    const nameEl = el.querySelector('.name-col');
+    nameEl.textContent = nameEl.title = name;
+    el.querySelector('.status-col').textContent = 'Queued';
+    el.querySelector('.cancel-btn').addEventListener('click', () => cancelExport(id));
+    progressWrap.appendChild(el);
+    queueRows.set(id, { el, format, probe, active: true });
+    progressWrap.classList.add('show');
+    schedulePoll(0);
+}
 
-    evtSource.onmessage = (event) => {
-        const data = JSON.parse(event.data);
+function removeQueueRow(id) {
+    queueRows.get(id)?.el.remove();
+    queueRows.delete(id);
+    progressWrap.classList.toggle('show', queueRows.size > 0);
+}
 
-        if (data.status === 'queued' || data.status === 'converting') {
-            const pct = data.progress || 0;
-            progressBar.style.width = pct + '%';
+// Cancelled rows stay visible until the next import or export
+function removeFinishedRows() {
+    for (const [id, row] of queueRows) if (!row.active) removeQueueRow(id);
+}
 
-            // Calculate Remaining Time (ETA)
-            let etaText = '';
-            if (pct > 2 && pct < 100 && conversionStartTime) {
-                const elapsedSec = (Date.now() - conversionStartTime) / 1000;
-                const totalEstSec = (elapsedSec / pct) * 100;
-                const remainingSec = Math.max(0, Math.round(totalEstSec - elapsedSec));
-                const rmMin = Math.floor(remainingSec / 60);
-                const rmSec = remainingSec % 60;
-                if (rmMin > 0) {
-                    etaText = ` • ETA: ${rmMin}m ${rmSec.toString().padStart(2, '0')}s`;
-                } else {
-                    etaText = ` • ETA: ${rmSec}s`;
-                }
-            }
+async function cancelExport(id) {
+    const row = queueRows.get(id);
+    const button = row.el.querySelector('.cancel-btn');
+    button.disabled = true;
+    button.textContent = 'Cancelling…';
+    try {
+        const res = await fetch(`${API}/api/cancel/${id}`, { method: 'POST' });
+        // 409: it ended just before the click, and the next poll shows the result
+        if (!res.ok && res.status !== 409) throw new Error((await res.json()).error);
+    } catch (err) {
+        button.disabled = false;
+        button.textContent = 'Cancel';
+        showError(`Could not cancel: ${err.message}`);
+    }
+}
 
-            progressPct.textContent = `${pct}%${etaText}`;
+function schedulePoll(delay) {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(pollJobs, delay);
+}
 
-            // Use server-provided stage message if available
-            if (data.stage) {
-                progressStatus.textContent = data.stage;
-            } else if (data.status === 'queued') {
-                progressStatus.textContent = 'Waiting in queue...';
-            } else {
-                if (pct < 20) progressStatus.textContent = 'Reading file…';
-                else if (pct < 50) progressStatus.textContent = 'Decoding & re-encoding…';
-                else if (pct < 80) progressStatus.textContent = upscaleOn ? 'Applying enhancements…' : 'Optimizing…';
-                else progressStatus.textContent = 'Finalizing…';
-            }
+async function pollJobs() {
+    try {
+        const res = await fetch(`${API}/api/jobs`);
+        if (!res.ok) throw new Error('Server error');
+        const states = await res.json();
+        failedPolls = 0;
+        for (const [id, row] of queueRows) {
+            if (!row.active) continue;
+            if (states[id]) updateQueueRow(id, row, states[id]);
+            else endExport(id, row, { status: 'error', error: 'This export is no longer known to the server.' });
         }
+    } catch (err) {
+        if (++failedPolls === 5) showError('Lost connection to server. Trying again…');
+    }
+    if ([...queueRows.values()].some(row => row.active)) schedulePoll(500);
+}
 
-        if (data.status === 'done') {
-            evtSource.close();
-            progressBar.style.width = '100%';
-            progressPct.textContent = '100%';
-            progressStatus.textContent = 'Complete!';
+function updateQueueRow(id, row, data) {
+    if (data.status !== 'queued' && data.status !== 'converting') return endExport(id, row, data);
 
-            setTimeout(() => {
-                progressWrap.classList.remove('show');
-                showDoneBox(data);
-                showToast('Conversion complete! Ready to download.');
-            }, 500);
-        }
+    const running = data.status === 'converting';
+    const status = row.el.querySelector('.status-col');
+    status.textContent = status.title = data.stage;
+    row.el.querySelector('.progress-bar').style.width = `${data.progress}%`;
+    row.el.querySelector('.progress-pct').textContent = `${data.progress}%`;
+    row.el.querySelector('.detail-col').textContent = running
+        ? [formatClock(data.elapsed), data.speed || '–', `ETA ${data.eta === null ? '–' : formatClock(data.eta)}`].join(' • ')
+        : 'Waiting';
+}
 
-        if (data.status === 'error') {
-            evtSource.close();
-            progressWrap.classList.remove('show');
-            convertBtn.style.display = '';
-            showError(data.error || 'Conversion failed');
-        }
-    };
+function endExport(id, row, data) {
+    row.active = false;
+    const isCurrent = id === currentFileId;
 
-    evtSource.onerror = () => {
-        evtSource.close();
-        progressWrap.classList.remove('show');
-        convertBtn.style.display = '';
-        showError('Lost connection to server');
-    };
+    if (data.status === 'done') {
+        removeQueueRow(id);
+        saveToHistory(id, data, row.format);
+        if (isCurrent) showDoneBox(data, row);
+        showToast(`Export complete: ${data.outputFileName}`);
+        return;
+    }
+
+    if (isCurrent) convertBtn.style.display = ''; // allow exporting again
+    if (data.status === 'cancelled') {
+        row.el.querySelector('.status-col').textContent = 'Cancelled';
+        row.el.querySelector('.progress-bar').style.width = '0%';
+        row.el.querySelector('.progress-pct').textContent = '';
+        row.el.querySelector('.detail-col').textContent = '';
+        row.el.querySelector('.cancel-btn').remove();
+        showToast('Export cancelled');
+    } else {
+        const name = row.el.querySelector('.name-col').textContent;
+        removeQueueRow(id);
+        showError(`${name}: ${data.error || 'Conversion failed'}`);
+    }
+}
+
+function formatClock(seconds) {
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = String(Math.floor(seconds % 60)).padStart(2, '0');
+    return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
 }
 
 // ─── Show Done Box ──────────────────────────────────────────
-function showDoneBox(data) {
+function showDoneBox(data, { format, probe }) {
     timeBadge.textContent = `Completed in ${data.conversionTime || '?'}s`;
 
     // Show warning if present (e.g., AI fallback)
@@ -768,20 +823,20 @@ function showDoneBox(data) {
 
     // Build input report
     let inputHtml = '';
-    if (probeData) {
-        inputHtml += reportRow('Format', probeData.container);
-        inputHtml += reportRow('Duration', formatDuration(probeData.duration));
-        if (probeData.video) {
-            inputHtml += reportRow('Resolution', probeData.video.width + '×' + probeData.video.height);
-            inputHtml += reportRow('Codec', probeData.video.codecShort);
+    if (probe) {
+        inputHtml += reportRow('Format', probe.container);
+        inputHtml += reportRow('Duration', formatDuration(probe.duration));
+        if (probe.video) {
+            inputHtml += reportRow('Resolution', probe.video.width + '×' + probe.video.height);
+            inputHtml += reportRow('Codec', probe.video.codecShort);
         }
-        inputHtml += reportRow('Size', formatBytes(probeData.size));
+        inputHtml += reportRow('Size', formatBytes(probe.size));
     }
     reportInput.innerHTML = inputHtml;
 
     // Build output report
     let outHtml = '';
-    outHtml += reportRow('Format', selectedFormat.toUpperCase());
+    outHtml += reportRow('Format', format.toUpperCase());
     if (data.outputInfo) {
         outHtml += reportRow('Duration', formatDuration(data.outputInfo.duration));
         if (data.outputInfo.video) {
@@ -791,14 +846,14 @@ function showDoneBox(data) {
         outHtml += reportRow('Bitrate', (data.outputInfo.bitrate || 'N/A') + ' kbps');
     }
     outHtml += reportRow('Size', formatBytes(data.outputSize));
+    outHtml += reportRow('Saved to', data.outputPath);
     reportOutput.innerHTML = outHtml;
 
     doneBox.classList.add('show');
-    saveToHistory(data);
 }
 
 function reportRow(label, value) {
-    return `<div class="report-item"><span class="rl">${label}</span><span class="rv">${value}</span></div>`;
+    return `<div class="report-item"><span class="rl">${label}</span><span class="rv">${escapeHtml(value)}</span></div>`;
 }
 
 // ─── Warning notice ─────────────────────────────────────────
@@ -940,7 +995,7 @@ function resetUI() {
     hideError();
     hideWarning();
     if (doneBox) doneBox.classList.remove('show');
-    if (progressWrap) progressWrap.classList.remove('show');
+    removeFinishedRows(); // running exports stay in the queue
     if (convertBtn) { convertBtn.style.display = ''; convertBtn.disabled = true; }
     probeData = null;
 }
@@ -1061,7 +1116,7 @@ function handleSidebarAction(action) {
                 upscaleEl.classList.add('glow-pulse');
                 setTimeout(() => upscaleEl.classList.remove('glow-pulse'), 1500);
             }
-            showToast('Neural Super-Resolution AI enabled');
+            showToast(aiAvailable ? 'Neural Super-Resolution AI enabled' : 'AI upscaling is not available');
             break;
 
         case 'history':
@@ -1174,13 +1229,13 @@ function openHistoryModal() {
     } else {
         historyRows = history.map((item) => `
             <tr>
-                <td class="vf-cell-name"><strong>${item.name}</strong></td>
+                <td class="vf-cell-name"><strong>${escapeHtml(item.name)}</strong></td>
                 <td><span class="status-tag status-ready">${item.format}</span></td>
                 <td>${formatBytes(item.outputSize)}</td>
                 <td>${item.conversionTime}s</td>
                 <td>${item.date} ${item.timestamp}</td>
                 <td>
-                    ${item.id ? `<button class="vf-mini-btn" onclick="window.location.href='${API}/api/download/${item.id}'">⬇ Download</button>` : '—'}
+                    ${item.id ? `<button class="vf-mini-btn" data-download="${escapeHtml(item.id)}">⬇ Download</button>` : '—'}
                 </td>
             </tr>
         `).join('');
@@ -1225,6 +1280,12 @@ function openHistoryModal() {
     modal.querySelector('.vf-modal-cancel').addEventListener('click', closeActiveModal);
     modal.addEventListener('click', e => { if (e.target === modal) closeActiveModal(); });
 
+    modal.querySelectorAll('[data-download]').forEach(btn => {
+        btn.addEventListener('click', () => {
+            window.location.href = `${API}/api/download/${encodeURIComponent(btn.dataset.download)}`;
+        });
+    });
+
     const clearBtn = modal.querySelector('#vfClearHistBtn');
     if (clearBtn) {
         clearBtn.addEventListener('click', () => {
@@ -1256,7 +1317,7 @@ function openRecentModal() {
     } else {
         recentRows = recent.map(item => `
             <tr>
-                <td class="vf-cell-name"><strong>${item.name}</strong></td>
+                <td class="vf-cell-name"><strong>${escapeHtml(item.name)}</strong></td>
                 <td>${formatBytes(item.size)}</td>
                 <td>${item.timestamp}</td>
                 <td>
@@ -1324,7 +1385,7 @@ function openRecentModal() {
 function openSettingsModal() {
     closeActiveModal();
 
-    const currentPath = customOutputDir || (pathTextEl ? pathTextEl.textContent : '/outputs/exports');
+    const currentPath = customOutputDir || '';
     const modal = document.createElement('div');
     modal.className = 'vf-modal-overlay';
     modal.id = 'vfActiveModal';
@@ -1339,7 +1400,7 @@ function openSettingsModal() {
                 <div class="vf-settings-group">
                     <label class="control-label">EXPORT OUTPUT DIRECTORY</label>
                     <div class="path-selection-box">
-                        <span class="path-text" id="settingPathText">${currentPath}</span>
+                        <span class="path-text" id="settingPathText">${escapeHtml(currentPath)}</span>
                         <button class="path-browse-btn" id="settingBrowseBtn" type="button">Choose…</button>
                     </div>
                 </div>
@@ -1354,7 +1415,7 @@ function openSettingsModal() {
                         ${aiData && aiData.gpuDetected && aiData.gpu ? `
                         <div class="vf-status-line" style="margin-top: 6px;">
                             <span>GPU Device:</span>
-                            <strong style="color: var(--accent); font-size: 12px;">${aiData.gpu.name}</strong>
+                            <strong style="color: var(--accent); font-size: 12px;">${escapeHtml(aiData.gpu.name)}</strong>
                         </div>
                         <div class="vf-status-line" style="margin-top: 6px;">
                             <span>GPU Status:</span>
@@ -1366,19 +1427,11 @@ function openSettingsModal() {
                         </div>
                         ` : `
                         <div class="vf-status-line" style="margin-top: 6px;">
-                            <span>GPU Device:</span>
-                            <span class="status-tag status-off">No compatible GPU detected</span>
-                        </div>
-                        <div class="vf-status-line" style="margin-top: 6px;">
-                            <span>GPU Status:</span>
-                            <span class="status-tag status-off">Unavailable</span>
-                        </div>
-                        <div class="vf-status-line" style="margin-top: 6px;">
-                            <span>Fallback:</span>
-                            <span class="status-tag status-off">CPU</span>
+                            <span>AI Upscaling:</span>
+                            <span class="status-tag status-off">${aiData && aiData.installed ? 'No compatible GPU' : 'AI not installed'}</span>
                         </div>
                         <div style="margin-top: 10px; padding: 8px 12px; background: rgba(243, 156, 18, 0.15); border: 1px solid #f39c12; border-radius: 4px; color: #f39c12; font-size: 11px;">
-                            ⚠️ Using CPU: No compatible GPU detected. Rendering videos may take longer.
+                            ⚠️ ${escapeHtml(aiData ? aiData.warning : 'Could not check if AI is installed.')} Normal exports still work.
                         </div>
                         `}
                     </div>
@@ -1424,7 +1477,29 @@ if (pathBrowseBtn) {
     pathBrowseBtn.addEventListener('click', openFolderBrowser);
 }
 
-function openFolderBrowser() {
+// Show where exports are really saved
+function showOutputPath(dir) {
+    customOutputDir = dir;
+    [pathTextEl, document.getElementById('settingPathText')].forEach(el => {
+        if (!el) return;
+        el.textContent = dir;
+        el.title = dir;
+    });
+}
+
+fetch(`${API}/api/output-path`)
+    .then(res => res.json())
+    .then(data => showOutputPath(data.path))
+    .catch(() => { if (pathTextEl) pathTextEl.textContent = 'Unknown'; });
+
+async function openFolderBrowser() {
+    // The desktop app has the system dialog. The list below is for browser mode.
+    if (window.videoforge) {
+        const dir = await window.videoforge.chooseFolder(customOutputDir);
+        if (dir) await setOutputFolder(dir);
+        return;
+    }
+
     // Remove existing modal
     closeFolderBrowser();
 
@@ -1503,7 +1578,7 @@ async function browseTo(dirPath) {
         // Render drives bar
         if (data.drives && data.drives.length > 0) {
             drivesBar.innerHTML = data.drives.map(d =>
-                `<button class="fb-drive-btn" data-path="${d.path}">${d.name}</button>`
+                `<button class="fb-drive-btn" data-path="${escapeHtml(d.path)}">${escapeHtml(d.name)}</button>`
             ).join('');
             drivesBar.querySelectorAll('.fb-drive-btn').forEach(btn => {
                 btn.addEventListener('click', () => browseTo(btn.dataset.path));
@@ -1517,9 +1592,9 @@ async function browseTo(dirPath) {
         if (data.current === 'This PC' || data.current === 'ROOT') {
             if (data.drives && data.drives.length > 0) {
                 dirList.innerHTML = data.drives.map(d =>
-                    `<div class="fb-dir-item" data-path="${d.path.replace(/\\/g, '\\\\')}">
+                    `<div class="fb-dir-item" data-path="${escapeHtml(d.path)}">
                         <span class="fb-dir-icon">💽</span>
-                        <span class="fb-dir-name">${d.name} (${d.path})</span>
+                        <span class="fb-dir-name">${escapeHtml(d.name)} (${escapeHtml(d.path)})</span>
                     </div>`
                 ).join('');
 
@@ -1539,9 +1614,9 @@ async function browseTo(dirPath) {
             dirList.innerHTML = '<div class="fb-empty">No subdirectories</div>';
         } else {
             dirList.innerHTML = data.dirs.map(d =>
-                `<div class="fb-dir-item" data-path="${d.path.replace(/\\/g, '\\\\')}">
+                `<div class="fb-dir-item" data-path="${escapeHtml(d.path)}">
                     <span class="fb-dir-icon">📁</span>
-                    <span class="fb-dir-name">${d.name}</span>
+                    <span class="fb-dir-name">${escapeHtml(d.name)}</span>
                 </div>`
             ).join('');
 
@@ -1557,7 +1632,7 @@ async function browseTo(dirPath) {
         }
 
     } catch (err) {
-        dirList.innerHTML = `<div class="fb-error">Error: ${err.message}</div>`;
+        dirList.innerHTML = `<div class="fb-error">Error: ${escapeHtml(err.message)}</div>`;
     }
 }
 
@@ -1591,12 +1666,15 @@ async function selectCurrentFolder() {
         showToast('Please select a valid drive or directory');
         return;
     }
+    if (await setOutputFolder(currentBrowsePath)) closeFolderBrowser();
+}
 
+async function setOutputFolder(dir) {
     try {
         const res = await fetch(`${API}/api/set-output-path`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ outputDir: currentBrowsePath })
+            body: JSON.stringify({ outputDir: dir })
         });
 
         if (!res.ok) {
@@ -1605,13 +1683,13 @@ async function selectCurrentFolder() {
         }
 
         const data = await res.json();
-        customOutputDir = data.path;
-        if (pathTextEl) pathTextEl.textContent = data.path;
+        showOutputPath(data.path);
         showToast(`Output directory set: ${data.path}`);
-        closeFolderBrowser();
+        return true;
 
     } catch (err) {
         showToast(`Error: ${err.message}`);
+        return false;
     }
 }
 

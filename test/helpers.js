@@ -1,0 +1,92 @@
+/** Starts the real server in a temp folder and talks to it over HTTP. */
+const childProcess = require('child_process');
+const { execFileSync } = childProcess;
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videoforge-real-'));
+
+// Remember every process the server starts, and swap Real-ESRGAN for the fake one.
+// This must happen before the server is loaded.
+const spawned = [];
+const realSpawn = childProcess.spawn;
+childProcess.spawn = (command, args, options) => {
+    const child = path.basename(command).startsWith('realesrgan')
+        ? realSpawn(process.execPath, [path.join(__dirname, 'fake-realesrgan.js'), ...args], options)
+        : realSpawn(command, args, options);
+    spawned.push(child);
+    return child;
+};
+
+function isRunning(pid) {
+    try { return process.kill(pid, 0); } catch (e) { return false; }
+}
+
+function installFakeAI(dir) {
+    const models = path.join(dir, 'models');
+    fs.mkdirSync(models, { recursive: true });
+    fs.writeFileSync(path.join(dir, process.platform === 'win32' ? 'realesrgan-ncnn-vulkan.exe' : 'realesrgan-ncnn-vulkan'), '');
+    for (const model of ['realesr-animevideov3-x2', 'realesrgan-x4plus']) {
+        for (const ext of ['.param', '.bin']) fs.writeFileSync(path.join(models, model + ext), '');
+    }
+}
+
+function probe(file) {
+    return JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file]));
+}
+
+async function startServer({ token = null, ai = false } = {}) {
+    process.env.PORTABLE_EXECUTABLE_DIR = root; // searched first for tools/
+    const toolsDir = path.join(root, 'tools');
+    if (ai) installFakeAI(toolsDir);
+    const exportDir = path.join(root, 'exports');
+    const workDir = path.join(root, 'work');
+    require('../paths').configure({ exportDir, workDir });
+    const app = require('../server');
+    const instance = await app.start(0, { token });
+    const auth = token ? { 'x-videoforge-token': token } : {};
+    const base = `http://localhost:${instance.address().port}`;
+
+    const api = async (url, body) => {
+        const res = await fetch(base + url, body ? {
+            method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        } : { headers: auth });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error);
+        return data;
+    };
+
+    return {
+        app, base, api, exportDir, workDir, toolsDir, spawned, address: instance.address(),
+        makeClip({ seconds, size = '320x240' }) {
+            const file = path.join(root, `clip-${seconds}-${size}.avi`);
+            if (!fs.existsSync(file)) {
+                execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', `testsrc2=s=${size}:r=25:d=${seconds}`,
+                    '-f', 'lavfi', '-i', `sine=d=${seconds}:r=44100`, '-c:v', 'mpeg4', '-q:v', '5', '-c:a', 'mp3', file]);
+            }
+            return file;
+        },
+        async upload(file) {
+            const form = new FormData();
+            form.append('video', new Blob([fs.readFileSync(file)], { type: 'video/x-msvideo' }), path.basename(file));
+            const res = await fetch(`${base}/api/upload`, { method: 'POST', headers: auth, body: form });
+            return (await res.json()).id;
+        },
+        convert: (id, options) => api('/api/convert', { id, ...options }),
+        async waitFor(id, states, timeoutMs = 30000) {
+            for (const end = Date.now() + timeoutMs; Date.now() < end;) {
+                const job = app.jobs.get(id);
+                if (states.includes(job.status)) return job;
+                await new Promise(r => setTimeout(r, 20));
+            }
+            throw new Error(`Timed out: ${app.jobs.get(id).status}`);
+        },
+        async close() {
+            await app.shutdown();
+            fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        },
+    };
+}
+
+module.exports = { startServer, probe, isRunning };

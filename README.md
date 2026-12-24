@@ -39,7 +39,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 - **AI Upscaling** — Neural super-resolution via Real-ESRGAN (2×, 4×, AI Enhance)
 - **Enhancement Filters** — FFmpeg-powered noise reduction (`nlmeans`) and edge sharpening (`unsharp`)
 - **Deinterlacing** — YADIF filter for fixing interlacing artifacts on old DAT/VOB/VHS-sourced video
-- **Automatic Fallback** — High-quality Lanczos upscaling + sharpening when a Vulkan-compatible GPU isn't available
+- **Honest AI Status** — AI options are disabled when Real-ESRGAN or a compatible GPU is missing, never replaced by a plain resize
 - **Live Preview** — Built-in player with timeline scrubbing and timecode display
 - **Native-style File Browser** — Pick output directories without leaving the app
 - **Encode Queue** — FIFO job queue with real-time progress via Server-Sent Events
@@ -64,7 +64,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 | Display | 1280×720 |
 | Internet | Not required |
 
-> **⚠️ AI Upscaling on CPU-only systems:** VideoForge runs fine without a dedicated GPU for standard conversion, trimming, format conversion, and audio extraction. Real-ESRGAN AI upscaling will fall back to CPU processing, which is significantly slower — expect long encode times on larger files or high upscale factors.
+> **⚠️ AI Upscaling on CPU-only systems:** VideoForge runs fine without a dedicated GPU for format conversion and audio extraction. Real-ESRGAN AI upscaling needs a Vulkan-compatible GPU and is disabled without one.
 
 ### 🚀 Recommended
 
@@ -87,7 +87,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 | **Recommended** | NVIDIA GTX 1660 or better, 6–8 GB VRAM |
 | **Verified working** | NVIDIA GeForce RTX 4060 Laptop GPU |
 
-Real-ESRGAN NCNN Vulkan requires a Vulkan-compatible GPU. Without one, VideoForge automatically falls back to FFmpeg's Lanczos upscaling on CPU — functional, but considerably slower and lower quality than the AI path.
+Real-ESRGAN NCNN Vulkan requires a Vulkan-compatible GPU. Without one, the AI options are disabled. Normal exports, Denoise and Sharpen still work.
 
 ---
 
@@ -130,6 +130,11 @@ Open **http://localhost:3000** in your browser.
 VideoForge/
 ├── server.js              # Express server — API routes, FFmpeg pipeline, job queue
 ├── ai-upscaler.js         # Real-ESRGAN integration — frame extraction & reassembly
+├── paths.js               # Where exports, uploads and temp files are stored
+├── storage.js             # Safe cleanup and export naming
+├── job-control.js         # Tracks and stops running processes
+├── security.js            # Request checks and content policy
+├── preload.js             # System folder dialog for the desktop app
 ├── setup-tools.js         # Auto-installer for the Real-ESRGAN portable binary
 ├── package.json
 ├── public/
@@ -138,7 +143,7 @@ VideoForge/
 │   └── styles.css         # Dark theme, modals, animations
 ├── tools/                 # Real-ESRGAN binary + models (auto-installed)
 ├── uploads/                # Temporary uploaded files (auto-cleaned)
-├── outputs/                # Default converted file output
+├── outputs/                # Exports in browser mode (never auto-cleaned)
 └── temp/                    # AI pipeline temporary frames
 ```
 
@@ -152,7 +157,7 @@ VideoForge/
 |---|---|---|
 | `PORT` | `3000` | Server port |
 
-**Output directory** — click **Choose…** in Export Settings to pick any writable directory. The server validates write permissions before accepting.
+**Output directory** — the desktop app saves to `Videos/VideoForge` and browser mode saves to `outputs/`. Existing files are never overwritten. To change it, click **Choose…** in Export Settings to pick any writable directory. The server validates write permissions before accepting.
 
 **Quality presets**
 
@@ -177,7 +182,7 @@ VideoForge integrates **Real-ESRGAN NCNN Vulkan** for GPU-accelerated upscaling:
    - **Denoise** — `nlmeans` noise reduction
    - **Sharpen** — `unsharp` mask filter
 
-Requires a Vulkan-compatible GPU. If Real-ESRGAN is unavailable, VideoForge falls back to FFmpeg's Lanczos upscaling automatically.
+Requires a Vulkan-compatible GPU. If Real-ESRGAN or the GPU is missing, the AI options are disabled.
 
 ---
 
@@ -189,11 +194,15 @@ Requires a Vulkan-compatible GPU. If Real-ESRGAN is unavailable, VideoForge fall
 | `GET` | `/api/probe/:id` | Get video metadata (FFprobe) |
 | `GET` | `/api/stream/:id` | Stream uploaded video for preview |
 | `POST` | `/api/convert` | Start a conversion/upscaling job |
-| `GET` | `/api/progress/:id` | SSE stream for job progress |
+| `GET` | `/api/jobs` | Status, speed and ETA of every export |
+| `POST` | `/api/cancel/:id` | Cancel a queued or running export |
 | `GET` | `/api/download/:id` | Download the converted file |
 | `GET` | `/api/ai-status` | Check Real-ESRGAN availability |
+| `GET` | `/api/output-path` | Get the current output directory |
 | `POST` | `/api/set-output-path` | Set a custom output directory |
-| `GET` | `/api/browse-dirs` | Browse filesystem directories |
+| `GET` | `/api/browse-dirs` | Browse folders (browser mode only) |
+
+The server only accepts connections from this computer. In the desktop app, every request also needs a token that is created at each start.
 
 ---
 
