@@ -73,12 +73,18 @@ jobs:
       - name: Uninstall, and check that the export stays
         run: .github/scripts/test-installer.ps1 uninstall
 
-      - name: Upload the screenshot
+      # With the real v1.0 installer, in its default folder and in another one
+      - name: Update from v1.0, and check that every export survives
+        run: .github/scripts/test-installer.ps1 update
+
+      - name: Upload the screenshots
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
           name: screenshot
-          path: test-results/app.png
+          path: |
+            test-results/app.png
+            test-results/update/app.png
           if-no-files-found: warn
 
       # Only an installer that passed every check

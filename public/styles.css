@@ -161,6 +161,8 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
   user-select: text;
 }
 
+.preview-message a { color: #fff; font-weight: 600; text-decoration: underline; text-underline-offset: 4px; }
+
 .compare { background: #05090c; --split: 50%; }
 #beforeImg { clip-path: inset(0 calc(100% - var(--split)) 0 0); background: #05090c; }
 .split { position: absolute; top: 0; bottom: 0; left: var(--split); width: 2px; margin-left: -1px; background: #fff; }

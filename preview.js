@@ -41,6 +41,22 @@ function directPlayType({ format, streams }) {
     return video || audio ? CONTAINERS[container] : null;
 }
 
+// How a program ends when Windows does not let it, or one of its DLLs, start
+const BLOCKED_EXIT_CODES = [
+    0xC0000022, // access denied
+    0xC000007B, // a DLL is not valid
+    0xC0000135, // a DLL is missing
+    0xC0000142, // a DLL could not start
+    0xC0000428, // the signature is not accepted
+    0xC0E90002, // Smart App Control or another policy
+];
+
+/** FFmpeg could not start. The player shows its own message for this. */
+function sendBlocked(res) {
+    if (res.headersSent) return res.destroy();
+    res.status(503).json({ error: 'FFmpeg could not start', blocked: process.platform === 'win32' });
+}
+
 /** Start FFmpeg behind everything else, so exports and the app come first. */
 function runInBackground(ffmpegPath, args) {
     const proc = spawn(ffmpegPath, ['-v', 'error', '-nostdin', ...args], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
@@ -110,13 +126,27 @@ async function sendPreview(job, source, from, ffmpegPath, res) {
     await checkClock(job, source, from);
     if (res.closed) return;
     job.stopPreview?.();
-    const { proc, kill } = runInBackground(ffmpegPath, streamArgs(job, source, from));
+    let started;
+    try {
+        started = runInBackground(ffmpegPath, streamArgs(job, source, from));
+    } catch (err) { // Node throws some errors and reports others with an event
+        console.error('[Preview] FFmpeg could not start:', err.message);
+        return sendBlocked(res);
+    }
+    const { proc, kill } = started;
     job.stopPreview = kill;
     res.on('close', kill); // the player went away
-    proc.on('error', () => res.destroy());
+    proc.on('error', (err) => {
+        console.error('[Preview] FFmpeg could not start:', err.message);
+        sendBlocked(res);
+    });
+    proc.on('close', (code) => {
+        if (!res.headersSent && BLOCKED_EXIT_CODES.includes(code)) sendBlocked(res);
+        else res.end();
+    });
     res.set('Cache-Control', 'no-store');
     res.type('video/mp4');
-    proc.stdout.pipe(res);
+    proc.stdout.pipe(res, { end: false }); // the exit code decides how it ends
 }
 
 /** One small JPEG for the timeline, or null where nothing can be read. */

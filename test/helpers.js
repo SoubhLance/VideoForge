@@ -15,8 +15,11 @@ process.env.PATH = path.join(__dirname, '..', 'tools') + path.delimiter + proces
 const spawned = [];
 const realSpawn = childProcess.spawn;
 let brokenEncoders = [];
+let previewStart = null; // stands in for the FFmpeg of the preview
+const breakPreview = (start) => { previewStart = start; };
 const breakEncoder = (...names) => { brokenEncoders = names; };
 childProcess.spawn = (command, args, options) => {
+    if (previewStart && args.at(-1) === 'pipe:1') return previewStart(realSpawn, options);
     const child = path.basename(command).startsWith('realesrgan')
         ? realSpawn(process.execPath, [path.join(__dirname, 'fake-realesrgan.js'), ...args], options)
         : realSpawn(command, args.some(arg => brokenEncoders.includes(arg)) ? ['-broken'] : args, options);
@@ -50,6 +53,7 @@ async function startServer({ token = null, ai = false } = {}) {
     require('../paths').configure({ exportDir, workDir });
     const app = require('../server');
     const instance = await app.start(0, { token });
+    instance.keepAliveTimeout = 0; // making a clip can block longer than the 5 seconds a connection may rest
     const auth = token ? { 'x-videoforge-token': token } : {};
     const base = `http://localhost:${instance.address().port}`;
 
@@ -118,4 +122,4 @@ function breakPacketTime(data, streamId, from, seconds) {
     }
 }
 
-module.exports = { breakPacketTime, startServer, probe, isRunning, root, breakEncoder };
+module.exports = { breakPacketTime, startServer, probe, isRunning, root, breakEncoder, breakPreview };

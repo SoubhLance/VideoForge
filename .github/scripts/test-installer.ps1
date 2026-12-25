@@ -1,6 +1,7 @@
-# Tests the built installer: install, app, uninstall (in this order).
+# Tests the built installer: install, app, uninstall, update (in this order).
+# update installs the real v1.0 from the Releases page first, then the new version over it.
 # Made for a throwaway GitHub runner. It installs VideoForge for the current user.
-param([Parameter(Mandatory)][ValidateSet('install', 'app', 'uninstall')][string]$Step)
+param([Parameter(Mandatory)][ValidateSet('install', 'app', 'uninstall', 'update')][string]$Step)
 $ErrorActionPreference = 'Stop'
 
 $root = Resolve-Path "$PSScriptRoot/../.."
@@ -55,11 +56,15 @@ function Test-ExeDetails([string]$Exe) {
     Assert-That ($pictures[0] -eq $pictures[1]) 'exe has the VideoForge icon'
 }
 
+function Invoke-Setup([string]$Setup, [string[]]$Options = @()) {
+    # /D has to be the last one
+    (Start-Process $Setup -ArgumentList (@('/S', '/currentuser') + $Options) -Wait -PassThru).ExitCode
+}
+
 function Install-App {
     Assert-That (-not (Get-InstalledApp)) 'VideoForge is not installed yet'
     $setup = Get-Item "$root\dist\VideoForge Setup $($package.version).exe"
-    $run = Start-Process $setup.FullName -ArgumentList '/S', '/currentuser' -Wait -PassThru
-    Assert-That ($run.ExitCode -eq 0) 'the installer ended without an error'
+    Assert-That ((Invoke-Setup $setup.FullName) -eq 0) 'the installer ended without an error'
 
     $app = @(Get-InstalledApp)
     Assert-That ($app.Count -eq 1) 'Installed apps has one entry'
@@ -121,8 +126,76 @@ function Uninstall-App {
     Assert-That ((Test-Path $export) -and (Get-FileHash $export).Hash -eq $before) "the export is still there: $export"
 }
 
+function Get-OldSetup {
+    $file = Join-Path $results 'VideoForge.Setup.1.0.0.exe'
+    curl.exe -fsSL --retry 3 -o $file 'https://github.com/SoubhLance/VideoForge/releases/download/v1.0.0/VideoForge.Setup.1.0.0.exe'
+    Assert-That ((Get-FileHash $file).Hash -eq 'b0f43e95fa13210fb60940a85a2afa5f5f45cc8da3908041ab62550d17aa6458') 'this is the real v1.0 installer'
+    $file
+}
+
+function Get-Hashes([string[]]$Folders) {
+    @(Get-ChildItem $Folders -Recurse -File -ErrorAction SilentlyContinue | Get-FileHash | ForEach-Object Hash | Sort-Object)
+}
+
+# Without a folder, v1.0 goes to its default folder
+function Update-App([string]$OldSetup, [string]$Folder) {
+    Write-Host "--- update in $(if ($Folder) { $Folder } else { 'the default folder' })"
+    Assert-That (-not (Get-InstalledApp)) 'VideoForge is not installed yet'
+    [string[]]$options = @(if ($Folder) { "/D=$Folder" })
+    Assert-That ((Invoke-Setup $OldSetup $options) -eq 0) 'the v1.0 installer ended without an error'
+    Assert-That ((Get-InstalledApp).DisplayVersion -eq '1.0.0') 'version 1.0.0 is installed'
+    $exe = Get-InstalledExe
+    $old = Split-Path $exe
+    if ($Folder) { Assert-That ($old -eq $Folder) "v1.0 is in $Folder" }
+
+    # Files with random content, so every hash is different
+    $outputs = Join-Path $old 'outputs'
+    $videos = Join-Path ([Environment]::GetFolderPath('MyVideos')) 'VideoForge'
+    $name = if ($Folder) { 'custom' } else { 'default' }
+    New-Item "$outputs\trip", $videos -ItemType Directory -Force | Out-Null
+    $samples = "$outputs\$name holiday.mp4", "$outputs\$name party [1].mkv", "$outputs\trip\$name beach.mov"
+    $existing = "$videos\$name holiday.mp4", "$videos\$name holiday_1.mp4"
+    foreach ($file in $samples + $existing) {
+        $bytes = New-Object byte[] 200000
+        [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+        [IO.File]::WriteAllBytes($file, $bytes)
+    }
+    $before = Get-Hashes $outputs, $videos
+    $duplicate = (Get-FileHash -LiteralPath $samples[0]).Hash
+    $kept = ($existing | ForEach-Object { (Get-FileHash $_).Hash }) -join ','
+
+    $setup = "$root\dist\VideoForge Setup $($package.version).exe"
+    $lock = [IO.File]::Open($samples[1], 'Open', 'Read', 'Read')
+    try {
+        Assert-That ((Invoke-Setup $setup) -ne 0) 'the installer stops when an export cannot be moved'
+        Assert-That ((Get-InstalledApp).DisplayVersion -eq '1.0.0' -and (Test-Path $exe)) 'version 1.0.0 is still installed'
+        Assert-That (-not (Compare-Object $before (Get-Hashes $outputs, $videos))) 'every file is still there'
+    } finally { $lock.Close() }
+
+    Assert-That ((Invoke-Setup $setup) -eq 0) 'the installer works when the file is free again'
+    $app = @(Get-InstalledApp)
+    Assert-That ($app.Count -eq 1 -and $app[0].DisplayVersion -eq $package.version) "only version $($package.version) is installed"
+    Assert-That ((Get-InstalledExe) -eq $exe) "it is in the same folder, $old"
+    Assert-That (-not (Test-Path $outputs)) 'the old outputs folder is gone'
+    Assert-That (-not (Compare-Object $before (Get-Hashes $videos))) "all $($before.Count) files are in $videos with the same SHA-256"
+    Assert-That ((($existing | ForEach-Object { (Get-FileHash $_).Hash }) -join ',') -eq $kept) 'no file was overwritten'
+    Assert-That ((Get-FileHash "$videos\$name holiday_2.mp4").Hash -eq $duplicate) 'the duplicate name became _2'
+
+    Test-ExeDetails $exe
+    Test-App
+    Uninstall-App
+    Assert-That (-not (Compare-Object $before (Get-Hashes $videos) | Where-Object SideIndicator -eq '<=')) 'all files are still there after uninstalling'
+}
+
 switch ($Step) {
     'install' { Install-App }
     'app' { Test-App }
     'uninstall' { Uninstall-App }
+    'update' {
+        $results = Join-Path $results 'update' # keeps the first screenshot
+        New-Item $results -ItemType Directory -Force | Out-Null
+        $oldSetup = Get-OldSetup
+        Update-App $oldSetup
+        Update-App $oldSetup 'C:\OldApps\VideoForge'
+    }
 }

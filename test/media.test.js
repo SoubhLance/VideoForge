@@ -8,7 +8,7 @@ const { execFileSync, spawnSync } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { startServer, probe, isRunning, root, breakEncoder, breakPacketTime } = require('./helpers');
+const { startServer, probe, isRunning, root, breakEncoder, breakPreview, breakPacketTime } = require('./helpers');
 const { chooseEncoders } = require('../encoders');
 
 let server, encoders;
@@ -157,6 +157,32 @@ test('the preview starts anywhere, with square pixels and sound of the same leng
     assert.ok(Number(stderr.match(/mean_volume: (-?[\d.]+)/)[1]) > -40, stderr);
     for (const from of ['-1', 'x', 'Infinity']) assert.equal((await fetch(`${server.base}/api/preview/${id}?from=${from}`)).status, 400);
     assert.deepEqual(fs.readdirSync(path.join(server.workDir, 'temp')).filter(name => name.includes('preview')), []); // nothing saved
+});
+
+test('a preview that Windows blocks says so, and a bad file does not', async () => {
+    const { id } = server.app.importFile(server.makeClip({ seconds: 2 }));
+    const preview = () => fetch(`${server.base}/api/preview/${id}?from=0`);
+    const endWith = code => (spawn, options) => spawn(process.execPath, ['-e', `process.exit(${code})`], options);
+    const blocked = {
+        'an error at once': () => { throw Object.assign(new Error('spawn UNKNOWN'), { code: 'UNKNOWN' }); },
+        'an error event': (spawn, options) => spawn(path.join(root, 'missing.exe'), [], options),
+        ...(process.platform === 'win32' && { 'Smart App Control': endWith(0xC0E90002), 'a blocked DLL': endWith(0xC0000135) }),
+    };
+    try {
+        for (const [name, start] of Object.entries(blocked)) {
+            breakPreview(start);
+            const res = await preview();
+            assert.equal(res.status, 503, name);
+            assert.equal((await res.json()).blocked, process.platform === 'win32', name);
+        }
+        breakPreview(endWith(1)); // FFmpeg ran, but could not read the file
+        const res = await preview();
+        assert.equal(res.status, 200);
+        assert.equal((await res.arrayBuffer()).byteLength, 0);
+    } finally {
+        breakPreview(null);
+    }
+    assert.ok((await (await preview()).arrayBuffer()).byteLength > 1000); // works again
 });
 
 test('a new seek or a closed player stops the old FFmpeg', async () => {

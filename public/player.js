@@ -2,6 +2,7 @@
 
 const video = $('video');
 const TIMELINE_FRAMES = 12;
+const BLOCKED_HELP = 'https://github.com/SoubhLance/VideoForge#if-windows-blocks-videoforge';
 const END_SECONDS = 0.5; // a stop this close to the end counts as finished
 
 // ─── Files the player cannot open ───────────────────────────────────
@@ -79,7 +80,7 @@ class StreamSource {
             if (!this.ranges().length) throw new Error('nothing could be read');
             if (this.media.readyState === 'open') this.media.endOfStream();
         } catch (err) {
-            if (!signal.aborted) player.fail();
+            if (!signal.aborted) player.fail(err.blocked);
         }
     }
 
@@ -172,7 +173,7 @@ const player = {
     },
 
     /** The player could not show the file. Try the converted stream once. */
-    fail() {
+    fail(blocked = false) {
         if (!this.id) return;
         if (!this.stream && this.duration) {
             this.stream = new StreamSource(this.id, this.info);
@@ -181,7 +182,10 @@ const player = {
         this.stream?.close();
         video.hidden = true;
         $('playBtn').disabled = $('seekRange').disabled = true;
-        showPreviewMessage('There is no preview for this file. You can still export it.');
+        if (blocked) {
+            showPreviewMessage('Windows may have blocked part of VideoForge. ',
+                el('a', { href: BLOCKED_HELP, target: '_blank', rel: 'noopener noreferrer', textContent: 'What to do' }));
+        } else showPreviewMessage('There is no preview for this file. You can still export it.');
     },
 
     toggle() {
@@ -221,8 +225,8 @@ function wakeSound() {
     });
 }
 
-function showPreviewMessage(text) {
-    $('previewMessage').textContent = text;
+function showPreviewMessage(text, link = '') {
+    $('previewMessage').replaceChildren(text, link);
     $('previewMessage').hidden = !text;
 }
 

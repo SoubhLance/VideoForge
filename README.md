@@ -106,9 +106,13 @@ Real-ESRGAN NCNN Vulkan requires a Vulkan-compatible GPU. Without one, the AI op
 
 To remove it, use **Settings > Apps > Installed apps**. Your exported videos stay in `Videos\VideoForge`. Do not install the app into that folder.
 
-> **⚠️ The app is not code signed yet.** Windows does not know who made it, so SmartScreen can show "Windows protected your PC" with an unknown publisher. Only continue if you downloaded it from the releases page above and the SHA-256 matches.
->
-> **Smart App Control** in Windows 11 may block the installer or the app until it is signed. There is no "run anyway" for it. Please leave the protection on and wait for a signed version, or use VideoForge on another PC.
+**Updating from 1.0:** install the new version over the old one. Version 1.0 kept its exports in an `outputs` folder inside its install folder. The installer moves them to `Videos\VideoForge` before it removes the old version, and never overwrites a file: a second `clip.mp4` becomes `clip_1.mp4`. If a video cannot be moved, the installer stops and the old version stays. Update soon: while it runs, version 1.0 deletes files in `outputs` that are older than one hour.
+
+### If Windows blocks VideoForge
+
+**The app is not code signed yet.** Windows does not know who made it, so SmartScreen can show "Windows protected your PC" with an unknown publisher. Only continue if you downloaded it from the releases page above and the SHA-256 matches.
+
+**Smart App Control** in Windows 11 may block the installer, the app, or only a part of it, such as the FFmpeg that converts and plays videos. Then the app opens, but says "Windows may have blocked part of VideoForge". There is no "run anyway" for this. Please leave the protection on and wait for a signed version, or use VideoForge on another PC.
 
 ---
 
@@ -177,6 +181,7 @@ VideoForge/
 │   ├── ui.js              # Menus, dialogs and messages
 │   ├── fonts/             # Hanken Grotesk and its license
 │   └── splash/            # Startup screen of the desktop app
+├── build/                 # App icon, and the installer step that saves the exports of version 1.0
 ├── docs/                  # Pictures for this page
 ├── models/                # The Recommended AI model and the Real-ESRGAN licenses
 ├── licenses/              # License and source notice of the bundled FFmpeg
@@ -301,7 +306,7 @@ DAT and VOB files (VCD/DVD) are auto-detected and decoded as raw video/audio str
 | `AI upscaler unavailable` | Run `node setup-tools.js`, or install Real-ESRGAN manually into `tools/` |
 | `Port already in use` | Run on a different port: `PORT=3001 npm run dev` |
 | `Lost connection to server` | Check the terminal for errors; the server recovers from most crashes automatically |
-| Windows blocks the installer or the app, or `npm run dist:installer` stops with `spawn UNKNOWN` | They are not code signed, and Smart App Control in Windows 11 can block unsigned programs. Leave the protection on. Wait for a signed version, or use another PC, see [Install on Windows](#install-on-windows) |
+| Windows blocks the installer or the app, or `npm run dist:installer` stops with `spawn UNKNOWN` | They are not code signed, and Smart App Control in Windows 11 can block unsigned programs. Leave the protection on. Wait for a signed version, or use another PC, see [If Windows blocks VideoForge](#if-windows-blocks-videoforge) |
 | The first start takes long | Windows checks new programs that are not code signed. The next starts are fast |
 | No notification when an export ends | Only the installed app shows them, not `npm run electron` or the portable app. Check that notifications are on in Windows |
 | `Conversion fails` | Check the encode queue error message; try a different format or quality preset |

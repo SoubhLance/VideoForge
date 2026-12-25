@@ -176,7 +176,10 @@ async function request(url, body, signal) {
     const res = await fetch(url, body ? {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
     } : { signal });
-    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'The server did not answer correctly.');
+    if (!res.ok) {
+        const { error, blocked } = await res.json().catch(() => ({}));
+        throw Object.assign(new Error(error || 'The server did not answer correctly.'), { blocked });
+    }
     return res;
 }
 const getJson = async (...args) => (await request(...args)).json();
