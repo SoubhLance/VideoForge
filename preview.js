@@ -149,13 +149,14 @@ async function sendPreview(job, source, from, ffmpegPath, res) {
     proc.stdout.pipe(res, { end: false }); // the exit code decides how it ends
 }
 
-/** One small JPEG for the timeline, or null where nothing can be read. */
-function timelineFrame(job, source, index, ffmpegPath, onStart) {
-    const at = source.duration * (index + 0.5) / TIMELINE_FRAMES;
+const NEAREST_KEY = ['-skip_frame', 'nokey', '-noaccurate_seek']; // much faster, but the picture can be from seconds earlier
+
+/** One small JPEG, or null where nothing can be read. onStart gets a function that stops it. */
+function smallPicture(ffmpegPath, seekArgs, input, { shape }, onStart) {
     const { proc, kill } = runInBackground(ffmpegPath, [
-        '-threads', '1', '-skip_frame', 'nokey', '-noaccurate_seek', '-ss', at.toFixed(3), ...sourceArgs(job),
+        '-threads', '1', ...seekArgs, ...input,
         // passthrough: the nearest key frame can be seconds earlier, and FFmpeg would drop it as too old
-        '-map', '0:V:0', '-frames:v', '1', '-fps_mode', 'passthrough', '-vf', `scale=${Math.round(54 * source.shape) * 2}:108,setsar=1`,
+        '-map', '0:V:0', '-frames:v', '1', '-fps_mode', 'passthrough', '-vf', `scale=${Math.round(54 * shape) * 2}:108,setsar=1`,
         '-c:v', 'mjpeg', '-q:v', '4', '-f', 'image2pipe', 'pipe:1']);
     onStart(kill);
     return new Promise((resolve) => {
@@ -166,4 +167,43 @@ function timelineFrame(job, source, index, ffmpegPath, onStart) {
     });
 }
 
-module.exports = { TIMELINE_FRAMES, directPlayType, sendPreview, timelineFrame, streamArgs, previewSize };
+/** One of the pictures for a file that is not ready for editing. */
+function timelineFrame(job, source, index, ffmpegPath, onStart) {
+    const at = source.duration * (index + 0.5) / TIMELINE_FRAMES;
+    return smallPicture(ffmpegPath, [...NEAREST_KEY, '-ss', at.toFixed(3)], sourceArgs(job), source, onStart);
+}
+
+/** A numbered frame of the file that the player shows while editing. nearest: the key frame before it is good enough. */
+function editPicture(file, source, seconds, nearest, ffmpegPath, onStart) {
+    return smallPicture(ffmpegPath, [...(nearest ? NEAREST_KEY : []), '-ss', Math.max(0, seconds).toFixed(6)], ['-i', file], source, onStart);
+}
+
+const WAVE_RATE = 8000;
+const WAVE_PER_SECOND = 100;
+
+/** How loud a file is: one byte for each 1/100 second. Resolves to null if it cannot be read. */
+function soundWave(file, ffmpegPath, onStart) {
+    const { proc, kill } = runInBackground(ffmpegPath, ['-i', file, '-map', '0:a:0', '-af', 'aresample=async=1:first_pts=0', '-ac', '1', '-ar', `${WAVE_RATE}`, '-f', 's16le', 'pipe:1']);
+    onStart(kill);
+    const samplesPerByte = WAVE_RATE / WAVE_PER_SECOND;
+    const parts = [];
+    let rest = Buffer.alloc(0);
+    proc.stdout.on('data', (data) => {
+        const all = Buffer.concat([rest, data]);
+        const count = Math.floor(all.length / 2 / samplesPerByte);
+        const part = Buffer.alloc(count);
+        for (let i = 0; i < count; i++) {
+            let loudest = 0;
+            for (let s = i * samplesPerByte; s < (i + 1) * samplesPerByte; s++) loudest = Math.max(loudest, Math.abs(all.readInt16LE(s * 2)));
+            part[i] = Math.min(255, Math.ceil(loudest / 128));
+        }
+        parts.push(part);
+        rest = all.subarray(count * samplesPerByte * 2);
+    });
+    return new Promise((resolve) => {
+        proc.on('error', () => resolve(null));
+        proc.on('close', code => resolve(code === 0 ? Buffer.concat(parts) : null));
+    });
+}
+
+module.exports = { TIMELINE_FRAMES, directPlayType, sendPreview, timelineFrame, editPicture, soundWave, streamArgs, previewSize };

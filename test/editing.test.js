@@ -83,6 +83,32 @@ test('the page gets the original or the copy, and can force a copy', async () =>
     assert.equal((await fetch(`${server.base}/api/edit/unknown/video`)).status, 404);
 });
 
+test('the timeline gets the picture of a frame, and the sound', async () => {
+    for (const source of [good, disc]) { // the original and a copy
+        const { id, info } = await open(source);
+        const picture = async (frame) => {
+            const res = await fetch(`${server.base}/api/edit/${id}/picture/${frame}`);
+            if (res.status !== 200) return res.status;
+            fs.writeFileSync(file('small.jpg'), Buffer.from(await res.arrayBuffer()));
+            ffmpeg('-i', file('small.jpg'), '-vf', 'scale=352:288', file('small.png'));
+            return readFrames(file('small.png'))[0];
+        };
+        const last = info.frames - 1;
+        for (const frame of [0, 1, 137, 251, last]) assert.equal(await picture(frame), frame);
+        for (const frame of [-1, last + 1, '1.5', 'x']) assert.equal(await picture(frame), 404);
+        const near = await picture('251?nearest=1');
+        assert.ok(near <= 251 && near >= 0, `${near}`);
+
+        const wave = new Uint8Array(await (await fetch(`${server.base}/api/edit/${id}/wave`)).arrayBuffer());
+        assert.ok(Math.abs(wave.length - 2000) < 20, `${wave.length}`);
+        const loudest = (from, to) => Math.max(...wave.subarray(from * 100, to * 100));
+        for (const second of [1, 7, 18]) { // a beep at each whole second, and silence after it
+            assert.ok(loudest(second, second + 0.1) > 40);
+            assert.ok(loudest(second + 0.3, second + 0.8) < 5);
+        }
+    }
+});
+
 test('the rate keeps every picture', () => {
     const times = (steps) => steps.reduce((all, step) => [...all, all.at(-1) + step], [0]);
     const repeat = (n, pattern) => Array.from({ length: n }, (_, i) => pattern[i % pattern.length]);

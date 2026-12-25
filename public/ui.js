@@ -73,7 +73,7 @@ function openPopup(anchor, node) {
     popup = { node, anchor };
 }
 
-/** items: { label, action, checked } or null for a line */
+/** items: { label, action, checked, disabled } or null for a line */
 function openMenu(anchor, items) {
     const menu = el('div', { role: 'menu' });
     for (const item of items) {
@@ -81,20 +81,20 @@ function openMenu(anchor, items) {
             menu.append(el('hr'));
             continue;
         }
-        const button = el('button', { type: 'button', textContent: item.label, role: 'checked' in item ? 'menuitemradio' : 'menuitem' });
+        const button = el('button', { type: 'button', textContent: item.label, disabled: Boolean(item.disabled), role: 'checked' in item ? 'menuitemradio' : 'menuitem' });
         if ('checked' in item) button.setAttribute('aria-checked', item.checked);
         button.addEventListener('click', () => { closePopup(true); item.action(); });
         menu.append(button);
     }
     menu.addEventListener('keydown', (e) => {
-        const buttons = [...menu.querySelectorAll('button')];
+        const buttons = [...menu.querySelectorAll('button:enabled')];
         const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
         if (!step) return;
         e.preventDefault();
         buttons.at((buttons.indexOf(document.activeElement) + step) % buttons.length).focus();
     });
     openPopup(anchor, menu);
-    if (popup) menu.querySelector('button').focus();
+    if (popup) menu.querySelector('button:enabled').focus();
 }
 
 document.addEventListener('pointerdown', (e) => {

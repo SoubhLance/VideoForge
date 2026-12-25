@@ -12,7 +12,7 @@ const settings = require('./settings');
 const control = require('./job-control');
 const { createGuard } = require('./security');
 const { LABELS, findWorkingEncoders, chooseEncoders, encoderOptions } = require('./encoders');
-const { TIMELINE_FRAMES, directPlayType, sendPreview, timelineFrame } = require('./preview');
+const { TIMELINE_FRAMES, directPlayType, sendPreview, timelineFrame, editPicture, soundWave } = require('./preview');
 const previewCopy = require('./preview-copy');
 const cutExport = require('./cut-export');
 const projects = require('./public/project');
@@ -411,6 +411,40 @@ app.get('/api/edit/:id/video', (req, res) => {
     if (!map) return res.status(404).json({ error: 'File not found' });
     if (map.direct) return sendMedia(res, job.inputPath, job.playType);
     sendMedia(res, previewCopy.copyPath(PREVIEW_DIR, map), 'video/mp4');
+});
+
+// Pictures and the sound wave are only decoration, so they are made behind everything else and
+// stop when the page does not want them any more.
+const editFile = (job) => (job.edit.map.direct ? job.inputPath : previewCopy.copyPath(PREVIEW_DIR, job.edit.map));
+
+/** A small picture of a frame. ?nearest=1: the key frame before it is good enough. */
+app.get('/api/edit/:id/picture/:frame', async (req, res) => {
+    const job = getOrCreateJob(req.params.id);
+    const map = job?.edit?.map;
+    const frame = Number(req.params.frame);
+    if (!map || !Number.isInteger(frame) || frame < 0 || frame >= map.frames) return res.status(404).json({ error: 'Not found' });
+    try {
+        const source = await sourceOf(job);
+        if (res.closed) return;
+        const seconds = (frame - 0.4) * map.source.den / map.source.num; // FFmpeg shows the first picture after a time
+        const picture = await editPicture(editFile(job), source, seconds, req.query.nearest === '1', ffmpegBinary, kill => res.on('close', kill));
+        if (!picture) return res.status(404).json({ error: 'No picture here' });
+        res.set('Cache-Control', 'private, max-age=3600');
+        res.type('jpeg').send(picture);
+    } catch (err) {
+        res.status(500).json({ error: 'Could not read the file' });
+    }
+});
+
+/** The loudness of the sound, one byte for each 1/100 second. */
+app.get('/api/edit/:id/wave', async (req, res) => {
+    const job = getOrCreateJob(req.params.id);
+    const map = job?.edit?.map;
+    if (!map?.source.hasAudio) return res.status(404).json({ error: 'Not found' });
+    job.edit.wave ??= await soundWave(editFile(job), ffmpegBinary, kill => res.on('close', kill));
+    if (!job.edit.wave) return res.status(404).json({ error: 'No sound could be read' });
+    res.set('Cache-Control', 'no-store');
+    res.type('application/octet-stream').send(job.edit.wave);
 });
 
 /**

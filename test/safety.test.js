@@ -95,6 +95,35 @@ test('only a lack of progress stops a job', async () => {
     assert.equal(reading.stalled, undefined);
 });
 
+test('sleep and a changed clock are not time without progress', async () => {
+    const realNow = Date.now;
+    const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+    let moved = 0;
+    Date.now = () => realNow() + moved;
+    try {
+        const healthy = {};
+        const watch = control.watchStall(healthy, { what: 'export', limitMs: 500 });
+        for (let i = 0; i < 10; i++) {
+            await wait(50);
+            moved += 8 * 3600 * 1000; // slept for 8 hours
+            await wait(50); // the programs need a moment after waking up
+            watch.progress('frames', i);
+        }
+        watch.end();
+        assert.equal(healthy.stalled, undefined);
+
+        const stuck = {};
+        const other = control.watchStall(stuck, { what: 'export', limitMs: 300 });
+        await wait(100);
+        moved -= 24 * 3600 * 1000; // the clock was set back, and the job really hangs
+        await wait(900);
+        other.end();
+        assert.ok(stuck.stalled);
+    } finally {
+        Date.now = realNow;
+    }
+});
+
 const isExport = (args) => args.some(arg => /[\\/]exports[\\/].*\.part/.test(String(arg)));
 const HANGS = {
     'plain export': { plain: true, when: (name, args) => isExport(args) },

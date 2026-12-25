@@ -47,6 +47,7 @@
                 </div>
 
                 <video id="video" playsinline hidden></video>
+                <canvas class="cut-view" id="cutView" role="img" aria-label="The picture at the playhead" hidden></canvas>
                 <div class="preview-message" id="previewMessage" role="status" hidden></div>
 
                 <div class="compare" id="compareView" hidden>
@@ -65,20 +66,48 @@
             </section>
 
             <section class="panel timeline" aria-label="Timeline">
+                <div class="timeline-head">
+                    <h2>Timeline</h2>
+                    <button type="button" class="file-name" id="fileName" aria-haspopup="dialog" title="File info" hidden></button>
+                    <div class="mute file-facts" id="fileFacts"></div>
+                </div>
                 <div class="timeline-row">
                     <button type="button" class="play" id="playBtn" aria-label="Play" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path id="playIcon" d="M6 3.5v17L20.5 12z"></path></svg></button>
                     <div class="time" id="timeNow">00:00</div>
                     <div class="mute num" id="timeTotal">of 00:00</div>
-                    <button type="button" class="file-name" id="fileName" aria-haspopup="dialog" title="File info" hidden></button>
-                    <div class="mute file-facts" id="fileFacts"></div>
+                    <div class="tools" id="editTools" role="group" aria-label="Edit" hidden>
+                        <button type="button" class="tool" id="undoBtn" aria-label="Undo" title="Undo (Ctrl+Z)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5L4 9l4 4M4 9h10a5 5 0 0 1 0 10h-3"></path></svg></button>
+                        <button type="button" class="tool" id="redoBtn" aria-label="Redo" title="Redo (Ctrl+Y)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 5l4 4-4 4M20 9H10a5 5 0 0 0 0 10h3"></path></svg></button>
+                        <span class="tools-line" aria-hidden="true"></span>
+                        <button type="button" class="tool" id="splitBtn" title="Split at the playhead (S)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M8 7H4v10h4M16 7h4v10h-4"></path></svg>Split</button>
+                        <button type="button" class="tool" id="deleteBtn" title="Delete the clip (Delete)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"></path></svg>Delete</button>
+                    </div>
+                    <div class="edit-status" id="editStatus" hidden>
+                        <span id="editText" role="status"></span>
+                        <div class="edit-bar" id="editBar" role="progressbar" aria-label="Checking the video" aria-valuemin="0" aria-valuemax="100"><div></div></div>
+                        <span class="num" id="editPercent"></span>
+                        <button type="button" class="btn" id="editCancel">Cancel</button>
+                        <button type="button" class="btn" id="editRetry">Try again</button>
+                    </div>
+                    <div class="tools tools-zoom" role="group" aria-label="Timeline zoom">
+                        <button type="button" class="tool" id="zoomOutBtn" aria-label="Zoom out" title="Zoom out"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16 16l4 4M8 11h6"></path></svg></button>
+                        <button type="button" class="tool" id="zoomFitBtn" aria-label="Show the whole video" title="Show the whole video"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"></path></svg></button>
+                        <button type="button" class="tool" id="zoomInBtn" aria-label="Zoom in" title="Zoom in"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16 16l4 4M8 11h6M11 8v6"></path></svg></button>
+                    </div>
                 </div>
-                <div class="strip" id="strip">
-                    <div class="frames" id="frames" aria-hidden="true"></div>
-                    <div id="damage"></div>
-                    <div class="playhead" id="playhead" aria-hidden="true" hidden></div>
-                    <input type="range" id="seekRange" min="0" max="1" value="0" step="any" aria-label="Position in the video" disabled>
+                <div class="tracks">
+                    <div class="track-name"><svg class="icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM10 9l5 3-5 3z"></path></svg><span id="trackName">Video</span></div>
+                    <div class="tl-view" id="tlView">
+                        <div class="tl-inner" id="tlInner">
+                            <div class="ruler num" id="ruler" aria-hidden="true"></div>
+                            <div class="lane" id="lane"></div>
+                            <canvas class="wave" id="wave" aria-hidden="true" hidden></canvas>
+                            <div class="trim" id="trimIn" role="slider" tabindex="0" aria-label="Start of the clip" aria-valuemin="0" hidden></div>
+                            <div class="trim" id="trimOut" role="slider" tabindex="0" aria-label="End of the clip" aria-valuemin="0" hidden></div>
+                            <div class="playhead" id="playhead" role="slider" tabindex="0" aria-label="Playhead" aria-valuemin="0" hidden></div>
+                        </div>
+                    </div>
                 </div>
-                <div class="ticks num" id="ticks"></div>
             </section>
 
             <section class="panel queue" id="queue" aria-label="Queue" tabindex="-1">
@@ -172,6 +201,7 @@
                     <div><div class="small">Save to</div><div class="save-path" id="savePath">…</div></div>
                     <button type="button" class="btn" id="changeFolder">Change</button>
                 </div>
+                <div class="small num cut-note" id="cutNote" hidden></div>
                 <button type="button" class="export" id="exportBtn" disabled>Export</button>
             </div>
         </aside>
@@ -203,6 +233,10 @@
 
     <script src="ui.js"></script>
     <script src="player.js"></script>
+    <script src="project.js"></script>
+    <script src="cut-player.js"></script>
+    <script src="editor.js"></script>
+    <script src="timeline.js"></script>
     <script src="app.js"></script>
 </body>
 

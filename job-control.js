@@ -63,7 +63,8 @@ function watchStall(job, { what, limitMs = limits.stallMs, size = () => 0 }) {
     const tick = Math.max(20, Math.min(1000, limitMs / 10));
     const timer = setInterval(() => {
         const now = Date.now();
-        idle += Math.min(now - last, tick * 2); // the PC may have been asleep
+        // The PC may have been asleep, or its clock was set. Neither is time without progress.
+        idle += Math.max(0, Math.min(now - last, tick * 2));
         last = now;
         if (idle < limitMs || idle < limitMs + extra + size() / limits.bytesPerMs) return;
         clearInterval(timer);

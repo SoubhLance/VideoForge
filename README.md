@@ -36,6 +36,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 ## Features
 
 - **Format Conversion** — MP4, AVI, MKV, MOV, WebM, FLV, 3GP, MPEG, GIF, and audio extraction (MP3, WAV, AAC, FLAC), including legacy DAT (VCD) and VOB (DVD) sources
+- **Cut Before Exporting** — Trim, split and delete parts on the timeline, with undo. The export has exactly the frames that the preview shows, and the original file is never changed
 - **AI Upscaling** — Neural super-resolution via Real-ESRGAN (2×, 4×, with three models)
 - **Enhancement Filters** — FFmpeg-powered noise reduction (`hqdn3d`) and edge sharpening (`unsharp`)
 - **Deinterlacing** — YADIF filter for fixing interlacing artifacts on old DAT/VOB/VHS-sourced video
@@ -48,7 +49,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 - **One-click Presets** — Web (720p), High Quality (1080p), 4K Master, GIF, Archive, and Audio-only
 - **Notifications** — Windows tells you when an export ends while you use another program
 - **Works Offline** — FFmpeg, the AI models, the font and all images are part of the installed app
-- **Keyboard Shortcuts** — `Ctrl+O` Import, `Ctrl+E` Export, `Ctrl+N` Clear workspace
+- **Keyboard Shortcuts** — Import, export, playback and every edit, see [Keyboard Shortcuts](#keyboard-shortcuts)
 - **Metadata Probe** — FFprobe integration for codec, resolution, FPS, and bitrate inspection
 
 ---
@@ -181,7 +182,11 @@ VideoForge/
 │   ├── index.html         # Main UI — desktop shell layout
 │   ├── app.js             # Import, export settings, queue, menus
 │   ├── styles.css         # Colors and layout
-│   ├── player.js          # Playback, timeline and before/after
+│   ├── player.js          # Playback of the original, and before/after
+│   ├── project.js         # The rules of cuts, used by the page and the server
+│   ├── editor.js          # The open edit: getting ready, every change and undo
+│   ├── cut-player.js      # Plays only the kept parts, frame by frame
+│   ├── timeline.js        # Timeline panel: clips, trim handles, zoom and pictures
 │   ├── ui.js              # Menus, dialogs and messages
 │   ├── fonts/             # Hanken Grotesk and its license
 │   └── splash/            # Startup screen of the desktop app
@@ -257,6 +262,11 @@ VideoForge uses the fastest tile and thread settings from these tests. It saves 
 | `POST` | `/api/upload` | Upload a copy (browser mode; the desktop app reads files in place) |
 | `GET` | `/api/preview/:id` | The video from `?from=seconds` on, converted while it is watched |
 | `GET` | `/api/frame/:id/:index` | One of 12 small pictures for the timeline |
+| `POST`, `GET` | `/api/edit/:id` | Get a file ready for cutting, and its progress |
+| `POST` | `/api/edit/:id/cancel` | Stop that |
+| `GET` | `/api/edit/:id/video` | What the player shows while cutting |
+| `GET` | `/api/edit/:id/picture/:frame` | A small picture of a frame |
+| `GET` | `/api/edit/:id/wave` | The loudness of the sound, for the timeline |
 | `POST` | `/api/compare` | Upscale one frame. Replies with progress lines |
 | `GET` | `/api/compare/:id/:side` | The frame `before` or `after` |
 | `GET` | `/api/licenses` | License texts |
@@ -288,7 +298,15 @@ The server only accepts connections from this computer. In the desktop app, ever
 | `Ctrl + O` | Import media file |
 | `Ctrl + E` | Start export/conversion |
 | `Ctrl + N` | Clear workspace |
-| `Escape` | Close menus/dialogs |
+| `Space` | Play or pause |
+| `Left`, `Right` | Move one frame |
+| `Home`, `End` | Go to the start or the end |
+| `S` | Split at the playhead |
+| `Delete` | Delete the selected clip and close the gap |
+| `Ctrl + Z` | Undo |
+| `Ctrl + Y`, `Ctrl + Shift + Z` | Redo |
+| `Left`, `Right` on a trim handle | Trim one frame, with `Shift` 10 frames |
+| `Escape` | Give up a trim, close menus/dialogs |
 
 ---
 

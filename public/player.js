@@ -1,7 +1,6 @@
-/* player.js - Playback, timeline and the before/after picture. */
+/* player.js - Playback of the original file, and the before/after picture. */
 
 const video = $('video');
-const TIMELINE_FRAMES = 12;
 const BLOCKED_HELP = 'https://github.com/SoubhLance/VideoForge#if-windows-blocks-videoforge';
 const END_SECONDS = 0.5; // a stop this close to the end counts as finished
 
@@ -140,8 +139,9 @@ const player = {
     info: null,
     stream: null,
     duration: 0,
-    dragging: false,
     finished: false, // played to the end, so the next play starts from the beginning
+    edited: null,    // the editor, once it plays the file instead
+    onTime: () => {}, // the timeline follows
 
     open(id, info) {
         this.close();
@@ -151,25 +151,32 @@ const player = {
         if (info.preview === 'direct') video.src = `/api/stream/${id}`;
         else this.stream = new StreamSource(id, info);
         showPreviewMessage(info.video ? '' : 'This file has sound only.');
-        $('playBtn').disabled = $('seekRange').disabled = false;
-        $('playhead').hidden = false;
+        $('playBtn').disabled = false;
         showTime(0);
-        showTicks([]);
     },
 
     close() {
         this.stream?.close();
-        Object.assign(this, { id: null, info: null, stream: null, duration: 0, dragging: false, finished: false });
+        Object.assign(this, { id: null, info: null, stream: null, duration: 0, finished: false });
         video.pause();
         video.removeAttribute('src');
         video.load(); // ends the requests of the old file
         video.hidden = true;
-        $('frames').replaceChildren();
-        $('playBtn').disabled = $('seekRange').disabled = true;
-        $('playhead').hidden = true;
+        $('playBtn').disabled = true;
         showPreviewMessage('');
         showTime(0);
-        showTicks([]);
+    },
+
+    /** The editor shows the file now, so the original is not read any more. */
+    unload() {
+        this.stream?.close();
+        this.stream = null;
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+        video.hidden = true;
+        $('playBtn').disabled = false;
+        showPreviewMessage('');
     },
 
     /** The player could not show the file. Try the converted stream once. */
@@ -181,7 +188,7 @@ const player = {
         }
         this.stream?.close();
         video.hidden = true;
-        $('playBtn').disabled = $('seekRange').disabled = true;
+        $('playBtn').disabled = true;
         if (blocked) {
             showPreviewMessage('Windows may have blocked part of VideoForge. ',
                 el('a', { href: BLOCKED_HELP, target: '_blank', rel: 'noopener noreferrer', textContent: 'What to do' }));
@@ -190,6 +197,7 @@ const player = {
 
     toggle() {
         if ($('playBtn').disabled) return;
+        if (this.edited) return this.edited.toggle();
         if (video.paused && this.finished) video.currentTime = 0;
         if (video.paused) video.play().catch(() => {}); // interrupted by a seek or a new file
         else video.pause();
@@ -205,6 +213,22 @@ const player = {
         if (!this.nearEnd()) return;
         this.finished = true;
         showTime(this.duration);
+    },
+
+    playing: () => !video.paused && !video.ended,
+
+    pause() {
+        video.pause();
+        this.edited?.pause();
+    },
+
+    /** Where the shown picture is in the file, in seconds. */
+    time() { return this.edited ? this.edited.sourceTime() : video.currentTime; },
+
+    showPlaying(playing) {
+        $('playIcon').setAttribute('d', playing ? 'M6 4h4v16H6zM14 4h4v16h-4z' : 'M6 3.5v17L20.5 12z');
+        $('playBtn').setAttribute('aria-label', playing ? 'Pause' : 'Play');
+        if (playing) compare.clear();
     },
 
     seek(time) {
@@ -234,9 +258,7 @@ function showTime(time) {
     const { duration } = player;
     $('timeNow').textContent = formatClock(time);
     $('timeTotal').textContent = `of ${formatClock(duration)}`;
-    $('playhead').style.left = `${duration ? 100 * time / duration : 0}%`;
-    $('seekRange').value = duration ? time / duration : 0;
-    $('seekRange').setAttribute('aria-valuetext', `${formatClock(time)} of ${formatClock(duration)}`);
+    player.onTime(time);
 }
 
 video.addEventListener('error', () => { if (video.getAttribute('src')) player.fail(); });
@@ -244,9 +266,8 @@ video.addEventListener('loadedmetadata', () => {
     // A file can have a wrong length in its header. The player knows better.
     if (!player.stream && Number.isFinite(video.duration)) player.duration = video.duration;
     showTime(video.currentTime);
-    showTicks(player.damage || []);
 });
-video.addEventListener('timeupdate', () => { if (!player.dragging) showTime(player.finished ? player.duration : video.currentTime); });
+video.addEventListener('timeupdate', () => { if (!player.edited) showTime(player.finished ? player.duration : video.currentTime); });
 video.addEventListener('pause', () => player.stopped());
 video.addEventListener('seeking', () => { player.finished = false; });
 video.addEventListener('waiting', () => {
@@ -255,87 +276,10 @@ video.addEventListener('waiting', () => {
     if (player.nearEnd()) setTimeout(() => { if (!video.paused && !video.seeking && video.currentTime === at) video.pause(); }, 500);
 });
 for (const name of ['play', 'pause', 'ended', 'emptied']) {
-    video.addEventListener(name, () => {
-        const playing = !video.paused && !video.ended;
-        $('playIcon').setAttribute('d', playing ? 'M6 4h4v16H6zM14 4h4v16h-4z' : 'M6 3.5v17L20.5 12z');
-        $('playBtn').setAttribute('aria-label', playing ? 'Pause' : 'Play');
-    });
+    video.addEventListener(name, () => { if (!player.edited) player.showPlaying(player.playing()); });
 }
-video.addEventListener('play', () => compare.clear());
 video.addEventListener('seeking', () => compare.clear());
 $('playBtn').addEventListener('click', () => player.toggle());
-$('seekRange').addEventListener('input', (e) => {
-    player.dragging = true;
-    showTime(e.target.value * player.duration);
-});
-$('seekRange').addEventListener('change', (e) => {
-    player.dragging = false;
-    player.seek(e.target.value * player.duration);
-});
-$('seekRange').addEventListener('keydown', (e) => {
-    const step = { ArrowLeft: -5, ArrowDown: -5, ArrowRight: 5, ArrowUp: 5 }[e.key];
-    if (!step) return;
-    e.preventDefault();
-    player.seek(video.currentTime + step);
-});
-
-// ─── Timeline ───────────────────────────────────────────────────────
-/** One small picture after the other, and only after the video itself is on screen. */
-video.addEventListener('loadeddata', async () => {
-    const { id } = player;
-    if (!id || !player.info.video || $('frames').childElementCount) return;
-    const pictures = Array.from({ length: TIMELINE_FRAMES }, () => el('img', { alt: '' }));
-    $('frames').replaceChildren(...pictures);
-    for (const [i, picture] of pictures.entries()) {
-        if (player.id !== id) return;
-        await new Promise((resolve) => {
-            picture.onload = resolve;
-            picture.onerror = () => { picture.removeAttribute('src'); resolve(); };
-            picture.src = `/api/frame/${id}/${i}`;
-        });
-    }
-});
-
-/** Times under the timeline, and the damaged parts an export has reported. */
-function showTicks(damage) {
-    player.damage = damage;
-    const { duration } = player;
-    const percent = (time) => 100 * time / duration;
-    const tick = (at, className = '', text = formatClock(at)) => {
-        const node = el('span', { textContent: text, className });
-        node.style.left = `${percent(at)}%`;
-        return node;
-    };
-    $('damage').replaceChildren(...(duration ? damage : []).map(({ from, to }) => {
-        const node = el('div', { className: 'damage', title: `Damaged ${formatClock(from)} to ${formatClock(to)}` });
-        node.style.left = `min(${percent(from)}%, 100% - 6px)`;
-        node.style.width = `${percent(Math.min(to, duration) - from)}%`;
-        return node;
-    }));
-    if (!duration) return $('ticks').replaceChildren();
-
-    const ticks = [0, 0.25, 0.5, 0.75].map(part => tick(part * duration));
-    ticks.push(tick(duration, 'tick-end'));
-    ticks.at(-1).style.left = '';
-    $('ticks').replaceChildren(...ticks);
-    if (!damage.length) return;
-
-    // One label for the longest part. It takes the place of the times it would cover.
-    const { from, to } = damage.reduce((a, b) => (b.to - b.from > a.to - a.from ? b : a));
-    const same = formatClock(from) === formatClock(to);
-    const label = tick((from + to) / 2, 'tick-damage', `Damaged ${formatClock(from)}${same ? '' : ` to ${formatClock(to)}`}${damage.length > 1 ? `, and ${damage.length - 1} more` : ''}`);
-    $('ticks').append(label);
-    const line = $('ticks').getBoundingClientRect();
-    const box = label.getBoundingClientRect();
-    const moved = Math.max(0, line.left - box.left) - Math.max(0, box.right - line.right);
-    label.style.marginLeft = `${moved}px`;
-    for (const node of ticks) {
-        const other = node.getBoundingClientRect();
-        node.hidden = other.right > box.left + moved - 8 && other.left < box.right + moved + 8;
-    }
-}
-
-window.addEventListener('resize', () => showTicks(player.damage || []));
 
 // ─── Before and after ───────────────────────────────────────────────
 const compare = {
@@ -364,12 +308,12 @@ const compare = {
     },
 
     async start(options, name) {
-        video.pause();
+        player.pause();
         const { id } = player;
         const running = this.running = new AbortController();
         this.showStatus('Starting');
         try {
-            const res = await request('/api/compare', { id, at: video.currentTime, ...options }, running.signal);
+            const res = await request('/api/compare', { id, at: player.time(), ...options }, running.signal);
             const result = await this.follow(res);
             const load = (img, side) => {
                 img.src = `/api/compare/${id}/${side}?key=${encodeURIComponent(result.key)}`;

@@ -108,6 +108,7 @@ async function openFile(title, getFile) {
         if (!window.videoforge) saveToRecent(file);
         player.open(id, info);
         showFile();
+        editor.open(id, originalName, info);
         settingsChanged();
     } catch (err) {
         if (turn !== importing) return;
@@ -127,6 +128,7 @@ function showFile() {
 
 function clearWorkspace() {
     file = null;
+    editor.close();
     player.close();
     compare.clear();
     $('emptyView').hidden = false;
@@ -153,7 +155,7 @@ $('fileName').addEventListener('click', () => {
     const { info, size } = file;
     const facts = {
         Container: info.container,
-        Length: formatClock(info.duration),
+        Length: formatClock(editor.video ? editor.seconds(editor.video.frames) : info.duration), // counted, if it is known
         Size: formatBytes(size),
         Bitrate: info.bitrate === 'N/A' ? '' : `${info.bitrate} kbps`,
         Video: info.video && `${info.video.codecShort}, ${info.video.width} × ${info.video.height}, ${info.video.fps} fps, ${info.video.pixelFormat}`,
@@ -290,7 +292,7 @@ $('compareBtn').addEventListener('click', () => {
 });
 
 // ─── Time estimates ─────────────────────────────────────────────────
-const estimates = new Map(); // key → seconds
+const estimates = new Map(); // key → seconds for one frame of the file, and its number of frames
 let estimating = new AbortController();
 let estimateTimer = null;
 
@@ -326,14 +328,21 @@ let measuring = null; // { key, result } of the measurement that runs now
 /** Seconds, or null if the GPU is busy with an export. */
 async function estimate(model, signal, scale = options.scale) {
     const key = estimateKey(model, scale);
-    if (!estimates.has(key)) {
+    if (!estimates.has(key)) { // always for the whole file. secondsFor() counts only what is kept.
         const result = getJson('/api/ai-estimate', { id: file.id, ...aiRequest(), aiModel: model, upscaleMode: scale }, signal);
         measuring = { key, result };
         const data = await result;
         if (data.busy) return null;
-        estimates.set(key, data.seconds);
+        estimates.set(key, data);
     }
-    return estimates.get(key);
+    return secondsFor(model, scale);
+}
+
+/** The time for the frames that are kept, or undefined if it was not measured yet. */
+function secondsFor(model, scale = options.scale) {
+    const measured = estimates.get(estimateKey(model, scale));
+    if (!measured) return undefined;
+    return measured.seconds * (editor.project ? editor.frames / measured.frames : 1);
 }
 
 /** Is the chosen resolution larger than the result of 2x? Then 4x gives a sharper picture. */
@@ -348,19 +357,36 @@ function showTimes() {
     const show = Boolean(file) && usesAI();
     $('scaleHint').hidden = !hasMoreRoom();
     if (hasMoreRoom()) {
-        const seconds = estimates.get(estimateKey(options.model, '4x'));
+        const seconds = secondsFor(options.model, '4x');
         $('scaleHint').textContent = `4× gives more detail here, ${seconds === undefined ? 'estimating' : seconds < 60 ? 'under 1 min' : `about ${formatEstimate(seconds)}`}`;
     }
     for (const button of $('models').children) {
-        const seconds = show ? estimates.get(estimateKey(button.dataset.model)) : undefined;
+        const seconds = show ? secondsFor(button.dataset.model) : undefined;
         const time = button.querySelector('.model-time');
         time.textContent = seconds !== undefined ? formatEstimate(seconds) : show && !button.disabled ? 'Estimating' : '';
         time.classList.toggle('waiting', seconds === undefined);
     }
     if (starting) return;
-    const seconds = show ? estimates.get(estimateKey(options.model)) : undefined;
-    $('exportBtn').textContent = seconds === undefined ? 'Export' : `Export, ${seconds < 60 ? '' : 'about '}${formatEstimate(seconds)}`;
-    $('exportBtn').disabled = !file;
+    const seconds = show ? secondsFor(options.model) : undefined;
+    const length = file && editor.project && !editor.empty ? ` ${formatClock(editor.seconds(editor.frames))}` : '';
+    $('exportBtn').textContent = `Export${length}${seconds === undefined ? '' : `, ${seconds < 60 ? '' : 'about '}${formatEstimate(seconds)}`}`;
+    $('exportBtn').disabled = !file || editor.empty;
+}
+
+/** The length changed, or the frames were counted. The settings are the same. */
+function projectChanged() {
+    const { edited } = editor;
+    $('cutNote').hidden = !edited;
+    if (edited) $('cutNote').textContent = cutText();
+    showTimes();
+}
+
+function cutText() {
+    const whole = editor.video.frames;
+    const cut = whole - editor.frames;
+    if (!cut) return 'Clips were changed, nothing is cut out';
+    const seconds = editor.seconds(cut);
+    return `${seconds < 1 ? `${cut} ${cut === 1 ? 'frame' : 'frames'}` : formatClock(seconds)} cut out of ${formatClock(editor.seconds(whole))}`;
 }
 
 // ─── Start an export ────────────────────────────────────────────────
@@ -378,6 +404,8 @@ function exportRequest() {
         quality: options.quality,
         encoder: usesCpu() ? 'cpu' : 'gpu',
         deinterlace: options.deinterlace,
+        // Without any cut, the export is the one of a file that was never edited
+        ...(editor.edited ? { project: editor.project } : {}),
         ...(upscale
             ? { upscale: true, aiUpscale: true, ...aiRequest() }
             : { upscale: Boolean(filters.noise || filters.sharpen), upscaleMode: filters.noise ? 'denoise' : 'sharpen', sharpen: Boolean(filters.sharpen) }),
@@ -385,14 +413,15 @@ function exportRequest() {
 }
 
 async function startExport() {
-    if (!file || starting) return;
+    if (!file || starting || editor.empty) return;
+    if (editor.trimming) editor.endTrim();
     starting = true;
     $('exportBtn').disabled = true;
     const body = exportRequest();
     const encoder = usesCpu() ? 'CPU' : 'GPU';
     const job = {
         body, fileId: file.id, sourceSize: file.size,
-        what: [usesAI() ? upscaleName() : 'Convert only', FORMAT_NAMES[options.format], hasVideoOptions() && encoder].filter(Boolean).join(', '),
+        what: [usesAI() ? upscaleName() : 'Convert only', FORMAT_NAMES[options.format], hasVideoOptions() && encoder, editor.edited && `cut to ${formatClock(editor.seconds(editor.frames))}`].filter(Boolean).join(', '),
     };
     try {
         if (usesAI() && !await confirmTime(job)) return;
@@ -564,7 +593,10 @@ function endExport(id, entry, data) {
         setButtons(row, window.videoforge
             ? [['Open file', () => openExport(id)], ['Show in folder', () => window.videoforge.showExport(id)]]
             : [['Download', () => { location.href = `/api/download/${id}`; }]]);
-        if (job.fileId === file?.id && data.damaged.length) showTicks(data.damaged);
+        if (job.fileId === file?.id && data.damaged.length && !job.body.project) {
+            timeline.damage = data.damaged;
+            timeline.plan();
+        }
     } else if (data.status === 'cancelled') {
         status.textContent = 'Cancelled';
         setButtons(row, [['Remove', () => removeRow(id)]]);
@@ -874,6 +906,7 @@ function browseFolders() {
 // ─── Help ───────────────────────────────────────────────────────────
 function openGuide() {
     const texts = {
+        'How do I cut a video?': 'Click a clip in the timeline and drag its ends, or move the playhead and press Split. Delete removes the selected clip and closes the gap. Undo brings everything back, and the original file is never changed.',
         'Why do DAT and VOB files not open in my editor?': 'Newer editors dropped these old MPEG formats. Export to MP4 and the file opens normally. The preset "Premiere and After Effects" is made for this.',
         'How does AI upscale work?': 'Real-ESRGAN enlarges every frame on your graphics card and adds detail. Press "Preview upscale" to compare one frame before you start a long export.',
         'When should I deinterlace?': 'When moving edges show thin horizontal lines, as on many VHS tapes, VCDs and DVDs.',
@@ -884,7 +917,9 @@ function openGuide() {
 }
 
 const openShortcuts = () => openDialog('Keyboard shortcuts', factList({
-    'Ctrl + O': 'Import', 'Ctrl + E': 'Export', 'Ctrl + N': 'Clear workspace', Space: 'Play or pause', 'Left, Right': 'Move 5 seconds on the timeline', Esc: 'Close menus and dialogs',
+    'Ctrl + O': 'Import', 'Ctrl + E': 'Export', 'Ctrl + N': 'Clear workspace', Space: 'Play or pause', 'Left, Right': 'Move one frame', 'Home, End': 'Go to the start or the end',
+    S: 'Split at the playhead', Delete: 'Delete the selected clip', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
+    'Left, Right on a trim handle': 'Trim one frame, with Shift 10 frames', Esc: 'Stop a trim, close menus and dialogs',
 }));
 
 $('aboutClose').addEventListener('click', () => $('about').close());
@@ -913,7 +948,16 @@ const MENUS = {
         { label: 'Clear cache', action: clearCache },
         { label: 'Clear workspace', action: newWorkspace },
     ],
-    edit: () => [{ label: 'Reset export settings', action: resetSettings }],
+    edit: () => [
+        ...(editor.ready ? [
+            { label: 'Undo', action: () => editor.undo(), disabled: !editor.canUndo },
+            { label: 'Redo', action: () => editor.redo(), disabled: !editor.canRedo },
+            { label: 'Split at the playhead', action: () => editor.split(), disabled: editor.empty },
+            { label: 'Delete the clip', action: () => editor.remove(), disabled: !editor.selected },
+            null,
+        ] : []),
+        { label: 'Reset export settings', action: resetSettings },
+    ],
     presets: () => PRESETS.map(preset => ({ label: preset[0], action: () => applyPreset(preset) })),
     help: () => [
         { label: 'Guide', action: openGuide },
@@ -940,7 +984,7 @@ const PAGES = { history: historyPage, presets: presetsPage, settings: settingsPa
 const pageHead = (title, ...buttons) => el('div', { className: 'page-head' }, el('h2', { textContent: title }), ...buttons);
 
 function showPage(name) {
-    if (name !== 'editor') video.pause();
+    if (name !== 'editor') player.pause();
     page = $('center').dataset.page = name;
     for (const button of document.querySelectorAll('.rail button')) {
         if (button.dataset.page === name) button.setAttribute('aria-current', 'page');
@@ -961,11 +1005,30 @@ document.addEventListener('keydown', (e) => {
     if (action) {
         e.preventDefault();
         action();
-    } else if (e.key === ' ' && page === 'editor' && !e.target.closest('button, select, summary, input:not([type="range"])')) {
-        e.preventDefault();
-        player.toggle();
-    }
+    } else if (page === 'editor' && !popup) editorKey(e);
 });
+
+/** Keys of the timeline. None of them act while typing in a box, and buttons keep their own keys. */
+function editorKey(e) {
+    const inBox = e.target.closest('input:not([type="checkbox"]):not([type="range"]), select, textarea');
+    if (inBox || e.altKey) return;
+    let action;
+    if (e.ctrlKey || e.metaKey) action = { z: e.shiftKey ? 'redo' : 'undo', y: 'redo' }[e.key.toLowerCase()];
+    else if (e.key === ' ') action = !e.target.closest('button, summary, input:not([type="range"])') && 'toggle';
+    else if (e.key.toLowerCase() === 's') action = 'split';
+    else if (e.key === 'Delete') action = 'remove';
+    else if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key) && !e.target.closest('input[type="range"]')) action = e.key;
+    if (!action || !file) return;
+    e.preventDefault();
+    if (action === 'toggle') return player.toggle();
+    if (['split', 'remove', 'undo', 'redo'].includes(action)) {
+        if (!e.repeat) editor[action]();
+        return;
+    }
+    const step = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity }[action];
+    if (editor.ready) editor.step(step);
+    else if (player.duration) player.seek({ Home: 0, End: player.duration }[action] ?? video.currentTime + step / (Number(file.info.video?.fps) || 25));
+}
 
 settingsChanged();
 showRecent();
