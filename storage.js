@@ -1,0 +1,139 @@
+/**
+ * storage.js - Rules that keep user files safe.
+ *
+ *   - Cleanup only looks inside the app-owned work folders it is given.
+ *   - Cleanup skips everything that belongs to a protected job.
+ *   - Exports never replace an existing file.
+ */
+const fs = require('fs');
+const path = require('path');
+
+const isRunningOrQueued = (job) => job.status === 'converting' || job.status === 'queued';
+
+// Windows and macOS treat Video.mp4 and video.mp4 as the same file
+const pathKey = (p) => path.resolve(p).toLowerCase();
+
+// Resolve links, even when the last folders do not exist yet
+function realPath(p) {
+    const resolved = path.resolve(p);
+    try {
+        return fs.realpathSync.native(resolved);
+    } catch (e) {
+        const parent = path.dirname(resolved);
+        return parent === resolved ? resolved : path.join(realPath(parent), path.basename(resolved));
+    }
+}
+
+function isInside(child, parent) {
+    const c = pathKey(realPath(child));
+    const p = pathKey(realPath(parent));
+    return c === p || c.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
+}
+
+// ─── Cleanup ────────────────────────────────────────────────────────
+function sizeOf(target) {
+    try {
+        const stat = fs.lstatSync(target);
+        if (!stat.isDirectory()) return stat.size;
+        return fs.readdirSync(target).reduce((sum, name) => sum + sizeOf(path.join(target, name)), 0);
+    } catch (e) {
+        return 0;
+    }
+}
+
+/** Everything directly inside the work folders, without the protected paths. */
+function cleanable(workDirs, protectedPaths) {
+    const keep = new Set(protectedPaths.map(pathKey));
+    return workDirs.flatMap((dir) => {
+        try {
+            return fs.readdirSync(dir).map(name => path.join(dir, name)).filter(file => !keep.has(pathKey(file)));
+        } catch (e) {
+            return [];
+        }
+    });
+}
+
+/**
+ * Delete entries directly inside the given work folders.
+ * protectedPaths: files or folders to keep. maxAgeMs: 0 deletes any age.
+ */
+function cleanWorkDirs(workDirs, protectedPaths, maxAgeMs = 0) {
+    const result = { freedBytes: 0, fileCount: 0 };
+    for (const fullPath of cleanable(workDirs, protectedPaths)) {
+        try {
+            if (maxAgeMs > 0 && Date.now() - fs.lstatSync(fullPath).mtimeMs <= maxAgeMs) continue;
+            const size = sizeOf(fullPath);
+            fs.rmSync(fullPath, { recursive: true, force: true });
+            result.freedBytes += size;
+            result.fileCount++;
+        } catch (e) { /* locked file, try again next time */ }
+    }
+    return result;
+}
+
+/** Bytes that cleanWorkDirs would free. */
+const cleanableSize = (workDirs, protectedPaths) => cleanable(workDirs, protectedPaths).reduce((sum, file) => sum + sizeOf(file), 0);
+
+// ─── Export names ───────────────────────────────────────────────────
+function nameAt(dir, baseName, ext, n) {
+    return path.join(dir, `${baseName}${n ? `_${n}` : ''}${ext}`);
+}
+
+/** First name that is not on disk and not reserved by another running or queued job. */
+function pickOutputPath(dir, baseName, ext, jobs) {
+    const reserved = new Set();
+    for (const job of jobs) {
+        if (isRunningOrQueued(job) && job.outputPath) reserved.add(pathKey(job.outputPath));
+    }
+    for (let n = 0; ; n++) {
+        const candidate = nameAt(dir, baseName, ext, n);
+        if (!reserved.has(pathKey(candidate)) && !fs.existsSync(candidate)) return candidate;
+    }
+}
+
+/** Encoders write here first. The extension stays last so FFmpeg knows the format. */
+function partPathFor(outputPath, jobId) {
+    const { dir, name, ext } = path.parse(outputPath);
+    return path.join(dir, `${name}.${jobId}.part${ext}`);
+}
+
+/**
+ * Move a finished .part file to its final name and return that name.
+ * The 'wx' flag creates the name only if it is free, so a file that appeared
+ * during the encode is kept and this export gets the next number.
+ */
+function commitOutput(partPath, outputPath, baseName, otherJobs) {
+    const { dir, ext } = path.parse(outputPath);
+    let target = outputPath;
+
+    for (;;) {
+        try {
+            fs.closeSync(fs.openSync(target, 'wx'));
+            break;
+        } catch (e) {
+            if (e.code !== 'EEXIST') throw e;
+            target = pickOutputPath(dir, baseName, ext, otherJobs);
+        }
+    }
+    try {
+        fs.renameSync(partPath, target);
+    } catch (e) {
+        fs.rmSync(target, { force: true }); // our own empty placeholder
+        throw e;
+    }
+    return target;
+}
+
+function discardPart(partPath) {
+    try {
+        // Retries only work together with 'recursive'
+        fs.rmSync(partPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch (e) {
+        console.warn(`[Output] Could not remove partial file: ${e.message}`);
+    }
+}
+
+module.exports = {
+    isRunningOrQueued, isInside, cleanWorkDirs, cleanableSize,
+    pickOutputPath, partPathFor, commitOutput, discardPart,
+};

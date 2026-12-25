@@ -1,493 +1,811 @@
 /**
- * ai-upscaler.js — Real-ESRGAN CLI integration for video upscaling
- * 
- * Pipeline:
- *   1. Auto-detect discrete GPU (NVIDIA / AMD) for maximum performance
- *   2. Extract frames from video (FFmpeg with safe FPS handling)
- *   3. Enhance frames with Real-ESRGAN CLI using GPU acceleration
- *   4. Reconstruct video from enhanced frames & mux audio from source (FFmpeg)
- *   5. Cleanup temp files
+ * ai-upscaler.js - AI upscaling with Real-ESRGAN.
+ *
+ * One FFmpeg reads the video as PNG frames, Real-ESRGAN enlarges them in small
+ * chunks, and one FFmpeg encodes them. Both FFmpegs run for the whole job, so
+ * there are no cuts between chunks and only a few chunks are ever on disk.
+ *
+ * Real-ESRGAN exits with code 0 even when the GPU fails or a frame is missing,
+ * so every frame is checked here.
  */
-
-const { spawn, execSync } = require('child_process');
-const path = require('path');
+const { execFile, spawn } = require('child_process');
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const ffmpeg = require('fluent-ffmpeg');
+const control = require('./job-control');
+const paths = require('./paths');
+const { EXE_NAME, findModelDir } = require('./ai-tools');
+const { LABELS, chooseEncoders, encoderOptions, testEncoder } = require('./encoders');
 
-const BASE_DIR = process.env.PORTABLE_EXECUTABLE_DIR || process.cwd();
-const TEMP_DIR = path.join(BASE_DIR, 'temp');
-const EXE_NAME = process.platform === 'win32' ? 'realesrgan-ncnn-vulkan.exe' : 'realesrgan-ncnn-vulkan';
+const TEMP_DIR = paths.tempDir;
+const ATTEMPTS = 3;                // per frame
+const CHUNK_PIXELS = 600e6;        // enlarged pixels per chunk, roughly 0.2 to 1 GB of PNG
+const MAX_CHUNK_FRAMES = 240;
+const MAX_JUMP_SECONDS = 60;       // over unreadable parts of the source
+const limits = { gpuCheckMs: 60000, sampleMs: 15000 }; // changed by the tests
 
-function getCandidateToolsDirs() {
-  const dirs = [];
-  if (process.resourcesPath) dirs.push(path.join(process.resourcesPath, 'tools'));
-  if (process.env.PORTABLE_EXECUTABLE_DIR) dirs.push(path.join(process.env.PORTABLE_EXECUTABLE_DIR, 'tools'));
-  dirs.push(path.join(__dirname, 'tools'));
-  dirs.push(path.join(process.cwd(), 'tools'));
-  return dirs;
+/**
+ * tile and threads (load, GPU, save) are the fastest ones measured on an RTX 4060
+ * Laptop with 288p to 1080p input. Light models mostly wait for PNG saving.
+ */
+const MODELS = {
+    recommended: {
+        files: ['realesr-general-x4v3'], name: 'realesr-general-x4v3',
+        modelScale: () => 4, tile: 400, threads: [2, 2, 12],
+    },
+    animation: {
+        files: ['realesr-animevideov3-x2', 'realesr-animevideov3-x4'], name: 'realesr-animevideov3',
+        modelScale: scale => scale, tile: 400, threads: [4, 4, 8],
+    },
+    best: {
+        files: ['realesrgan-x4plus'], name: 'realesrgan-x4plus',
+        modelScale: () => 4, tile: 0, threads: [1, 2, 2], // tile 0: chosen by the program
+    },
+};
+// These two models only exist for 4x, so 2x is made by shrinking the 4x result.
+
+// Used one after the other when the GPU runs out of memory or fails
+const LOWER_SETTINGS = [{ tile: 0, threads: [1, 2, 2] }, { tile: 100, threads: [1, 1, 1] }];
+
+/** Tile and thread options. level 0 is the fastest, and uses fewer save threads if RAM is short. */
+function upscalerSettings(model, level, outputPixels, freeRam = os.freemem(), cores = os.cpus().length) {
+    const { tile, threads: [load, gpu, save] } = level === 0 ? model : LOWER_SETTINGS[Math.min(level, LOWER_SETTINGS.length) - 1];
+    // Every save thread holds one uncompressed frame, and up to 8 more wait in line
+    const framesInRam = Math.floor(freeRam * 0.6 / (outputPixels * 3)) - 8;
+    return { tile, threads: [load, gpu, Math.max(1, Math.min(save, cores, framesInRam))].join(':') };
 }
 
-// Cached GPU info
-let detectedGpu = { id: 0, name: 'Auto/Default' };
+// ─── Processes ──────────────────────────────────────────────────────
+/** Start a program that is stopped by cancel and quit. done never rejects. */
+function run(job, command, args, options = {}) {
+    const proc = spawn(command, args, { windowsHide: true, ...options });
+    const kill = () => proc.kill('SIGKILL');
+    const untrack = control.track(job, kill);
+    const state = { proc, kill, output: '', startError: null };
+    proc.stderr.on('data', (data) => { state.output = (state.output + data).slice(-20000); });
+    state.done = new Promise((resolve) => {
+        proc.on('error', (err) => { state.startError = err; untrack(); resolve(null); });
+        proc.on('close', (code) => { untrack(); resolve(code); });
+    });
+    return state;
+}
 
-// ─── Find Real-ESRGAN executable ────────────────────────────────────
+/** End a process, also if nobody read all of its output. */
+function stop({ proc, kill, done }) {
+    kill();
+    for (const stream of [proc.stdin, proc.stdout]) stream?.destroy();
+    return done;
+}
+
+const lastLine = (text) => text.trim().split(/\r?\n/).pop().trim();
+
+// ─── GPU check ──────────────────────────────────────────────────────
+// 64x64 gray PNG. NVIDIA cards hang for over 20 seconds on images below 32x32.
+const TEST_IMAGE = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAS0lEQVR42u3PMQ0AAAwDoEqv9ErYvQQckD4XAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAYHLAB8+AWnmfUycAAAAAElFTkSuQmCC', 'base64');
+
+/** Higher is better: NVIDIA, other graphics cards, integrated graphics, software. */
+function gpuRank(name) {
+    if (/llvmpipe|swiftshader|basic render/i.test(name)) return 0;
+    if (/nvidia|geforce|quadro|rtx|gtx/i.test(name)) return 3;
+    if (/radeon.*(rx|pro|vii)|\barc\b|apple/i.test(name)) return 2;
+    return 1;
+}
+
+/** GPUs in the order Real-ESRGAN numbers them. Lines look like "[1 NVIDIA GeForce]  queueC=2". */
+function parseGpus(output) {
+    const gpus = new Map();
+    for (const [, id, name] of output.matchAll(/^\[(\d+) (.+?)\]\s/gm)) gpus.set(Number(id), { id: Number(id), name });
+    return [...gpus.values()];
+}
+
+/** Enlarge a small picture on one GPU, or on the one that Real-ESRGAN picks itself. */
+async function testGpu(exePath, id) {
+    const input = path.join(TEMP_DIR, '_gputest_in.png');
+    const output = path.join(TEMP_DIR, '_gputest_out.png');
+    fs.mkdirSync(TEMP_DIR, { recursive: true });
+    fs.writeFileSync(input, TEST_IMAGE);
+
+    const test = run({}, exePath, ['-i', input, '-o', output, '-v', ...(id === undefined ? [] : ['-g', `${id}`])], { cwd: path.dirname(exePath) });
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; test.kill(); }, limits.gpuCheckMs);
+    const code = await test.done;
+    clearTimeout(timer);
+    for (const file of [input, output]) fs.rmSync(file, { force: true });
+
+    // The names are printed before the test, so they count even if it was slow or failed
+    return { gpus: parseGpus(test.output), problem: checkProblem(test, code, timedOut), timedOut };
+}
+
+/** The best GPU that passes the test. With several, each one is tested by itself. */
+async function detectGpu(exePath) {
+    const first = await testGpu(exePath);
+    const { gpus } = first;
+    const none = (problem) => ({ gpu: null, gpus, warning: `No GPU for AI: ${problem}` });
+    const usable = gpus.filter(({ name }) => gpuRank(name) > 0).sort((a, b) => gpuRank(b.name) - gpuRank(a.name));
+    if (!usable.length) return none(first.problem || 'Real-ESRGAN ran, but listed no graphics card.');
+
+    const problems = [];
+    for (const gpu of usable) {
+        const result = first.timedOut || gpus.length === 1 ? first : await testGpu(exePath, gpu.id);
+        // The first use of a slow GPU can take minutes. It still works.
+        if (result.timedOut) return { gpu, gpus, warning: `${gpu.name} was found, but ${result.problem}` };
+        if (!result.problem) return { gpu, gpus, warning: problems.join(' ') || null };
+        problems.push(`${gpu.name} did not work: ${result.problem}`);
+    }
+    return none(problems.join(' '));
+}
+
+function checkProblem(test, code, timedOut) {
+    if (test.startError) return `Real-ESRGAN could not start (${test.startError.message}).`;
+    if (timedOut) return `the check did not finish in ${Math.round(limits.gpuCheckMs / 1000)} seconds.`;
+    if (code === 0xC0000135) return 'a Windows file such as vulkan-1.dll is missing. Update the graphics driver.';
+    const failed = test.output.match(/^.*failed.*$/m);
+    if (failed) return `Real-ESRGAN said "${failed[0].trim()}".`;
+    if (code !== 0) return `Real-ESRGAN stopped with code ${code}. ${lastLine(test.output)}`;
+    return null;
+}
+
+// ─── Is AI installed, and can it run? ───────────────────────────────
 function findExe(dir) {
-  if (!fs.existsSync(dir)) return null;
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isFile() && entry.name === EXE_NAME) return fullPath;
-    if (entry.isDirectory()) {
-      const found = findExe(fullPath);
-      if (found) return found;
+    if (!fs.existsSync(dir)) return null;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isFile() && entry.name === EXE_NAME) return fullPath;
+        const found = entry.isDirectory() && findExe(fullPath);
+        if (found) return found;
     }
-  }
-  return null;
+    return null;
 }
 
-// ─── Detect Best GPU (NVIDIA / AMD discrete GPU over Intel iGPU) ─────
-function detectBestGpu(exePath) {
-  try {
-    const dummyImg = path.join(__dirname, 'public', 'favicon.ico');
-    const testOut = path.join(TEMP_DIR, '_gputest.png');
-    if (!fs.existsSync(TEMP_DIR)) fs.mkdirSync(TEMP_DIR, { recursive: true });
+const findUpscaler = () => paths.toolDirs().map(findExe).find(Boolean) || null;
 
-    const args = ['-i', dummyImg, '-o', testOut, '-v'];
-
-    const res = spawn(exePath, args, { cwd: path.dirname(exePath) });
-    let output = '';
-    
-    return new Promise((resolve) => {
-      res.stdout.on('data', (d) => output += d.toString());
-      res.stderr.on('data', (d) => output += d.toString());
-      
-      const timeout = setTimeout(() => {
-        try { res.kill(); } catch (e) {}
-        const fallbackRes = {
-          gpuDetected: false,
-          gpus: [],
-          id: null,
-          name: 'No compatible GPU detected',
-          selectedGpu: null,
-          status: 'Unavailable',
-          fallback: 'CPU',
-          warning: 'Using CPU: No compatible GPU detected. Rendering videos may take longer.'
-        };
-        detectedGpu = fallbackRes;
-        resolve(fallbackRes);
-      }, 6000);
-
-      res.on('close', () => {
-        clearTimeout(timeout);
-        try { if (fs.existsSync(testOut)) fs.unlinkSync(testOut); } catch (e) {}
-
-        const gpuLines = output.split('\n').filter(l => l.includes('[') && l.includes(']'));
-        const gpus = [];
-
-        for (const line of gpuLines) {
-          const match = line.match(/\[(\d+)\s+([^\]]+)\]/);
-          if (match) {
-            const id = parseInt(match[1], 10);
-            const name = match[2].trim();
-            if (!gpus.some(g => g.id === id)) {
-              const isDiscrete = ['nvidia', 'geforce', 'rtx', 'gtx', 'radeon', 'amd', 'arc'].some(kw => name.toLowerCase().includes(kw));
-              gpus.push({ id, name, isDiscrete, status: 'Detected ✓' });
-            }
-          }
-        }
-
-        if (gpus.length > 0) {
-          // Prefer discrete GPUs (NVIDIA / GeForce / RTX / GTX / Radeon / AMD / Arc)
-          const discreteGpu = gpus.find(g => g.isDiscrete);
-          const selected = discreteGpu || gpus[gpus.length - 1];
-          gpus.forEach(g => g.selected = (g.id === selected.id));
-
-          console.log(`[GPU Setup] Verified ${gpus.length} GPU(s). Selected GPU ${selected.id}: "${selected.name}"`);
-          detectedGpu = {
-            gpuDetected: true,
-            gpus: gpus,
-            id: selected.id,
-            name: selected.name,
-            selectedGpu: selected,
-            status: 'Detected ✓',
-            fallback: null,
-            warning: null
-          };
-          resolve(detectedGpu);
-        } else {
-          console.warn('[GPU Setup] No Vulkan-compatible GPU detected. Switching to CPU fallback.');
-          detectedGpu = {
-            gpuDetected: false,
-            gpus: [],
-            id: null,
-            name: 'No compatible GPU detected',
-            selectedGpu: null,
-            status: 'Unavailable',
-            fallback: 'CPU',
-            warning: 'Using CPU: No compatible GPU detected. Rendering videos may take longer.'
-          };
-          resolve(detectedGpu);
-        }
-      });
-    });
-  } catch (err) {
-    const fallbackRes = {
-      gpuDetected: false,
-      gpus: [],
-      id: null,
-      name: 'No compatible GPU detected',
-      selectedGpu: null,
-      status: 'Unavailable',
-      fallback: 'CPU',
-      warning: 'Using CPU: No compatible GPU detected. Rendering videos may take longer.'
-    };
-    detectedGpu = fallbackRes;
-    return Promise.resolve(fallbackRes);
-  }
-}
-
-// ─── Check if AI upscaler is available ──────────────────────────────
 async function checkAIAvailability() {
-  let exePath = null;
-  for (const dir of getCandidateToolsDirs()) {
-    exePath = findExe(dir);
-    if (exePath) break;
-  }
-  if (!exePath) {
+    const exePath = findUpscaler();
+    const notInstalled = { available: false, installed: false, path: null, gpu: null, gpus: [], models: {} };
+    if (!exePath) return { ...notInstalled, warning: 'AI not installed: Real-ESRGAN was not found.' };
+
+    // Folder of each model, or null if a file is missing
+    const dirs = [...paths.modelDirs(), path.join(path.dirname(exePath), 'models')];
+    const models = Object.fromEntries(Object.entries(MODELS).map(([key, { files }]) => [key, findModelDir(files, dirs)]));
+    if (!Object.values(models).some(Boolean)) return { ...notInstalled, warning: 'AI not installed: the model files are missing.' };
+
+    const result = await detectGpu(exePath).catch(err => ({ gpu: null, gpus: [], warning: `No GPU for AI: ${err.message}` }));
+    return { available: Boolean(result.gpu), installed: true, path: exePath, models, ...result };
+}
+
+// ─── What is in the source ──────────────────────────────────────────
+const toNumber = (ratio) => {
+    const [a, b = 1] = String(ratio).split(/[/:]/).map(Number);
+    return a > 0 && b > 0 ? a / b : 0;
+};
+
+/** One constant frame rate, as FFmpeg wrote it ("30000/1001") so that sound stays in sync. */
+function pickFrameRate({ r_frame_rate: base, avg_frame_rate: average }) {
+    const b = toNumber(base);
+    const a = toNumber(average);
+    if (!a && !b) return '25';
+    if (!b) return average;
+    // Interlaced video can report fields (59.94) instead of frames (29.97)
+    if (a && Math.abs(b / a - 2) < 0.02) return average;
+    if (b <= 60.5) return base;
+    return a && a <= 60.5 ? average : '60';
+}
+
+function describeSource(metadata) {
+    const video = metadata.streams.find(s => s.codec_type === 'video' && !s.disposition?.attached_pic);
+    if (!video) throw new Error('This file has no video to upscale.');
+    let { width, height } = video;
+    let shape = (width / height) * (toNumber(video.sample_aspect_ratio) || 1);
+    const rotation = Number(video.side_data_list?.find(d => d.rotation !== undefined)?.rotation || 0);
+    if (Math.abs(rotation) % 180 === 90) { // FFmpeg turns the picture while reading
+        [width, height] = [height, width];
+        shape = 1 / shape;
+    }
+    const matrix = { bt709: 'bt709', bt2020nc: 'bt2020', smpte170m: 'bt601', bt470bg: 'bt601' }[video.color_space]
+        || (height >= 720 ? 'bt709' : 'bt601');
+    const fps = pickFrameRate(video);
+    const duration = Number(metadata.format.duration) || Number(video.duration) || 0;
     return {
-      available: false,
-      exeAvailable: false,
-      path: null,
-      gpuDetected: false,
-      gpu: null,
-      gpus: [],
-      fallback: 'CPU',
-      warning: 'Real-ESRGAN executable not found in tools/. Using CPU fallback.'
+        width, height, shape, matrix, fps, duration,
+        isMpeg: /^mpeg(ts)?$/.test(metadata.format.format_name),
+        steadyClock: false,
+        frames: Math.round(duration * toNumber(fps)),
+        hasAudio: metadata.streams.some(s => s.codec_type === 'audio'),
     };
-  }
-
-  if (!detectedGpu || !detectedGpu.gpuDetected || detectedGpu.name === 'Default GPU' || detectedGpu.name === 'Auto/Default') {
-    detectedGpu = await detectBestGpu(exePath);
-  }
-
-  const isGpuReady = detectedGpu && detectedGpu.gpuDetected === true;
-
-  return {
-    available: isGpuReady,
-    exeAvailable: true,
-    path: exePath,
-    gpuDetected: isGpuReady,
-    gpu: isGpuReady ? detectedGpu.selectedGpu || { id: detectedGpu.id, name: detectedGpu.name, status: 'Detected ✓' } : null,
-    gpus: detectedGpu.gpus || [],
-    fallback: isGpuReady ? null : 'CPU',
-    warning: isGpuReady ? null : (detectedGpu.warning || 'Using CPU: No compatible GPU detected. Rendering videos may take longer.')
-  };
 }
 
-// ─── Safe FPS parser ────────────────────────────────────────────────
-function parseFps(fpsStr) {
-  if (!fpsStr) return 30;
-  try {
-    if (typeof fpsStr === 'number') return fpsStr > 0 ? fpsStr : 30;
-    const parts = String(fpsStr).split('/');
-    if (parts.length === 2) {
-      const num = parseFloat(parts[0]);
-      const den = parseFloat(parts[1]);
-      if (den > 0 && num > 0) return num / den;
-    }
-    const val = parseFloat(fpsStr);
-    return isNaN(val) || val <= 0 ? 30 : val;
-  } catch (e) {
-    return 30;
-  }
-}
-
-// ─── Ensure temp directories exist ──────────────────────────────────
-function ensureTempDirs(jobId) {
-  const jobTempDir = path.join(TEMP_DIR, jobId);
-  const framesInput = path.join(jobTempDir, 'frames_input');
-  const framesOutput = path.join(jobTempDir, 'frames_output');
-
-  [framesInput, framesOutput].forEach(d => {
-    if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
-  });
-
-  return { jobTempDir, framesInput, framesOutput };
-}
-
-// ─── Cleanup temp directories ───────────────────────────────────────
-function cleanupTemp(jobId) {
-  const jobTempDir = path.join(TEMP_DIR, jobId);
-  if (fs.existsSync(jobTempDir)) {
-    try {
-      fs.rmSync(jobTempDir, { recursive: true, force: true });
-    } catch (e) {
-      console.warn(`[Cleanup] Non-fatal cleanup warning for ${jobId}: ${e.message}`);
-    }
-  }
-}
-
-// ─── Step 1: Extract frames from video ──────────────────────────────
-function extractFrames(inputPath, framesDir, fps) {
-  return new Promise((resolve, reject) => {
-    ffmpeg.ffprobe(inputPath, (err, metadata) => {
-      if (err) return reject(new Error(`Probe failed: ${err.message}`));
-
-      const videoStream = metadata.streams.find(s => s.codec_type === 'video');
-      const duration = parseFloat(metadata.format.duration || 0);
-      const sourceFps = videoStream ? parseFps(videoStream.r_frame_rate || videoStream.avg_frame_rate) : 30;
-
-      const targetFps = fps || sourceFps;
-      const outputPattern = path.join(framesDir, 'frame_%06d.jpg');
-
-      const cmd = ffmpeg(inputPath)
-        .outputOptions([
-          '-vf', `fps=${targetFps}`,
-          '-q:v', '2'  // High-quality JPEG for fast GPU I/O
-        ])
-        .output(outputPattern);
-
-      cmd.on('end', () => {
-        const files = fs.readdirSync(framesDir).filter(f => f.endsWith('.jpg'));
-        resolve({
-          frameCount: files.length,
-          fps: targetFps,
-          duration
+function probeSource(inputPath) {
+    return new Promise((resolve, reject) => {
+        ffmpeg.ffprobe(inputPath, (err, metadata) => {
+            if (err) return reject(new Error(`Could not read the video: ${err.message}`));
+            try { resolve(describeSource(metadata)); } catch (e) { reject(e); }
         });
-      });
-
-      cmd.on('error', (err) => {
-        reject(new Error(`Frame extraction failed: ${err.message}`));
-      });
-
-      cmd.run();
     });
-  });
 }
 
-// ─── Step 2: Enhance frames with Real-ESRGAN ───────────────────────
-function enhanceFrames(exePath, framesInputDir, framesOutputDir, scale, job, gpuId = 0) {
-  return new Promise((resolve, reject) => {
-    const totalFrames = fs.readdirSync(framesInputDir).filter(f => f.endsWith('.jpg')).length;
-    if (totalFrames === 0) {
-      return reject(new Error('No frames to enhance'));
+/**
+ * Damaged discs have a few packets with impossible times. FFmpeg then moves everything
+ * after them, and picture and sound drift apart. If the length fits the number of frames,
+ * the clock is good apart from those packets, so keep it (see skipWrongTimes).
+ * If the clock restarts in the middle, as in some DVD files, FFmpeg's way is needed.
+ */
+function hasSteadyClock(inputPath, source) {
+    if (!source.isMpeg || !source.duration) return Promise.resolve(false);
+    return new Promise((resolve) => {
+        ffmpeg.ffprobe(inputPath, ['-count_packets', '-select_streams', 'V:0'], (err, metadata) => {
+            const packets = Number(metadata?.streams?.[0]?.nb_read_packets);
+            const part = packets / toNumber(source.fps) / source.duration;
+            resolve(!err && part > 0.7 && part < 1.1); // film on DVD stores 24 of 30 frames
+        });
+    });
+}
+
+/** Does the clock of a disc jump? Good files never go back or far ahead between two packets. */
+async function hasWrongTimes(job, source) {
+    if (!source.isMpeg) return false;
+    const ffprobe = await new Promise(resolve => ffmpeg()._getFfprobePath((err, file) => resolve(file || 'ffprobe')));
+    const last = {}; // stream → time of its last packet
+    let found = false;
+    let rest = '';
+    const reader = run(job, ffprobe, ['-v', 'error', ...(job.inputExt === '.dat' ? ['-f', 'mpeg'] : []),
+        '-show_entries', 'packet=stream_index,dts_time', '-of', 'csv=p=0', job.inputPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+    reader.proc.stdout.on('data', (data) => {
+        const lines = (rest + data).split(/\r?\n/);
+        rest = lines.pop();
+        for (const line of lines) {
+            const [stream, text] = line.split(',');
+            const time = parseFloat(text);
+            if (Number.isNaN(time)) continue;
+            const step = time - (last[stream] ?? time);
+            last[stream] = time;
+            if (step < -0.5 || step > 10) found = true;
+        }
+        if (found) reader.kill();
+    });
+    await reader.done;
+    return found;
+}
+
+/**
+ * What a normal export needs to keep a damaged disc in sync: { input, video, audio }.
+ * Null for every other file, which FFmpeg handles well by itself.
+ */
+async function clockFix(job, ffmpegPath) {
+    let source;
+    try { source = await probeSource(job.inputPath); } catch (e) { return null; } // no video, or not readable
+    if (!await hasWrongTimes(job, source) || !await hasSteadyClock(job.inputPath, source)) return null;
+    source.steadyClock = true;
+    return {
+        input: ['-max_error_rate', '1', ...clockArgs(source), ...(source.hasAudio ? await dropOtherSound(job, ffmpegPath) : [])],
+        video: [skipWrongTimes('select', 0), `fps=${source.fps}:start_time=0`],
+        audio: source.hasAudio ? soundFilter(source) : null,
+    };
+}
+
+const even = (n) => Math.max(2, Math.round(n / 2) * 2);
+
+/** Size of the picture and of the whole frame, always with square pixels. */
+function outputSize({ width, height, shape }, scale, resolution) {
+    if (resolution === 'source') {
+        // Stretch the side that is too short, so no detail is lost
+        const w = Math.max(width, height * shape) * scale;
+        const size = { width: even(w), height: even(w / shape) };
+        return { picture: size, frame: size };
     }
+    const [w, h] = resolution.split('x').map(Number);
+    return {
+        picture: { width: Math.min(w, even(h * shape)), height: Math.min(h, even(w / shape)) },
+        frame: { width: w, height: h },
+    };
+}
 
-    // Determine scale and model
-    const scaleNum = scale === '4x' || scale === 'ai-enhance' ? 4 : 2;
-    // Use realesr-animevideov3 for 2x, realesrgan-x4plus for 4x/ai-enhance
-    const modelName = scaleNum === 2 ? 'realesr-animevideov3' : 'realesrgan-x4plus';
+// ─── Damaged parts of the source ────────────────────────────────────
+/** Collects damaged times, in seconds from the start of the video. */
+class DamageLog {
+    constructor() { this.ranges = []; }
 
-    const args = [
-      '-i', framesInputDir,
-      '-o', framesOutputDir,
-      '-s', String(scaleNum),
-      '-n', modelName,
-      '-g', String(gpuId), // Explicit GPU ID (e.g. 1 for NVIDIA RTX 4060)
-      '-f', 'jpg',
-      '-j', '1:2:2'
+    add(from, to = from) {
+        const near = this.ranges.find(range => from <= range.to + 2 && to >= range.from - 2);
+        if (!near) return this.ranges.push({ from, to });
+        near.from = Math.min(near.from, from);
+        near.to = Math.max(near.to, to);
+    }
+}
+
+// Decoder messages about normal files
+const HARMLESS = /mmco: unref short failure|co located POCs unavailable|deprecated pixel format/;
+
+/** Watch FFmpeg's messages. showinfo prints the time of each frame, so errors can be placed. */
+function watchDamage(reader, seek, offset, damage) {
+    let rest = '';
+    let time = seek;
+    reader.lastError = null;    // text
+    reader.lastErrorAt = null;  // seconds
+    reader.proc.stderr.on('data', (data) => {
+        const lines = (rest + data).split(/\r?\n/);
+        rest = lines.pop();
+        for (const line of lines) {
+            const frame = line.match(/ pts_time:(-?[\d.]+)/);
+            if (frame) time = Math.max(0, offset + Number(frame[1]));
+            else if (/\[(error|fatal)\]/.test(line) && !HARMLESS.test(line)) {
+                reader.lastError = line;
+                reader.lastErrorAt = time;
+                damage.add(time);
+            }
+        }
+    });
+}
+
+// ─── Read frames ────────────────────────────────────────────────────
+/**
+ * A damaged sound packet can look like another sound format. FFmpeg then starts its filters
+ * again, which puts silence as long as the whole video so far into the sound. FFmpeg 8 can
+ * drop such packets, but it trusts the first one. So the first ones must all look the same.
+ */
+function dropOtherSound(job, ffmpegPath) {
+    return new Promise((resolve) => {
+        const option = ['-drop_changed:a', '1'];
+        execFile(ffmpegPath, ['-hide_banner', '-nostats', '-nostdin', ...option, ...sourceArgs(job), '-map', '0:a:0', '-af', 'ashowinfo', '-frames:a', '20', '-f', 'null', '-'],
+            { windowsHide: true, timeout: 20000, maxBuffer: 1e7 }, (err, stdout, stderr) => {
+                const shown = [...stderr.matchAll(/ n:(\d+) .* fmt:(\S+) .*chlayout:(\S+) rate:(\d+)/g)].map(m => m.slice(2).join());
+                const stream = stderr.match(/Stream #0.*Audio: .*?, (\d+) Hz, (\w+)/);
+                const fits = shown.length >= 10 && shown[0].endsWith(`,${stream?.[2]},${stream?.[1]}`);
+                resolve(!err && fits ? option : []);
+            });
+    });
+}
+
+const sourceArgs = (job) => ['-max_error_rate', '1', ...(job.inputExt === '.dat' ? ['-f', 'mpeg'] : []), '-i', job.inputPath];
+
+const clockArgs = (source) => (source.steadyClock ? ['-copyts', '-start_at_zero'] : []);
+
+/** Filter that drops single frames whose time jumps. A real gap is accepted after a few frames. */
+function skipWrongTimes(filter, start) {
+    return `${filter}='if(isnan(prev_selected_t),lt(t,${start}+10+n),gte(t,prev_selected_t)*lt(t,prev_selected_t+1+n-prev_selected_n))'`;
+}
+
+/** Keeps a late start and gaps in the sound. After damage on a disc, small gaps count too. */
+const soundFilter = ({ steadyClock }) => (steadyClock
+    ? `a${skipWrongTimes('select', 0)},aresample=async=1:first_pts=0:min_hard_comp=0.03`
+    : 'aresample=async=1:first_pts=0');
+
+function startReader(job, ffmpegPath, source, { deinterlace, denoise }, damage, { seek = 0, frames = 0 } = {}) {
+    const start = source.steadyClock ? seek.toFixed(3) : 0; // time of the first frame
+    const filters = [
+        source.steadyClock && skipWrongTimes('select', start),
+        'showinfo=checksum=0', // for watchDamage
+        deinterlace && 'yadif=0:-1:0',
+        denoise && 'hqdn3d=2:1.5:3:3',
+        // Fills gaps by repeating a frame, so the picture never runs ahead of the sound
+        `fps=${source.fps}:start_time=${start}`,
+        `scale=in_color_matrix=${source.matrix}:flags=lanczos+accurate_rnd+full_chroma_int`,
+        'format=rgb24',
+    ].filter(Boolean);
+    // One decoder thread keeps errors and frame times in order. It is far faster than the AI.
+    const reader = run(job, ffmpegPath, ['-hide_banner', '-nostats', '-v', 'level+info', '-nostdin', '-threads', '1', ...clockArgs(source),
+        ...(seek ? ['-ss', seek.toFixed(3)] : []), ...sourceArgs(job),
+        '-map', '0:V:0', '-vf', filters.join(','), ...(frames ? ['-frames:v', `${frames}`] : []),
+        '-c:v', 'png', '-compression_level', '1', '-f', 'image2pipe', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    watchDamage(reader, seek, source.steadyClock ? 0 : seek, damage);
+    return reader;
+}
+
+/**
+ * Every frame of the video as { png, repeat }. FFmpeg hides most damage itself. If it
+ * stops too early, jump over the damage and repeat the last good frame in the gap, so
+ * the length stays the same. session: { closed, processes }
+ */
+async function* readFrames(job, options, source, damage, session) {
+    const rate = toNumber(source.fps);
+    let count = 0;
+    let last = null;
+    let jump = 1; // seconds
+    for (;;) {
+        const reader = startReader(job, options.ffmpegPath, source, options, damage, { seek: count / rate });
+        session.processes.push(reader);
+        const startCount = count;
+        let cutOff = false;
+        try {
+            for await (const png of readPngs(reader.proc.stdout)) {
+                last = png;
+                count++;
+                jump = 1;
+                yield { png, repeat: 1 };
+            }
+        } catch (err) {
+            cutOff = true;
+        }
+        const code = await reader.done;
+        if (session.closed) return;
+        control.throwIfCancelled(job);
+        if (!last) throw new Error(`Reading the video failed: ${reader.startError?.message || reader.lastError || 'no frames found'}`);
+
+        const at = count / rate;
+        const missing = source.frames - count;
+        // After a jump, finding no frames at all means the damage goes on
+        const endedBadly = cutOff || code !== 0 || count === startCount || (reader.lastErrorAt !== null && reader.lastErrorAt > at - 2);
+        if (missing <= 1 || !endedBadly) return;
+
+        // Nothing readable for a while: this is the end. Hold the last frame, but not for hours.
+        const giveUp = jump > MAX_JUMP_SECONDS;
+        const repeat = Math.min(missing, Math.round((giveUp ? MAX_JUMP_SECONDS : jump) * rate));
+        console.warn(`[AI] The source is damaged at ${at.toFixed(1)}s, repeating one frame ${repeat} times`);
+        damage.add(at, at + repeat / rate);
+        yield { png: last, repeat };
+        if (giveUp) return;
+        count += repeat;
+        jump *= 2;
+        if (count >= source.frames) return;
+    }
+}
+
+/** Split FFmpeg's output into PNG files. FFmpeg waits while nobody reads. */
+async function* readPngs(stream) {
+    let data = Buffer.alloc(0);
+    let pos = 8; // after the PNG signature
+    for await (const piece of stream) {
+        data = Buffer.concat([data, piece]);
+        while (data.length >= pos + 8) {
+            const end = pos + 12 + data.readUInt32BE(pos);
+            if (data.length < end) break;
+            const isLast = data.toString('latin1', pos + 4, pos + 8) === 'IEND';
+            pos = end;
+            if (!isLast) continue;
+            yield data.subarray(0, end);
+            data = data.subarray(end);
+            pos = 8;
+        }
+    }
+    if (data.length > 0) throw new Error('Reading the video stopped in the middle of a frame.');
+}
+
+// ─── Upscale one chunk ──────────────────────────────────────────────
+/** True if the file is a complete PNG of the right size. */
+function isGoodFrame(file, width, height) {
+    let fd;
+    try {
+        fd = fs.openSync(file, 'r');
+        const head = Buffer.alloc(24);
+        const tail = Buffer.alloc(8);
+        fs.readSync(fd, head, 0, 24, 0);
+        fs.readSync(fd, tail, 0, 8, Math.max(0, fs.fstatSync(fd).size - 8));
+        return head.readUInt32BE(16) === width && head.readUInt32BE(20) === height && tail.toString('latin1', 0, 4) === 'IEND';
+    } catch (e) {
+        return false;
+    } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+    }
+}
+
+function startUpscaler(job, ai, model, scale, level, chunk) {
+    const modelScale = model.modelScale(scale);
+    const { tile, threads } = upscalerSettings(model, level, chunk.width * chunk.height * modelScale ** 2);
+    return run(job, ai.path, ['-i', chunk.inDir, '-o', chunk.outDir, '-m', model.dir, '-n', model.name, '-s', `${modelScale}`,
+        '-g', `${ai.gpu.id}`, '-t', `${tile}`, '-j', threads, '-f', 'png'], { cwd: path.dirname(ai.path), stdio: ['ignore', 'ignore', 'pipe'] });
+}
+
+/**
+ * Upscale all frames in chunk.inDir. Retries bad frames, and throws if one stays bad.
+ * state.level goes up when the GPU fails, and stays up for the rest of the job.
+ */
+async function upscaleChunk(job, ai, model, scale, chunk, state) {
+    const modelScale = model.modelScale(scale);
+    let todo = chunk.names;
+    let reason = '';
+    for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+        const upscaler = startUpscaler(job, ai, model, scale, state.level, chunk);
+        if (state.onOutput) upscaler.proc.stderr.on('data', state.onOutput);
+        const code = await upscaler.done;
+        control.throwIfCancelled(job);
+
+        // After a Vulkan error the program still writes pictures, but they are garbage
+        const gpuFailed = /^vk\w+ failed.*$/m.test(upscaler.output);
+        const bad = todo.filter(name => gpuFailed
+            || !isGoodFrame(path.join(chunk.outDir, name), chunk.width * modelScale, chunk.height * modelScale));
+        for (const name of todo) fs.rmSync(path.join(bad.includes(name) ? chunk.outDir : chunk.inDir, name), { force: true });
+        if (bad.length === 0) return;
+
+        todo = bad;
+        if (gpuFailed || code !== 0) state.level++; // probably out of memory
+        reason = upscaler.startError?.message || (upscaler.output.match(/^.*failed.*$/m) || [])[0] || lastLine(upscaler.output) || `exit code ${code}`;
+        console.warn(`[AI] ${bad.length} frame(s) failed, attempt ${attempt} of ${ATTEMPTS}: ${reason}`);
+    }
+    throw new Error(`Real-ESRGAN failed on frame ${Number.parseInt(todo[0], 10)} after ${ATTEMPTS} attempts: ${reason}`);
+}
+
+// ─── Encode ─────────────────────────────────────────────────────────
+/** The first encoder that works at this size. Tested now, not hours into the job. */
+async function pickEncoder({ ffmpegPath, format, settings, gpuEncoders }, { width, height }) {
+    if (settings.vcodec !== 'libx264') return settings.vcodec;
+    for (const name of chooseEncoders(format, Math.max(width, height), gpuEncoders)) {
+        if (name === 'libx264' || await testEncoder(ffmpegPath, name, `${width}x${height}`)) return name;
+    }
+}
+
+function startWriter(job, options, source, encoder, { picture, frame }) {
+    const { ffmpegPath, format, settings, partPath } = options;
+    const filters = [
+        `scale=${picture.width}:${picture.height}:flags=lanczos+accurate_rnd:out_color_matrix=bt709:out_range=tv`,
+        'format=yuv420p', 'setsar=1',
+        `pad=${frame.width}:${frame.height}:(ow-iw)/2:(oh-ih)/2`,
+        'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709',
     ];
+    const audio = source.hasAudio ? [
+        '-map', '1:a:0', '-c:a', settings.acodec, ...(format === '3gp' ? [] : ['-b:a', settings.audioBitrate]),
+        '-af', soundFilter(source),
+    ] : [];
+    const writer = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-progress', 'pipe:1', ...clockArgs(source),
+        '-f', 'image2pipe', '-c:v', 'png', '-framerate', source.fps, '-i', 'pipe:0', ...source.dropOtherSound, ...sourceArgs(job),
+        '-map', '0:v:0', '-vf', filters.join(','), '-c:v', encoder, ...encoderOptions(encoder, format, settings),
+        ...audio, ...settings.extraArgs, partPath], { stdio: ['pipe', 'pipe', 'pipe'] });
 
-    job.stage = `Enhancing frames with AI on GPU (0/${totalFrames})...`;
-    job.progress = 10;
-
-    const proc = spawn(exePath, args, {
-      cwd: path.dirname(exePath),
-      stdio: ['pipe', 'pipe', 'pipe']
+    writer.written = 0; // frames FFmpeg says it encoded
+    writer.proc.stdout.on('data', (data) => {
+        for (const [, n] of String(data).matchAll(/^frame=\s*(\d+)/gm)) writer.written = Number(n);
     });
-
-    let stderrBuffer = '';
-
-    proc.stdout.on('data', (data) => {
-      updateProgressFromOutput(data.toString(), totalFrames, job);
+    writer.proc.stdin.on('error', () => {}); // reported by its exit code
+    writer.failed = writer.done.then((code) => {
+        throw new Error(`Encoding failed: ${writer.startError?.message || lastLine(writer.output) || `exit code ${code}`}`);
     });
-
-    proc.stderr.on('data', (data) => {
-      const text = data.toString();
-      stderrBuffer += text;
-      updateProgressFromOutput(text, totalFrames, job);
-    });
-
-    proc.on('close', (code) => {
-      const outputFrames = fs.existsSync(framesOutputDir)
-        ? fs.readdirSync(framesOutputDir).filter(f => f.endsWith('.jpg'))
-        : [];
-
-      if (code !== 0 && outputFrames.length < totalFrames * 0.85) {
-        reject(new Error(
-          `Real-ESRGAN failed (exit code ${code}). ` +
-          `Processed ${outputFrames.length}/${totalFrames} frames. ` +
-          `Error: ${stderrBuffer.slice(-500)}`
-        ));
-      } else {
-        resolve({ enhancedCount: outputFrames.length, totalFrames });
-      }
-    });
-
-    proc.on('error', (err) => {
-      reject(new Error(`Failed to spawn Real-ESRGAN: ${err.message}`));
-    });
-  });
+    writer.failed.catch(() => {});
+    return writer;
 }
 
-function updateProgressFromOutput(text, totalFrames, job) {
-  const percentMatch = text.match(/([\d.]+)%/);
-  if (percentMatch) {
-    const rawPct = parseFloat(percentMatch[1]);
-    const mappedProgress = Math.round(10 + (rawPct / 100) * 75);
-    job.progress = Math.min(mappedProgress, 85);
-  }
-
-  const frameMatch = text.match(/(\d+)\/(\d+)/);
-  if (frameMatch) {
-    const done = parseInt(frameMatch[1]);
-    const total = parseInt(frameMatch[2]);
-    job.stage = `Enhancing frames with AI on GPU (${done}/${total})...`;
-    const mappedProgress = Math.round(10 + (done / total) * 75);
-    job.progress = Math.min(mappedProgress, 85);
-  }
+/** Send a finished chunk to the encoder and delete its files. */
+async function writeChunk(writer, chunk) {
+    for (const name of chunk.names) {
+        const file = path.join(chunk.outDir, name);
+        const data = await fs.promises.readFile(file);
+        for (let i = 0; i < (chunk.repeats[name] || 1); i++) {
+            if (writer.proc.stdin.write(data)) continue;
+            await Promise.race([new Promise(resolve => writer.proc.stdin.once('drain', resolve)), writer.failed]);
+        }
+        await fs.promises.rm(file, { force: true });
+    }
+    removeFolder(chunk.dir);
 }
 
-// ─── Step 3: Rebuild video from enhanced frames & Mux Source Audio ──
-function rebuildVideo(framesDir, inputPath, outputPath, fps, formatSettings) {
-  return new Promise((resolve, reject) => {
-    const framePattern = path.join(framesDir, 'frame_%06d.jpg');
-
-    const frameFiles = fs.readdirSync(framesDir).filter(f => f.endsWith('.jpg'));
-    if (frameFiles.length === 0) {
-      return reject(new Error('No enhanced frames found for video reconstruction'));
+async function finishWriter(writer, total, encoder) {
+    writer.proc.stdin.end();
+    const code = await writer.done;
+    if (code !== 0) return writer.failed;
+    // MPEG only allows some frame rates, so FFmpeg may add or drop frames there
+    if (encoder !== 'mpeg2video' && writer.written < total) {
+        throw new Error(`The export is missing frames: ${writer.written} of ${total} were saved.`);
     }
-
-    // Input 0: Enhanced frames
-    // Input 1: Original video file (for audio muxing)
-    let cmd = ffmpeg()
-      .input(framePattern)
-      .inputFPS(fps)
-      .input(inputPath);
-
-    // Video encoding
-    if (formatSettings.vcodec) {
-      cmd = cmd.videoCodec(formatSettings.vcodec);
-    }
-
-    const outputOpts = [];
-
-    if (formatSettings.crf !== undefined) {
-      outputOpts.push('-crf', String(formatSettings.crf));
-    }
-
-    if (formatSettings.vcodec === 'libx264' || formatSettings.vcodec === 'libx265') {
-      outputOpts.push('-preset', formatSettings.preset || 'fast');
-    }
-
-    outputOpts.push('-pix_fmt', 'yuv420p');
-
-    if (formatSettings.extraArgs && formatSettings.extraArgs.length > 0) {
-      outputOpts.push(...formatSettings.extraArgs);
-    }
-
-    // Map video stream from frames (0:v:0) and audio stream from input file if exists (1:a:0?)
-    outputOpts.push('-map', '0:v:0', '-map', '1:a:0?', '-shortest');
-
-    if (formatSettings.acodec) {
-      cmd = cmd.audioCodec(formatSettings.acodec);
-    }
-    if (formatSettings.audioBitrate) {
-      cmd = cmd.audioBitrate(formatSettings.audioBitrate);
-    }
-
-    cmd.outputOptions(outputOpts);
-    cmd.output(outputPath);
-
-    cmd.on('end', () => resolve());
-    cmd.on('error', (err) => reject(new Error(`Video rebuild failed: ${err.message}`)));
-    cmd.run();
-  });
 }
 
-// ─── Main orchestrator: processVideoWithAI ──────────────────────────
+// ─── Chunks ─────────────────────────────────────────────────────────
+function removeFolder(dir) {
+    try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch (e) {
+        console.warn(`[AI] Could not remove ${dir}: ${e.message}`);
+    }
+}
+
+function chunkFrames(source, modelScale) {
+    const pixels = source.width * source.height * modelScale * modelScale;
+    return Math.min(MAX_CHUNK_FRAMES, Math.max(4, Math.floor(CHUNK_PIXELS / pixels)));
+}
+
+/** Save the next frames to disk. Returns null at the end of the video. */
+async function readChunk(frames, dir, firstFrame, count) {
+    const chunk = { dir, inDir: path.join(dir, 'in'), outDir: path.join(dir, 'out'), names: [], repeats: {}, total: 0 };
+    while (chunk.names.length < count) {
+        const { value, done } = await frames.next();
+        if (done) break;
+        const { png, repeat } = value;
+        if (chunk.names.length === 0) {
+            for (const d of [chunk.inDir, chunk.outDir]) fs.mkdirSync(d, { recursive: true });
+            chunk.width = png.readUInt32BE(16);
+            chunk.height = png.readUInt32BE(20);
+        }
+        const name = `${String(firstFrame + chunk.names.length).padStart(8, '0')}.png`;
+        await fs.promises.writeFile(path.join(chunk.inDir, name), png);
+        chunk.names.push(name);
+        if (repeat > 1) chunk.repeats[name] = repeat;
+        chunk.total += repeat;
+    }
+    return chunk.names.length > 0 ? chunk : null;
+}
+
+/** Real-ESRGAN prints no frame numbers, so count its files for the progress. */
+function watchProgress(job, state, total) {
+    const timer = setInterval(async () => {
+        const current = state.chunk ? await fs.promises.readdir(state.chunk.outDir).catch(() => []) : [];
+        const done = state.finished + (state.chunk ? Math.min(current.length, state.chunk.names.length) : 0);
+        if (done === 0 || state.stopped) return;
+        // Loading the model is slow, so measure from the first finished frame
+        state.first ??= { done, at: Date.now() };
+        if (done === state.first.done) return;
+        const perSecond = (done - state.first.done) / ((Date.now() - state.first.at) / 1000);
+        const all = Math.max(total, done);
+        job.stage = `Enhancing frames (${done}/${all})`;
+        job.progress = Math.min(99, Math.round(100 * done / all));
+        job.speed = `${perSecond.toFixed(perSecond < 10 ? 2 : 0)} fps`;
+        job.eta = Math.round((all - done) / perSecond);
+    }, 500);
+    return () => { state.stopped = true; clearInterval(timer); };
+}
+
+// ─── The whole job ──────────────────────────────────────────────────
+/**
+ * options: { ai, ffmpegPath, gpuEncoders, format, settings, resolution, scale (2 or 4),
+ *            model (a key of MODELS), deinterlace, denoise, partPath }
+ * Sets job.damaged to the damaged times of the source.
+ */
 async function processVideoWithAI(job, options) {
-  const {
-    inputPath,
-    outputPath,
-    format,
-    quality,
-    scale,
-    formatSettings
-  } = options;
+    const model = { ...MODELS[options.model], dir: options.ai.models[options.model] };
+    const dir = path.join(TEMP_DIR, job.id); // not the file name: two sources may share one
+    const session = { closed: false, processes: [] };
+    const damage = new DamageLog();
+    let stopWatching = () => {};
+    let next = null;
 
-  const jobId = path.basename(inputPath, path.extname(inputPath));
-  const { jobTempDir, framesInput, framesOutput } = ensureTempDirs(jobId);
+    try {
+        job.stage = 'Reading the video';
+        const source = await probeSource(job.inputPath);
+        source.steadyClock = await hasSteadyClock(job.inputPath, source);
+        source.dropOtherSound = source.hasAudio ? await dropOtherSound(job, options.ffmpegPath) : [];
+        const size = outputSize(source, options.scale, options.resolution);
+        const encoder = await pickEncoder(options, size.frame);
+        control.throwIfCancelled(job);
+        job.encoder = LABELS[encoder];
 
-  const aiCheck = await checkAIAvailability();
-  if (!aiCheck.available) {
-    throw new Error(`AI upscaler not available: ${aiCheck.reason || 'Executable not found'}`);
-  }
+        const writer = startWriter(job, options, source, encoder, size);
+        session.processes.push(writer);
 
-  try {
-    // ── Step 1: Extract frames ──
-    job.stage = 'Extracting frames from video...';
-    job.progress = 2;
-    console.log(`[AI] Extracting frames from: ${inputPath}`);
+        const perChunk = chunkFrames(source, model.modelScale(options.scale));
+        const frames = readFrames(job, options, source, damage, session);
+        const read = (index) => {
+            const chunk = readChunk(frames, path.join(dir, `${index}`), index * perChunk + 1, perChunk);
+            chunk.catch(() => {}); // handled when awaited below
+            return chunk;
+        };
 
-    const frameInfo = await extractFrames(inputPath, framesInput, null);
-    console.log(`[AI] Extracted ${frameInfo.frameCount} frames at ${frameInfo.fps.toFixed(2)} FPS`);
+        // While the GPU works on one chunk, the next is read and the previous is encoded
+        const state = { finished: 0, chunk: null, level: 0 };
+        stopWatching = watchProgress(job, state, source.frames);
+        next = read(0);
+        let writing = Promise.resolve();
+        for (let index = 1; ; index++) {
+            const chunk = await next;
+            control.throwIfCancelled(job);
+            if (!chunk) break;
+            next = read(index);
+            state.chunk = chunk;
+            await upscaleChunk(job, options.ai, model, options.scale, chunk, state);
+            state.chunk = null;
+            state.finished += chunk.total;
+            await writing;
+            writing = writeChunk(writer, chunk);
+            writing.catch(() => {}); // handled by the next await
+        }
 
-    job.stage = `Extracted ${frameInfo.frameCount} frames`;
-    job.progress = 10;
-
-    // ── Step 2: AI enhancement ──
-    const gpuInfo = detectedGpu || { id: 0, name: 'Default GPU' };
-    job.stage = `Enhancing frames with AI on ${gpuInfo.name} (0/${frameInfo.frameCount})...`;
-    console.log(`[AI] Starting Real-ESRGAN on GPU ${gpuInfo.id} (${gpuInfo.name}), Scale: ${scale}, ${frameInfo.frameCount} frames...`);
-
-    const enhanceResult = await enhanceFrames(
-      aiCheck.path,
-      framesInput,
-      framesOutput,
-      scale,
-      job,
-      gpuInfo.id
-    );
-    console.log(`[AI] Enhanced ${enhanceResult.enhancedCount}/${enhanceResult.totalFrames} frames`);
-
-    job.stage = 'Rebuilding video & muxing audio...';
-    job.progress = 88;
-
-    // ── Step 3: Rebuild video ──
-    console.log(`[AI] Rebuilding video: ${outputPath}`);
-    await rebuildVideo(framesOutput, inputPath, outputPath, frameInfo.fps, formatSettings);
-
-    job.stage = 'Finalizing...';
-    job.progress = 98;
-
-    console.log(`[AI] ✅ AI upscale complete: ${outputPath}`);
-
-  } finally {
-    console.log(`[AI] Cleaning up temp files for job ${jobId}`);
-    cleanupTemp(jobId);
-  }
+        stopWatching();
+        job.stage = 'Finishing the video';
+        job.speed = job.eta = null;
+        await writing;
+        await finishWriter(writer, state.finished, encoder);
+        job.damaged = damage.ranges;
+    } catch (err) {
+        throw job.cancelRequested ? new control.CancelledError() : err;
+    } finally {
+        stopWatching();
+        session.closed = true;
+        await Promise.all(session.processes.map(stop));
+        await next?.catch(() => {}); // it may still be saving a frame
+        removeFolder(dir);
+    }
 }
 
-// ─── Initialize GPU detection on module load ─────────────────────────
-(async () => {
-  let exePath = null;
-  for (const dir of getCandidateToolsDirs()) {
-    exePath = findExe(dir);
-    if (exePath) break;
-  }
-  if (exePath) {
-    detectedGpu = await detectBestGpu(exePath);
-  }
-})();
+// ─── Time estimate ──────────────────────────────────────────────────
+const SAMPLE_FRAMES = 48;
 
-// ─── Exports ────────────────────────────────────────────────────────
+/** Seconds until the first frame, and per frame after that. times: when each frame was done. */
+function measureSpeed(times) {
+    const first = times[0];
+    if (times.length < 4) return { first, perFrame: times.at(-1) / times.length };
+    // Frames finish in pairs or bursts, so compare the averages of an early and a late group
+    const even = times.slice(0, times.length - times.length % 2);
+    const group = 2 * Math.floor(even.length / 4);
+    const average = (list) => list.reduce((sum, t) => sum + t, 0) / list.length;
+    return { first, perFrame: (average(even.slice(-group)) - average(even.slice(0, group))) / (even.length - group) };
+}
+
+/** Upscale a few frames for real and work out how long the whole video takes. */
+async function estimateTime(target, options) {
+    const job = Object.assign(options.task || {}, { inputPath: target.inputPath, inputExt: target.inputExt });
+    const model = { ...MODELS[options.model], dir: options.ai.models[options.model] };
+    const dir = path.join(TEMP_DIR, `estimate_${target.id}`);
+    try {
+        const source = await probeSource(job.inputPath);
+        const seek = Math.floor(source.duration / 3); // the start is often black
+        const reader = startReader(job, options.ffmpegPath, source, options, new DamageLog(), { seek, frames: SAMPLE_FRAMES });
+        const frames = (async function* () {
+            for await (const png of readPngs(reader.proc.stdout)) yield { png, repeat: 1 };
+        })();
+        const sample = await readChunk(frames, dir, 1, SAMPLE_FRAMES).finally(() => stop(reader));
+        if (!sample) throw new Error('No frames could be read from this video.');
+
+        const started = Date.now();
+        const upscaler = startUpscaler(job, options.ai, model, options.scale, 0, sample);
+        const times = () => fs.readdirSync(sample.outDir).map(name => fs.statSync(path.join(sample.outDir, name)).mtimeMs).sort((a, b) => a - b);
+        // Slow models: a few frames are enough
+        const timer = setInterval(() => {
+            if (Date.now() - started > limits.sampleMs && times().length >= 6) upscaler.kill();
+        }, 500);
+        await upscaler.done;
+        clearInterval(timer);
+
+        const done = times();
+        if (done.length === 0) throw new Error(`Real-ESRGAN could not upscale a test frame: ${lastLine(upscaler.output)}`);
+        const { first, perFrame } = measureSpeed(done.map(time => (time - started) / 1000));
+        const chunks = Math.ceil(source.frames / chunkFrames(source, model.modelScale(options.scale)));
+        const seconds = Math.round(source.frames * perFrame + chunks * Math.max(0, first - perFrame));
+        return { seconds, frames: source.frames, secondsPerFrame: Number(perFrame.toFixed(3)) };
+    } finally {
+        removeFolder(dir);
+    }
+}
+
+// ─── One frame, to compare before and after ─────────────────────────
+/** Save a PNG as a JPEG of the given size. */
+async function toJpeg(job, ffmpegPath, input, output, { width, height }) {
+    const convert = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostdin', '-i', input,
+        '-vf', `scale=${width}:${height}:flags=lanczos+accurate_rnd,setsar=1`, '-pix_fmt', 'yuvj444p', '-q:v', '2', output],
+    { stdio: ['ignore', 'ignore', 'pipe'] });
+    if (await convert.done !== 0) throw new Error(`Could not save the picture: ${lastLine(convert.output)}`);
+    return fs.promises.readFile(output);
+}
+
+/**
+ * The frame at options.at, before and after, made like an export makes it.
+ * task is cancelled like a job. options: { ai, ffmpegPath, model, scale, resolution, deinterlace, denoise, at }
+ * Returns JPEGs: { before, after, from: { width, height }, to: { width, height } }
+ */
+async function upscaleFrame(task, target, options, onProgress = () => {}) {
+    const job = Object.assign(task, { inputPath: target.inputPath, inputExt: target.inputExt });
+    const model = { ...MODELS[options.model], dir: options.ai.models[options.model] };
+    const dir = path.join(TEMP_DIR, `compare_${target.id}`);
+    const readFrame = async (source, filters, name) => {
+        const reader = startReader(job, options.ffmpegPath, source, filters, new DamageLog(), { seek: options.at, frames: 1 });
+        const frames = (async function* () {
+            for await (const png of readPngs(reader.proc.stdout)) yield { png, repeat: 1 };
+        })();
+        const chunk = await readChunk(frames, path.join(dir, name), 1, 1).finally(() => stop(reader));
+        control.throwIfCancelled(job);
+        if (!chunk) throw new Error('There is no readable picture at this position.');
+        return chunk;
+    };
+    const fileOf = (chunk, folder) => path.join(chunk[folder], chunk.names[0]);
+
+    try {
+        const source = await probeSource(job.inputPath);
+        const from = outputSize(source, 1, 'source').picture;
+        const to = outputSize(source, options.scale, options.resolution).picture;
+        const original = await readFrame(source, {}, 'original');
+        const before = await toJpeg(job, options.ffmpegPath, fileOf(original, 'inDir'), path.join(dir, 'before.jpg'), from);
+
+        const chunk = await readFrame(source, options, 'cleaned');
+        await upscaleChunk(job, options.ai, model, options.scale, chunk, {
+            level: 0,
+            onOutput: (data) => {
+                const percent = String(data).match(/([\d.]+)%/);
+                if (percent) onProgress(Math.round(Number(percent[1])));
+            },
+        });
+        const after = await toJpeg(job, options.ffmpegPath, fileOf(chunk, 'outDir'), path.join(dir, 'after.jpg'), to);
+        return { before, after, from: { width: source.width, height: source.height }, to };
+    } finally {
+        removeFolder(dir);
+    }
+}
+
 module.exports = {
-  checkAIAvailability,
-  extractFrames,
-  enhanceFrames,
-  rebuildVideo,
-  processVideoWithAI,
-  cleanupTemp,
-  TEMP_DIR
+    checkAIAvailability, findUpscaler, processVideoWithAI, estimateTime, upscaleFrame,
+    sourceArgs, clockArgs, skipWrongTimes, hasSteadyClock, clockFix, toNumber,
+    parseGpus, gpuRank, pickFrameRate, describeSource, outputSize, upscalerSettings, measureSpeed, MODELS, limits, TEMP_DIR,
 };

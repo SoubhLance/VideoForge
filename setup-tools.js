@@ -1,162 +1,128 @@
 /**
- * setup-tools.js — Downloads and installs Real-ESRGAN portable CLI
- * 
+ * setup-tools.js - Downloads Real-ESRGAN with its models, and FFmpeg on Windows, into ./tools
+ *
  * Usage: node setup-tools.js
- * 
- * Downloads realesrgan-ncnn-vulkan from GitHub releases,
- * extracts to ./tools/, and verifies the executable.
+ *
+ * Safe to run again: it only gets what is missing. FFmpeg is replaced if it is
+ * another version, so every build has the version that was tested.
  */
-
+const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
+const { Readable } = require('stream');
+const { pipeline } = require('stream/promises');
+const { EXE_NAME, DOWNLOADS, FFMPEG, isFilled, missingModels } = require('./ai-tools');
 
 const TOOLS_DIR = path.join(__dirname, 'tools');
-const RELEASE_URL = 'https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan/releases/download/v0.2.0/realesrgan-ncnn-vulkan-v0.2.0-windows.zip';
-const ZIP_PATH = path.join(TOOLS_DIR, 'realesrgan.zip');
-const EXE_NAME = 'realesrgan-ncnn-vulkan.exe';
 
-function log(msg) {
-  console.log(`  ${msg}`);
+function missingFiles(toolsDir) {
+    const exe = isFilled(path.join(toolsDir, EXE_NAME)) ? [] : [EXE_NAME];
+    return [...exe, ...missingModels(toolsDir)];
 }
 
-function downloadFile(url, dest) {
-  return new Promise((resolve, reject) => {
-    log('Using PowerShell to download (handles redirects automatically)...');
+const missingFFmpeg = (toolsDir) => Object.keys(FFMPEG.files).filter(name => !isFilled(path.join(toolsDir, name)));
+
+/** Like "9.0.2-essentials_build-www.gyan.dev", or an empty text. */
+function ffmpegVersion(toolsDir) {
     try {
-      execSync(
-        `powershell -Command "Invoke-WebRequest -Uri '${url}' -OutFile '${dest}' -UseBasicParsing"`,
-        { stdio: 'inherit', timeout: 300000 } // 5 min timeout
-      );
-      resolve();
-    } catch (err) {
-      reject(new Error(`Download failed: ${err.message}`));
+        return execFileSync(path.join(toolsDir, 'ffmpeg.exe'), ['-version'], { encoding: 'utf8' }).match(/^ffmpeg version (\S+)/)[1];
+    } catch (e) {
+        return '';
     }
-  });
+}
+
+async function download({ url, size, sha256 }, file) {
+    console.log(`Downloading ${Math.round(size / 1e6)} MB from ${url}`);
+    const res = await fetch(url, { signal: AbortSignal.timeout(10 * 60 * 1000) });
+    if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
+    await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(file));
+    const actual = fs.statSync(file).size;
+    if (actual !== size) throw new Error(`Download is damaged: ${actual} bytes instead of ${size}`);
+    if (!sha256) return;
+    const hash = crypto.createHash('sha256');
+    await pipeline(fs.createReadStream(file), hash);
+    if (hash.digest('hex') !== sha256) throw new Error('Download is damaged or was changed: wrong SHA-256');
+}
+
+function extract(zip, dir) {
+    if (process.platform === 'linux') return execFileSync('unzip', ['-q', zip, '-d', dir]);
+    // Windows and macOS include a tar that reads zip files
+    const tar = process.platform === 'win32' ? path.join(process.env.SystemRoot, 'System32', 'tar.exe') : 'tar';
+    execFileSync(tar, ['-xf', zip, '-C', dir]);
+}
+
+/** Download and unpack a zip, call use(folder), and remove both again. */
+async function withDownload(source, use) {
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'videoforge-setup-'));
+    try {
+        const zip = path.join(work, 'download.zip');
+        const files = path.join(work, 'files');
+        fs.mkdirSync(files);
+        await download(source, zip);
+        extract(zip, files);
+        use(files);
+    } finally {
+        fs.rmSync(work, { recursive: true, force: true });
+    }
+}
+
+/** Real-ESRGAN. Returns true if files were installed, false if nothing was missing. */
+async function install(toolsDir, source) {
+    if (missingFiles(toolsDir).length === 0) return false;
+
+    await withDownload(source, (files) => {
+        const missing = missingFiles(files);
+        if (missing.length > 0) throw new Error(`The download is incomplete. Missing: ${missing.join(', ')}`);
+
+        // Only what the app needs, not the sample images and video
+        fs.mkdirSync(toolsDir, { recursive: true });
+        for (const name of fs.readdirSync(files)) {
+            if (name === EXE_NAME || name === 'models' || name.endsWith('.dll')) {
+                fs.cpSync(path.join(files, name), path.join(toolsDir, name), { recursive: true });
+            }
+        }
+        fs.chmodSync(path.join(toolsDir, EXE_NAME), 0o755);
+    });
+
+    const missing = missingFiles(toolsDir);
+    if (missing.length > 0) throw new Error(`Install failed. Missing: ${missing.join(', ')}`);
+    return true;
+}
+
+/** FFmpeg and FFprobe with their license. Returns true if files were installed. */
+async function installFFmpeg(toolsDir, source = FFMPEG) {
+    if (missingFFmpeg(toolsDir).length === 0 && ffmpegVersion(toolsDir).startsWith(FFMPEG.version)) return false;
+
+    await withDownload(source, (files) => {
+        fs.mkdirSync(toolsDir, { recursive: true });
+        const [folder] = fs.readdirSync(files);
+        const from = ([, file]) => path.join(files, folder, file);
+        const wanted = Object.entries(FFMPEG.files);
+        const missing = wanted.filter(file => !isFilled(from(file)));
+        if (missing.length > 0) throw new Error(`The download is incomplete. Missing: ${missing.map(([name]) => name).join(', ')}`);
+        for (const file of wanted) fs.copyFileSync(from(file), path.join(toolsDir, file[0]));
+    });
+    return true;
 }
 
 async function main() {
-  console.log('\n🔧 VideoForge — Tool Setup\n');
-  console.log('━'.repeat(50));
+    const source = DOWNLOADS[process.platform];
+    if (!source) throw new Error(`Real-ESRGAN is not available for ${process.platform}`);
+    const say = (name, installed) => console.log(`${name}: ${installed ? 'installed' : 'already there'}`);
 
-  if (process.platform !== 'win32') {
-    console.log('ℹ️  Automated downloader currently defaults to Windows portable Real-ESRGAN binary.');
-    console.log('   For Linux or macOS, please download the platform binary from:');
-    console.log('   https://github.com/xinntao/Real-ESRGAN/releases');
-    console.error(`   Place the executable into: ${TOOLS_DIR}\n`);
-    process.exit(0);
-  }
-
-  // Create tools directory
-  if (!fs.existsSync(TOOLS_DIR)) {
-    fs.mkdirSync(TOOLS_DIR, { recursive: true });
-    log('📁 Created tools/ directory');
-  }
-
-  // Check if already installed
-  const exePath = findExe();
-  if (exePath) {
-    log(`✅ Real-ESRGAN already installed at: ${exePath}`);
-    verifyExe(exePath);
-    return;
-  }
-
-  // Download
-  log('⬇ Downloading Real-ESRGAN ncnn-vulkan (Windows portable)...');
-  log(`  Source: ${RELEASE_URL}`);
-  console.log('');
-
-  try {
-    await downloadFile(RELEASE_URL, ZIP_PATH);
-    log('✅ Download complete');
-  } catch (err) {
-    console.error(`\n❌ Download failed: ${err.message}`);
-    console.error('   Please download manually from:');
-    console.error('   https://github.com/xinntao/Real-ESRGAN/releases');
-    console.error(`   Extract to: ${TOOLS_DIR}`);
-    process.exit(1);
-  }
-
-  // Extract using PowerShell
-  log('📦 Extracting archive...');
-  try {
-    execSync(
-      `powershell -Command "Expand-Archive -Path '${ZIP_PATH}' -DestinationPath '${TOOLS_DIR}' -Force"`,
-      { stdio: 'pipe' }
-    );
-    log('✅ Extraction complete');
-  } catch (err) {
-    console.error(`❌ Extraction failed: ${err.message}`);
-    process.exit(1);
-  }
-
-  // Clean up zip
-  try {
-    fs.unlinkSync(ZIP_PATH);
-    log('🗑 Cleaned up zip file');
-  } catch (e) { /* ignore */ }
-
-  // Find and verify exe
-  const installedExe = findExe();
-  if (installedExe) {
-    log(`✅ Installed at: ${installedExe}`);
-    verifyExe(installedExe);
-  } else {
-    console.error('❌ Could not find realesrgan-ncnn-vulkan.exe after extraction');
-    console.error(`   Check contents of: ${TOOLS_DIR}`);
-    process.exit(1);
-  }
+    console.log(`Checking the tools in ${TOOLS_DIR}`);
+    say('Real-ESRGAN', await install(TOOLS_DIR, source));
+    if (process.platform === 'win32') say(`FFmpeg ${FFMPEG.version}`, await installFFmpeg(TOOLS_DIR));
+    else console.log('FFmpeg: install version 8 or newer yourself, for example with your package manager');
 }
 
-function findExe() {
-  // Search in tools/ and its subdirectories
-  function searchDir(dir) {
-    if (!fs.existsSync(dir)) return null;
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isFile() && entry.name === EXE_NAME) {
-        return fullPath;
-      }
-      if (entry.isDirectory()) {
-        const found = searchDir(fullPath);
-        if (found) return found;
-      }
-    }
-    return null;
-  }
-  return searchDir(TOOLS_DIR);
+if (require.main === module) {
+    main().catch(err => {
+        console.error(`Setup failed: ${err.message}`);
+        process.exit(1);
+    });
 }
 
-function verifyExe(exePath) {
-  log('🔍 Verifying installation...');
-  try {
-    const output = execSync(`"${exePath}" -h`, {
-      stdio: 'pipe',
-      timeout: 10000
-    }).toString();
-    
-    if (output.includes('upscale') || output.includes('ESRGAN') || output.includes('scale')) {
-      log('✅ Real-ESRGAN CLI is working!');
-    } else {
-      log('✅ Executable runs (output verification inconclusive)');
-    }
-  } catch (err) {
-    // realesrgan-ncnn-vulkan exits with non-zero for -h, but still prints help
-    const stderr = err.stderr ? err.stderr.toString() : '';
-    const stdout = err.stdout ? err.stdout.toString() : '';
-    if (stderr.includes('Usage') || stdout.includes('Usage') || stderr.includes('scale') || stdout.includes('scale')) {
-      log('✅ Real-ESRGAN CLI is working!');
-    } else {
-      log('⚠️  Could not fully verify executable (may still work)');
-    }
-  }
-
-  console.log('\n━'.repeat(50));
-  console.log('🎬 Setup complete! You can now run: npm start\n');
-}
-
-main().catch(err => {
-  console.error('Fatal error:', err);
-  process.exit(1);
-});
+module.exports = { install, installFFmpeg, missingFiles, missingFFmpeg };

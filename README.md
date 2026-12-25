@@ -4,9 +4,9 @@
 
 Developed by **[Soubhik Sadhu](https://github.com/SoubhLance)**
 
-![Version](https://img.shields.io/badge/version-1.0.0-orange)
-![Node.js](https://img.shields.io/badge/Node.js-18%2B-339933?logo=node.js&logoColor=white)
-![FFmpeg](https://img.shields.io/badge/FFmpeg-required-007808?logo=ffmpeg&logoColor=white)
+![Version](https://img.shields.io/badge/version-2.0.0-orange)
+![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?logo=node.js&logoColor=white)
+![FFmpeg](https://img.shields.io/badge/FFmpeg-9.0-007808?logo=ffmpeg&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)
 
@@ -24,26 +24,28 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 
 ## Screenshots
 
-**Workstation UI** — dark-themed desktop layout with format selection, encoder profile, deinterlacing, and neural upscaling controls in the inspector panel:
+**Editor** — preview, timeline and queue, with the export settings on the right:
 
-<img width="1919" height="953" alt="image" src="https://github.com/user-attachments/assets/beb76d4f-30fd-4996-8301-af9e7cdfd5d4" />
+![The VideoForge editor with an old video, its timeline and the export settings](docs/editor.png)
 
-
-**Launch splash screen:**
 
 ---
 
 ## Features
 
 - **Format Conversion** — MP4, AVI, MKV, MOV, WebM, FLV, 3GP, MPEG, GIF, and audio extraction (MP3, WAV, AAC, FLAC), including legacy DAT (VCD) and VOB (DVD) sources
-- **AI Upscaling** — Neural super-resolution via Real-ESRGAN (2×, 4×, AI Enhance)
-- **Enhancement Filters** — FFmpeg-powered noise reduction (`nlmeans`) and edge sharpening (`unsharp`)
+- **AI Upscaling** — Neural super-resolution via Real-ESRGAN (2×, 4×, with three models)
+- **Enhancement Filters** — FFmpeg-powered noise reduction (`hqdn3d`) and edge sharpening (`unsharp`)
 - **Deinterlacing** — YADIF filter for fixing interlacing artifacts on old DAT/VOB/VHS-sourced video
-- **Automatic Fallback** — High-quality Lanczos upscaling + sharpening when a Vulkan-compatible GPU isn't available
-- **Live Preview** — Built-in player with timeline scrubbing and timecode display
+- **Honest AI Status** — AI options are disabled when Real-ESRGAN or a compatible GPU is missing, never replaced by a plain resize
+- **Damaged Sources** — Exports go on past damaged frames and keep picture and sound in sync. AI exports also list the damaged times
+- **Full-length Preview** — Every file plays from the timeline. Old formats are converted while you watch, never as a whole file first
+- **Upscale Preview** — Compare one frame before and after AI upscaling, before a long export
 - **Native-style File Browser** — Pick output directories without leaving the app
-- **Encode Queue** — FIFO job queue with real-time progress via Server-Sent Events
+- **Encode Queue** — FIFO job queue with live progress, speed and time left
 - **One-click Presets** — Web (720p), High Quality (1080p), 4K Master, GIF, Archive, and Audio-only
+- **Notifications** — Windows tells you when an export ends while you use another program
+- **Works Offline** — FFmpeg, the AI models, the font and all images are part of the installed app
 - **Keyboard Shortcuts** — `Ctrl+O` Import, `Ctrl+E` Export, `Ctrl+N` Clear workspace
 - **Metadata Probe** — FFprobe integration for codec, resolution, FPS, and bitrate inspection
 
@@ -64,7 +66,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 | Display | 1280×720 |
 | Internet | Not required |
 
-> **⚠️ AI Upscaling on CPU-only systems:** VideoForge runs fine without a dedicated GPU for standard conversion, trimming, format conversion, and audio extraction. Real-ESRGAN AI upscaling will fall back to CPU processing, which is significantly slower — expect long encode times on larger files or high upscale factors.
+> **⚠️ AI Upscaling on CPU-only systems:** VideoForge runs fine without a dedicated GPU for format conversion and audio extraction. Real-ESRGAN AI upscaling needs a Vulkan-compatible GPU and is disabled without one.
 
 ### 🚀 Recommended
 
@@ -87,16 +89,42 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 | **Recommended** | NVIDIA GTX 1660 or better, 6–8 GB VRAM |
 | **Verified working** | NVIDIA GeForce RTX 4060 Laptop GPU |
 
-Real-ESRGAN NCNN Vulkan requires a Vulkan-compatible GPU. Without one, VideoForge automatically falls back to FFmpeg's Lanczos upscaling on CPU — functional, but considerably slower and lower quality than the AI path.
+Real-ESRGAN NCNN Vulkan requires a Vulkan-compatible GPU. Without one, the AI options are disabled. Normal exports, Denoise and Sharpen still work.
+
+---
+
+## Install on Windows
+
+1. Download `VideoForge Setup 2.0.0.exe` from the [releases page](https://github.com/SoubhLance/VideoForge/releases).
+2. Optional: check the file. Run this in PowerShell in the download folder, and compare the result with the SHA-256 given with the download:
+
+   ```powershell
+   Get-FileHash "VideoForge Setup 2.0.0.exe"
+   ```
+3. Start the installer, choose a folder and finish. FFmpeg and the AI models are included, so nothing else is needed.
+4. Open **VideoForge** from the Start menu or the desktop. The first start can take up to a minute, because Windows checks new programs.
+
+To remove it, use **Settings > Apps > Installed apps**. Your exported videos stay in `Videos\VideoForge`. Do not install the app into that folder.
+
+**Updating from 1.0:** install the new version over the old one. Version 1.0 kept its exports in an `outputs` folder inside its install folder. The installer moves them to `Videos\VideoForge` before it removes the old version, and never overwrites a file: a second `clip.mp4` becomes `clip_1.mp4`. If a video cannot be moved, the installer stops and the old version stays. Update soon: while it runs, version 1.0 deletes files in `outputs` that are older than one hour.
+
+### If Windows blocks VideoForge
+
+**The app is not code signed yet.** Windows does not know who made it, so SmartScreen can show "Windows protected your PC" with an unknown publisher. Only continue if you downloaded it from the releases page above and the SHA-256 matches.
+
+**Smart App Control** in Windows 11 may block the installer, the app, or only a part of it, such as the FFmpeg that converts and plays videos. Then the app opens, but says "Windows may have blocked part of VideoForge". There is no "run anyway" for this. Please leave the protection on and wait for a signed version, or use VideoForge on another PC.
 
 ---
 
 ## Prerequisites
 
+These are only needed to run VideoForge from the source code.
+
+
 | Tool | Required | Notes |
 |---|---|---|
-| **Node.js** | Yes — v18+ | [nodejs.org](https://nodejs.org/) |
-| **FFmpeg** | Yes | Must be available on your system `PATH`. [ffmpeg.org](https://ffmpeg.org/download.html) |
+| **Node.js** | Yes — v22+ | [nodejs.org](https://nodejs.org/) |
+| **FFmpeg** | Yes, 8 or newer | On Windows, `node setup-tools.js` installs it into `tools/`. Elsewhere it must be on your `PATH` |
 | **Real-ESRGAN** | Optional | Enables AI upscaling. Installed via `node setup-tools.js` (Windows portable binary) |
 
 ---
@@ -111,7 +139,7 @@ cd VideoForge
 # 2. Install dependencies
 npm install
 
-# 3. (Optional) Install AI upscaling tools — Windows
+# 3. Get FFmpeg (Windows) and the AI upscaling tools
 node setup-tools.js
 
 # 4. Start the server
@@ -120,7 +148,9 @@ npm run dev
 
 Open **http://localhost:3000** in your browser.
 
-> A packaged Windows installer (Electron + NSIS) is planned — see [Roadmap](#roadmap).
+To run the desktop app instead, use `npm run electron`. To build the Windows installer, use `npm run dist:installer`. It ends up in `dist/`. GitHub also builds it, installs it and tests it on every push to `v1.1-upgrade`, and attaches it to the run.
+
+**Windows is supported. The macOS version is untested**, and its build only starts by hand.
 
 ---
 
@@ -129,16 +159,35 @@ Open **http://localhost:3000** in your browser.
 ```
 VideoForge/
 ├── server.js              # Express server — API routes, FFmpeg pipeline, job queue
-├── ai-upscaler.js         # Real-ESRGAN integration — frame extraction & reassembly
-├── setup-tools.js         # Auto-installer for the Real-ESRGAN portable binary
+├── ai-upscaler.js         # Real-ESRGAN integration — GPU check, chunked upscaling, time estimate
+├── paths.js               # Where exports, uploads and temp files are stored
+├── storage.js             # Safe cleanup and export naming
+├── settings.js            # The saved export folder and default encoder
+├── recent.js              # Recent files of the desktop app
+├── about.js               # Licenses and system info for the About popup
+├── job-control.js         # Tracks and stops running processes
+├── encoders.js            # NVENC test and encoder choice
+├── preview.js             # Direct playback, on-demand conversion and timeline pictures
+├── ai-tools.js            # Real-ESRGAN and FFmpeg downloads and file lists
+├── security.js            # Request checks and content policy
+├── preload.js             # Desktop bridge: import in place, folder dialog, history file
+├── setup-tools.js         # Downloads Real-ESRGAN and FFmpeg into tools/
 ├── package.json
 ├── public/
 │   ├── index.html         # Main UI — desktop shell layout
-│   ├── app.js             # Frontend logic — upload, preview, convert, folder browser
-│   └── styles.css         # Dark theme, modals, animations
-├── tools/                 # Real-ESRGAN binary + models (auto-installed)
-├── uploads/                # Temporary uploaded files (auto-cleaned)
-├── outputs/                # Default converted file output
+│   ├── app.js             # Import, export settings, queue, menus
+│   ├── styles.css         # Colors and layout
+│   ├── player.js          # Playback, timeline and before/after
+│   ├── ui.js              # Menus, dialogs and messages
+│   ├── fonts/             # Hanken Grotesk and its license
+│   └── splash/            # Startup screen of the desktop app
+├── build/                 # App icon, and the installer step that saves the exports of version 1.0
+├── docs/                  # Pictures for this page
+├── models/                # The Recommended AI model and the Real-ESRGAN licenses
+├── licenses/              # License and source notice of the bundled FFmpeg
+├── tools/                 # FFmpeg, Real-ESRGAN and its models (auto-installed)
+├── uploads/                # Copies of imported files in browser mode (auto-cleaned)
+├── outputs/                # Exports in browser mode (never auto-cleaned)
 └── temp/                    # AI pipeline temporary frames
 ```
 
@@ -150,9 +199,9 @@ VideoForge/
 
 | Variable | Default | Description |
 |---|---|---|
-| `PORT` | `3000` | Server port |
+| `PORT` | `3000` | Server port. The desktop app uses a free port if it is taken |
 
-**Output directory** — click **Choose…** in Export Settings to pick any writable directory. The server validates write permissions before accepting.
+**Output directory** — the desktop app saves to `Videos/VideoForge` and browser mode saves to `outputs/`. Existing files are never overwritten. To change it, click **Change** next to Save to and pick any writable directory. The choice is saved. The server validates write permissions before accepting.
 
 **Quality presets**
 
@@ -168,16 +217,32 @@ VideoForge/
 
 VideoForge integrates **Real-ESRGAN NCNN Vulkan** for GPU-accelerated upscaling:
 
-1. Run `node setup-tools.js` to download the portable binary and models
-2. Enable **Neural Super-Resolution** in Export Settings
+1. Run `node setup-tools.js` to download the portable binary and its models. The Recommended model is already in `models/`
+2. In the export settings, set **AI upscale** to 2× or 4×
 3. Choose a mode:
    - **2× Scale** — Real-ESRGAN, double resolution
    - **4× Scale** — Real-ESRGAN, quadruple resolution
-   - **AI Enhance** — 4× scale with enhanced detail recovery
-   - **Denoise** — `nlmeans` noise reduction
+   - **AI Model** — Recommended, Animation or Best quality (see below)
+   - **Light denoise** — optional, runs before the AI
+   - VideoForge times a few frames first and asks before exports over 30 minutes, with a faster model as another choice
+   - **Denoise** — `hqdn3d` noise reduction
    - **Sharpen** — `unsharp` mask filter
 
-Requires a Vulkan-compatible GPU. If Real-ESRGAN is unavailable, VideoForge falls back to FFmpeg's Lanczos upscaling automatically.
+Requires a Vulkan-compatible GPU. If Real-ESRGAN or the GPU is missing, the AI options are disabled. A model whose files are missing cannot be chosen.
+
+**Models and measured speed**
+
+| Model in the app | Real-ESRGAN model | 352×288 | 854×480 | 1280×720 | 1920×1080 | GPU memory |
+|---|---|---|---|---|---|---|
+| **Recommended** (default) | `realesr-general-x4v3` | 25 fps | 10 fps | 2.9 fps | 1.8 fps | about 0.7 GB |
+| **Animation** | `realesr-animevideov3` | 70 fps | 17 fps | 7.4 fps | 3.5 fps | about 0.9 GB |
+| **Best quality – very slow** | `realesrgan-x4plus` | 2.0 fps | 0.6 fps | 0.26 fps | 0.11 fps | about 2.5 GB |
+
+These are source frames per second for 2× on an RTX 4060 Laptop GPU (8 GB) with 24 CPU threads and 16 GB of RAM. They cover the AI step only, in short tests with other programs open, so expect them to vary. A whole export is slower than the AI step alone: with Recommended, a damaged 5-minute 352×288 VCD video took 5 min 41 s (22 fps) from start to finished file.
+
+VideoForge uses the fastest tile and thread settings from these tests. It saves fewer frames at once when free RAM is low, and switches to smaller settings for the rest of the export if the GPU fails.
+
+**Damaged sources** — Old discs often have unreadable spots. The export goes on: FFmpeg repairs what it can, and where nothing can be read the last good frame is held, so the length and the sound stay in sync. AI exports list the damaged times when they are done. Normal exports keep the right length and stay in sync too, also when the disc has wrong time stamps.
 
 ---
 
@@ -185,15 +250,30 @@ Requires a Vulkan-compatible GPU. If Real-ESRGAN is unavailable, VideoForge fall
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `POST` | `/api/upload` | Upload a video file |
+| `POST` | `/api/upload` | Upload a copy (browser mode; the desktop app reads files in place) |
+| `GET` | `/api/preview/:id` | The video from `?from=seconds` on, converted while it is watched |
+| `GET` | `/api/frame/:id/:index` | One of 12 small pictures for the timeline |
+| `POST` | `/api/compare` | Upscale one frame. Replies with progress lines |
+| `GET` | `/api/compare/:id/:side` | The frame `before` or `after` |
+| `GET` | `/api/licenses` | License texts |
+| `GET` | `/api/system-info` | Version, GPU and FFmpeg, for bug reports |
 | `GET` | `/api/probe/:id` | Get video metadata (FFprobe) |
 | `GET` | `/api/stream/:id` | Stream uploaded video for preview |
 | `POST` | `/api/convert` | Start a conversion/upscaling job |
-| `GET` | `/api/progress/:id` | SSE stream for job progress |
+| `GET` | `/api/jobs` | Status, speed and ETA of every export |
+| `POST` | `/api/cancel/:id` | Cancel a queued or running export |
 | `GET` | `/api/download/:id` | Download the converted file |
 | `GET` | `/api/ai-status` | Check Real-ESRGAN availability |
+| `POST` | `/api/ai-check` | Look for the GPU and AI files again |
+| `POST` | `/api/ai-estimate` | Time a few frames and estimate an AI export |
+| `GET` | `/api/output-path` | Get the current output directory |
 | `POST` | `/api/set-output-path` | Set a custom output directory |
-| `GET` | `/api/browse-dirs` | Browse filesystem directories |
+| `GET`, `POST` | `/api/settings` | The default encoder |
+| `GET` | `/api/cache` | Size of the copies and temporary files |
+| `POST` | `/api/clear-cache` | Delete them. Exports always stay |
+| `GET` | `/api/browse-dirs` | Browse folders (browser mode only) |
+
+The server only accepts connections from this computer. In the desktop app, every request also needs a token that is created at each start.
 
 ---
 
@@ -222,18 +302,21 @@ DAT and VOB files (VCD/DVD) are auto-detected and decoded as raw video/audio str
 
 | Issue | Solution |
 |---|---|
-| `FFmpeg not found` | Install FFmpeg and add it to your system PATH |
+| `FFmpeg not found` | Run `node setup-tools.js` (Windows), or install FFmpeg 8 or newer and add it to your PATH |
 | `AI upscaler unavailable` | Run `node setup-tools.js`, or install Real-ESRGAN manually into `tools/` |
 | `Port already in use` | Run on a different port: `PORT=3001 npm run dev` |
 | `Lost connection to server` | Check the terminal for errors; the server recovers from most crashes automatically |
+| Windows blocks the installer or the app, or `npm run dist:installer` stops with `spawn UNKNOWN` | They are not code signed, and Smart App Control in Windows 11 can block unsigned programs. Leave the protection on. Wait for a signed version, or use another PC, see [If Windows blocks VideoForge](#if-windows-blocks-videoforge) |
+| The first start takes long | Windows checks new programs that are not code signed. The next starts are fast |
+| No notification when an export ends | Only the installed app shows them, not `npm run electron` or the portable app. Check that notifications are on in Windows |
 | `Conversion fails` | Check the encode queue error message; try a different format or quality preset |
 
 ---
 
 ## Roadmap
 
-- [x] Electron + NSIS packaged installer for Windows (`VideoForge Setup 1.0.0.exe`)
-- [ ] macOS Universal DMG packaging (Coming Soon — CI workflow setup ready)
+- [x] Electron + NSIS packaged installer for Windows (`VideoForge Setup 2.0.0.exe`)
+- [ ] macOS (untested, the build can be started by hand on GitHub)
 - [ ] Linux AppImage / Deb packaging (Coming Soon)
 - [ ] Batch conversion queue improvements
 
@@ -267,8 +350,10 @@ VideoForge is released under the **[MIT License](LICENSE)**. In short: you're fr
 Copyright (c) 2026 Soubhik Sadhu
 ```
 
+The Windows installer also contains FFmpeg as a separate program, under the **GNU GPL v3**. Its license, build details and source are in [licenses/ffmpeg-SOURCE.txt](licenses/ffmpeg-SOURCE.txt) and in **Help > About > Licenses**.
+
 ---
 
 ## Acknowledgments
 
-Built on [FFmpeg](https://ffmpeg.org/) and [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN).
+Built on [FFmpeg](https://ffmpeg.org/) and [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD 3-Clause). The license notices are in [models/THIRD-PARTY-LICENSES.txt](models/THIRD-PARTY-LICENSES.txt). The font is [Hanken Grotesk](public/fonts/OFL-LICENSE.txt) (SIL Open Font License).

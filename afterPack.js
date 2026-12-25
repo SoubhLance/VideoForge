@@ -11,8 +11,22 @@
  */
 const path = require('path');
 const { rcedit } = require('rcedit');
+const { EXE_NAME, FFMPEG, isFilled, missingModels } = require('./ai-tools');
+
+/** Stop the build if a bundled program, model or license is missing. */
+function checkTools(context) {
+    const dir = context.packager.getResourcesDir(context.appOutDir);
+    const files = [
+        ...['realesr-general-x4v3.param', 'realesr-general-x4v3.bin', 'THIRD-PARTY-LICENSES.txt'].map(name => `models/${name}`),
+        ...(context.electronPlatformName === 'win32' ? [...Object.keys(FFMPEG.files), 'ffmpeg-SOURCE.txt', EXE_NAME, 'vcomp140.dll'].map(name => `tools/${name}`) : []),
+    ];
+    const missing = [...files.filter(name => !isFilled(path.join(dir, name))), ...missingModels(path.join(dir, 'tools'))];
+    if (missing.length) throw new Error(`The packaged app has no ${missing.join(', ')}. Run "node setup-tools.js" first.`);
+}
 
 module.exports = async function afterPack(context) {
+    checkTools(context);
+
     // Only edit the exe on Windows builds
     if (context.electronPlatformName !== 'win32') {
         return;
@@ -35,10 +49,10 @@ module.exports = async function afterPack(context) {
             CompanyName: 'VideoForge',
             InternalName: 'VideoForge',
             OriginalFilename: 'VideoForge.exe',
-            LegalCopyright: 'Copyright © 2024-2026 VideoForge. All rights reserved.',
+            LegalCopyright: 'Copyright (c) 2026 Soubhik Sadhu',
         },
-        'file-version': '1.0.0',
-        'product-version': '1.0.0',
+        'file-version': context.packager.appInfo.version,
+        'product-version': context.packager.appInfo.version,
     });
 
     console.log('  • executable branding complete');

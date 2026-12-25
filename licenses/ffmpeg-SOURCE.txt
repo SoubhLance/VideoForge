@@ -1,0 +1,19 @@
+FFmpeg in VideoForge for Windows
+
+VideoForge starts ffmpeg.exe and ffprobe.exe as separate programs. They are
+unchanged copies from the "essentials" build of FFmpeg 9.0.2 by Gyan Doshi:
+
+  https://www.gyan.dev/ffmpeg/builds/
+  https://github.com/GyanD/codexffmpeg/releases/tag/9.0.2
+
+This build is licensed under the GNU General Public License, version 3.
+The full text is in ffmpeg-LICENSE.txt next to the programs. The settings and
+the external libraries of the build are listed in ffmpeg-README.txt.
+
+Source code of FFmpeg 9.0.2:
+
+  https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+  https://github.com/FFmpeg/FFmpeg/commit/946fcce07b
+
+FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project.
+VideoForge is not part of the FFmpeg project.

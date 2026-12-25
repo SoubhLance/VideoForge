@@ -4,466 +4,205 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>VideoForge — Professional Video Processing</title>
-    <meta name="description" content="Professional video conversion and AI upscaling workstation. Powered by FFmpeg and Real-ESRGAN.">
-    <!-- Google Fonts: Inter for UI, JetBrains Mono for metadata/console -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <title>VideoForge</title>
+    <link rel="preload" href="fonts/HankenGrotesk.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="icon" type="image/x-icon" href="favicon.ico">
     <link rel="stylesheet" href="styles.css">
 </head>
 
 <body>
-    <!-- App Startup Loader -->
-    <div id="appLoader" class="app-loader">
-        <video id="startupVideo" class="loader-video" autoplay muted playsinline preload="auto">
-            <source src="loading.mp4" type="video/mp4">
-        </video>
-    </div>
+    <header class="topbar">
+        <svg width="40" height="26" viewBox="118 238 790 476" role="img" aria-label="VideoForge logo"><path d="M122 243H273L462 606Q472 624 497 619L443 708H362Z" fill="var(--text)"></path><path d="M197 285L345 650" stroke="var(--bg)" stroke-width="30" stroke-dasharray="26 28" fill="none"></path><path d="M586 245H900L852 321H627L550 451L473 395L560 258Q568 245 586 245ZM649 408H824L775 487H705L576 708H479L555 580L610 543Q623 533 623 518Q623 503 610 497L600 490Z" fill="var(--mute)"></path><path d="M470 444L580 518L470 594Z" fill="var(--accent)" stroke="var(--accent)" stroke-width="18" stroke-linejoin="round"></path></svg>
+        <h1>VideoForge</h1>
+        <nav class="menubar" aria-label="App menu">
+            <button type="button" data-menu="file" aria-haspopup="menu">File</button>
+            <button type="button" data-menu="edit" aria-haspopup="menu">Edit</button>
+            <button type="button" data-menu="presets" aria-haspopup="menu">Presets</button>
+            <button type="button" data-menu="help" aria-haspopup="menu">Help</button>
+        </nav>
+        <button type="button" class="gpu-status" id="gpuStatus" aria-haspopup="dialog"><span class="dot" aria-hidden="true"></span><span id="gpuText">Checking GPU</span></button>
+    </header>
 
-    <!-- Startup Loading Screen Handler -->
-    <script>
-        window.addEventListener('DOMContentLoaded', () => {
-            const loader = document.getElementById('appLoader');
-            const video = document.getElementById('startupVideo');
-            let isDismissed = false;
-            let videoEnded = false;
-            let appReady = false;
-            let videoDuration = 0;
+    <main class="workspace">
+        <nav class="rail" aria-label="Workspace">
+            <button type="button" data-page="editor" aria-current="page"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM10 9l5 3-5 3z"></path></svg>Editor</button>
+            <button type="button" data-page="queue"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"></path></svg>Queue</button>
+            <button type="button" data-page="presets"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h10M18 8h2M4 16h2M10 16h10M16 6v4M8 14v4"></path></svg>Presets</button>
+            <button type="button" data-page="history"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v5l3 2M4 12a8 8 0 1 0 3-6.2M4 4v4h4"></path></svg>History</button>
+            <button type="button" data-page="settings"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"></path></svg>Settings</button>
+        </nav>
 
-            function checkAndDismiss() {
-                // Only dismiss once BOTH the complete video has finished playing AND the app/backend is ready
-                if (videoEnded && appReady && !isDismissed) {
-                    isDismissed = true;
-                    if (loader) {
-                        loader.classList.add('fade-out');
-                        setTimeout(() => {
-                            loader.style.display = 'none';
-                        }, 500);
-                    }
-                }
-            }
+        <div class="center" id="center" data-page="editor">
+            <section class="preview" id="preview" aria-label="Preview">
+                <input type="file" id="fileInput" hidden accept=".dat,.mp4,.avi,.mkv,.mov,.flv,.webm,.mpeg,.mpg,.3gp,.vob,.mp3,.wav,.aac,.flac">
 
-            function markVideoEnded() {
-                if (!videoEnded) {
-                    videoEnded = true;
-                    // Pause on the final frame so the splash holds still (not a black frame)
-                    if (video && !video.paused) {
-                        video.pause();
-                    }
-                    checkAndDismiss();
-                }
-            }
-
-            if (video) {
-                // Ensure we start from the very beginning
-                video.currentTime = 0;
-                video.muted = true;
-
-                video.addEventListener('loadedmetadata', () => {
-                    videoDuration = video.duration || 0;
-                    console.log('[Splash] Video duration:', videoDuration, 'seconds');
-                    // Ensure start from 0
-                    if (video.currentTime !== 0) {
-                        video.currentTime = 0;
-                    }
-                });
-
-                video.addEventListener('canplay', () => {
-                    console.log('[Splash] Video ready for playback');
-                });
-
-                const playPromise = video.play();
-                if (playPromise !== undefined) {
-                    playPromise.catch((err) => {
-                        console.warn('[Splash] Autoplay blocked, retrying muted:', err);
-                        video.muted = true;
-                        video.play().catch(() => {});
-                    });
-                }
-
-                // Primary: video's natural 'ended' event fires when playback reaches the end
-                video.addEventListener('ended', () => {
-                    console.log('[Splash] Video ended event fired');
-                    markVideoEnded();
-                });
-
-                // Backup: if 'ended' doesn't fire, detect end via timeupdate
-                video.addEventListener('timeupdate', () => {
-                    if (videoDuration > 0 && video.currentTime >= videoDuration - 0.05 && !videoEnded) {
-                        console.log('[Splash] Video reached end via timeupdate');
-                        markVideoEnded();
-                    }
-                });
-
-                // Handle errors gracefully — don't block the app
-                video.addEventListener('error', (e) => {
-                    console.warn('[Splash] Video error:', e);
-                    markVideoEnded();
-                });
-
-                // Handle stalled/suspended playback
-                video.addEventListener('stalled', () => {
-                    console.warn('[Splash] Video stalled');
-                });
-
-            } else {
-                videoEnded = true;
-            }
-
-            function verifyAppReady() {
-                fetch('/api/ai-status')
-                    .then(res => res.json())
-                    .then(() => {
-                        appReady = true;
-                        checkAndDismiss();
-                    })
-                    .catch(() => {
-                        setTimeout(verifyAppReady, 250);
-                    });
-            }
-
-            window.addEventListener('load', () => {
-                verifyAppReady();
-            });
-        });
-    </script>
-
-    <div class="desktop-shell">
-        <!-- TOP APPLICATION BAR -->
-        <header class="title-bar">
-            <div class="title-left">
-                <!-- Understated brand icon -->
-                <div class="app-icon">
-                    <img src="logo.png" alt="VideoForge Logo" class="brand-logo-img">
-                </div>
-                <span class="app-name">VideoForge</span>
-                <span class="app-version">v1.0.0</span>
-                <div class="menu-bar">
-                    <span class="menu-item">File</span>
-                    <span class="menu-item">Edit</span>
-                    <span class="menu-item">Queue</span>
-                    <span class="menu-item">Presets</span>
-                    <span class="menu-item">Help</span>
-                </div>
-            </div>
-            <div class="title-right">
-                <span class="nav-badge engine-badge">FFMPEG STABLE</span>
-                <span class="nav-badge ai-badge" id="aiBadge">Checking AI…</span>
-            </div>
-        </header>
-
-        <!-- MAIN APP WORKSPACE SHELL -->
-        <main class="app-body">
-            <!-- LEFT COMPACT SIDEBAR -->
-            <aside class="sidebar">
-                <div class="sidebar-section">
-                    <div class="section-header">WORKSPACE</div>
-                    <div class="sidebar-item active" data-action="media">
-                        <svg class="item-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                        Media
-                    </div>
-                    <div class="sidebar-item" data-action="queue">
-                        <svg class="item-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-                        Queue
-                    </div>
-                    <div class="sidebar-item" data-action="presets">
-                        <svg class="item-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
-                        Presets
-                    </div>
-                </div>
-                
-                <div class="sidebar-section">
-                    <div class="section-header">TOOLS</div>
-                    <div class="sidebar-item" data-action="convert">
-                        <svg class="item-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                        Convert
-                    </div>
-                    <div class="sidebar-item" data-action="upscale">
-                        <svg class="item-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
-                        Upscale
+                <div class="empty" id="emptyView">
+                    <div class="empty-title">Drop a video here</div>
+                    <button type="button" class="btn" id="importBtn">Import</button>
+                    <div class="small">MP4, MKV, MOV, WebM, AVI, FLV, 3GP, MPEG, DAT, VOB, MP3, WAV, AAC, FLAC</div>
+                    <div class="recent" id="recent" hidden>
+                        <h2>Recent files</h2>
+                        <div id="recentList"></div>
                     </div>
                 </div>
 
-                <div class="sidebar-section">
-                    <div class="section-header">LIBRARY</div>
-                    <div class="sidebar-item" data-action="history">
-                        <svg class="item-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
-                        History
-                    </div>
-                    <div class="sidebar-item" data-action="recent">
-                        <svg class="item-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
-                        Recent
-                    </div>
+                <video id="video" playsinline hidden></video>
+                <div class="preview-message" id="previewMessage" role="status" hidden></div>
+
+                <div class="compare" id="compareView" hidden>
+                    <img id="afterImg" alt="The frame after upscaling">
+                    <img id="beforeImg" alt="The same frame before upscaling">
+                    <div class="split" aria-hidden="true"><span><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7l-5 5 5 5M15 7l5 5-5 5"></path></svg></span></div>
+                    <input type="range" id="splitRange" min="0" max="100" step="0.1" value="50" aria-label="Compare before and after">
+                    <div class="tag tag-left"><b>Original</b><span id="beforeSize"></span></div>
+                    <div class="tag tag-right"><b id="afterName"></b><span id="afterSize"></span></div>
                 </div>
 
-                <div class="sidebar-section system-section">
-                    <div class="section-header">SYSTEM</div>
-                    <div class="sidebar-item" data-action="settings">
-                        <svg class="item-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-                        Settings
-                    </div>
-                </div>
-            </aside>
-
-            <!-- CENTER WORKSPACE -->
-            <section class="workspace">
-                <div class="workspace-header">
-                    <h2>Video Processing Workstation</h2>
-                    <p>Import and transcode assets, apply technical filters, or enhance with neural network tools.</p>
-                </div>
-
-                <!-- EMPTY STATE / FILE IMPORT ZONE -->
-                <div class="drop-zone" id="dropZone">
-                    <input type="file" id="fileInput" accept=".dat,.mp4,.avi,.mkv,.mov,.flv,.webm,.mpeg,.mpg,.3gp,.vob,.mp3,.wav,.aac,.flac">
-                    <div class="drop-icon-box">
-                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                    </div>
-                    <h3>No media imported</h3>
-                    <p>Drag & drop video files here or click to import</p>
-                    <button class="import-btn" id="importBtn" type="button">Import Media</button>
-                </div>
-
-                <!-- SELECTED MEDIA WORKSPACE (Visible when a file is uploaded) -->
-                <div class="file-info-panel" id="fileInfoPanel">
-                    <!-- Media Assets Table -->
-                    <div class="panel-section">
-                        <div class="panel-title-text">IMPORTED ASSETS</div>
-                        <div class="table-container">
-                            <table class="media-table">
-                                <thead>
-                                    <tr>
-                                        <th>Asset Name</th>
-                                        <th style="width: 100px;">Format</th>
-                                        <th style="width: 110px;">Size</th>
-                                        <th style="width: 100px;">Status</th>
-                                        <th style="width: 60px; text-align: center;">Action</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    <tr class="selected-row">
-                                        <td class="cell-name-column">
-                                            <svg class="table-video-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="17" x2="22" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/></svg>
-                                            <span id="fileName">—</span>
-                                        </td>
-                                        <td>VIDEO FILE</td>
-                                        <td id="fileSize">—</td>
-                                        <td><span class="status-tag status-ready">LOADED</span></td>
-                                        <td style="text-align: center;">
-                                            <button class="file-remove-btn" id="fileRemoveBtn" title="Remove file">✕</button>
-                                        </td>
-                                    </tr>
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-
-                    <!-- Metadata details panel -->
-                    <div class="panel-section">
-                        <div class="panel-title-text">ASSET METADATA (PROBE)</div>
-                        <div id="probeInfo">
-                            <!-- Injected dynamically by app.js -->
-                        </div>
-                    </div>
-
-                    <!-- Video Preview Player Monitor -->
-                    <div class="panel-section">
-                        <div class="panel-title-text">PREVIEW MONITOR</div>
-                        <div class="preview-monitor">
-                            <div class="monitor-canvas">
-                                <video id="videoPlayer" style="display:none; width:100%; height:100%; object-fit:contain; background:#000;"></video>
-                                <div class="monitor-overlay" id="monitorOverlay">
-                                    <div class="monitor-icon">
-                                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-                                    </div>
-                                    <span class="monitor-text">SOURCE PLAYBACK PAUSED</span>
-                                </div>
-                            </div>
-                            <!-- Pro-style timeline scrub bar -->
-                            <div class="monitor-controls">
-                                <button class="monitor-play-btn" id="monitorPlayBtn" type="button">▶</button>
-                                <button class="monitor-pause-btn" id="monitorPauseBtn" type="button" style="display:none;">⏸</button>
-                                <div class="timeline-bar" id="timelineBar">
-                                    <div class="timeline-scrub" id="timelineScrub" style="width: 0%;"></div>
-                                    <div class="timeline-head" id="timelineHead" style="left: 0%;"></div>
-                                </div>
-                                <span class="timecode" id="timecodeEl">00:00:00 / 00:00:00</span>
-                            </div>
-                        </div>
-                    </div>
+                <div class="tag tag-right tag-action" id="compareBar" hidden>
+                    <span id="compareStatus" role="status" hidden></span>
+                    <button type="button" id="compareBtn">Preview upscale</button>
                 </div>
             </section>
 
-            <!-- RIGHT INSPECTOR (OUTPUT CONFIGURATION PANEL) -->
-            <aside class="inspector">
-                <!-- Section 1: Output Settings -->
-                <div class="inspector-section">
-                    <div class="panel-title-text">EXPORT SETTINGS</div>
-                    
-                    <!-- Format presetter (Buttons) -->
-                    <div class="control-group">
-                        <label class="control-label">CONTAINER / FORMAT</label>
-                        <div class="format-tabs" id="formatTabs">
-                            <button class="fmt-btn active" data-fmt="mp4">MP4</button>
-                            <button class="fmt-btn" data-fmt="avi">AVI</button>
-                            <button class="fmt-btn" data-fmt="mkv">MKV</button>
-                            <button class="fmt-btn" data-fmt="mov">MOV</button>
-                            <button class="fmt-btn" data-fmt="webm">WebM</button>
-                            <button class="fmt-btn" data-fmt="flv">FLV</button>
-                            <button class="fmt-btn" data-fmt="3gp">3GP</button>
-                            <button class="fmt-btn" data-fmt="mpeg">MPEG</button>
-                            <button class="fmt-btn" data-fmt="gif">GIF</button>
-                            <button class="fmt-btn fmt-audio" data-fmt="mp3" title="Extract MP3 Audio">🎵 MP3</button>
-                            <button class="fmt-btn fmt-audio" data-fmt="wav" title="Extract Lossless WAV">🔊 WAV</button>
-                            <button class="fmt-btn fmt-audio" data-fmt="aac" title="Extract AAC Audio">🎧 AAC</button>
-                            <button class="fmt-btn fmt-audio" data-fmt="flac" title="Extract Lossless FLAC">🎼 FLAC</button>
-                        </div>
-                    </div>
+            <section class="panel timeline" aria-label="Timeline">
+                <div class="timeline-row">
+                    <button type="button" class="play" id="playBtn" aria-label="Play" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path id="playIcon" d="M6 3.5v17L20.5 12z"></path></svg></button>
+                    <div class="time" id="timeNow">00:00</div>
+                    <div class="mute num" id="timeTotal">of 00:00</div>
+                    <button type="button" class="file-name" id="fileName" aria-haspopup="dialog" title="File info" hidden></button>
+                    <div class="mute file-facts" id="fileFacts"></div>
+                </div>
+                <div class="strip" id="strip">
+                    <div class="frames" id="frames" aria-hidden="true"></div>
+                    <div id="damage"></div>
+                    <div class="playhead" id="playhead" aria-hidden="true" hidden></div>
+                    <input type="range" id="seekRange" min="0" max="1" value="0" step="any" aria-label="Position in the video" disabled>
+                </div>
+                <div class="ticks num" id="ticks"></div>
+            </section>
 
-                    <div class="control-group">
-                        <label class="control-label" for="resSelect">OUTPUT RESOLUTION</label>
-                        <div class="select-wrapper">
-                            <select id="resSelect">
-                                <option value="source">Same as source</option>
-                                <option value="3840x2160">3840×2160 (4K)</option>
-                                <option value="2560x1440">2560×1440 (2K)</option>
-                                <option value="1920x1080">1920×1080 (1080p)</option>
-                                <option value="1280x720">1280×720 (720p)</option>
-                                <option value="854x480">854×480 (480p)</option>
-                            </select>
-                        </div>
+            <section class="panel queue" id="queue" aria-label="Queue" tabindex="-1">
+                <h2>Queue</h2>
+                <div class="queue-list" id="queueList"><div class="queue-empty mute" id="queueEmpty">No exports yet</div></div>
+                <template id="jobTemplate">
+                    <div class="job">
+                        <div class="job-name"><div class="job-title"></div><div class="small job-what"></div></div>
+                        <div class="job-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div></div></div>
+                        <div class="job-status num"></div>
+                        <div class="job-buttons"></div>
+                        <div class="small job-note" hidden></div>
                     </div>
+                </template>
+            </section>
 
-                    <div class="control-group">
-                        <label class="control-label" for="qualSelect">ENCODER PROFILE</label>
-                        <div class="select-wrapper">
-                            <select id="qualSelect">
-                                <option value="high">High (best quality)</option>
-                                <option value="medium" selected>Medium (balanced)</option>
-                                <option value="low">Low (smaller file)</option>
-                            </select>
-                        </div>
-                    </div>
+            <section class="panel page" id="page" tabindex="-1" hidden></section>
+        </div>
 
-                    <!-- Deinterlacing filter for old VCD/VHS/DVD rips -->
-                    <div class="control-group" style="margin-top: 10px;">
-                        <label class="vf-checkbox-row" style="cursor: pointer;">
-                            <input type="checkbox" id="deinterlaceCheck">
-                            <span>Deinterlace (YADIF) <small style="color: var(--text-muted);">(Fixes lines on old DAT/VOB/VHS video)</small></span>
-                        </label>
+        <aside class="panel settings" aria-label="Export settings">
+            <div class="settings-scroll">
+                <div>
+                    <h2>Format</h2>
+                    <div class="formats" id="formats">
+                        <button type="button" data-format="mp4">MP4</button>
+                        <button type="button" data-format="mkv">MKV</button>
+                        <button type="button" data-format="mov">MOV</button>
+                        <button type="button" data-format="webm">WebM</button>
+                        <button type="button" data-format="avi">AVI</button>
+                        <button type="button" data-format="gif">GIF</button>
+                        <button type="button" data-format="mp3">MP3</button>
+                        <button type="button" id="moreFormats" aria-haspopup="menu">More</button>
                     </div>
                 </div>
 
-                <!-- Section 2: AI Enhancer toggles -->
-                <div class="inspector-section separator-top">
-                    <div class="upscale-row" id="upscaleRow">
-                        <div class="upscale-left">
-                            <span class="custom-checkbox"></span>
-                            <span class="panel-title-text" style="margin: 0; font-size: 11px;">NEURAL SUPER-RESOLUTION</span>
-                        </div>
-                        <div class="toggle" id="toggleEl" style="display:none;"></div> <!-- hidden dummy to prevent app.js toggleEl error -->
-                    </div>
-
-                    <div class="upscale-options" id="upscaleOptions">
-                        <div class="control-group" style="margin-top: 14px;">
-                            <label class="control-label">AI MODEL FILTER</label>
-                            <div class="scale-btn-grid">
-                                <button class="scale-btn active" data-scale="2x">2× Scale</button>
-                                <button class="scale-btn" data-scale="4x">4× Scale</button>
-                                <button class="scale-btn ai-preset" data-scale="ai-enhance">AI Enhance</button>
-                                <button class="scale-btn" data-scale="denoise">Denoise</button>
-                                <button class="scale-btn" data-scale="sharpen">Sharpen</button>
-                            </div>
+                <fieldset class="group" id="aiGroup">
+                    <div class="group-head">
+                        <h2>AI upscale</h2>
+                        <div class="scales" id="scales">
+                            <button type="button" data-scale="off">Off</button>
+                            <button type="button" data-scale="2x">2×</button>
+                            <button type="button" data-scale="4x">4×</button>
                         </div>
                     </div>
-                </div>
-
-                <!-- Section 3: Output Save Directory and Actions -->
-                <div class="inspector-section separator-top" style="margin-top: auto;">
-                    <div class="control-group">
-                        <label class="control-label" for="outputNameInput">OUTPUT FILENAME</label>
-                        <div class="input-wrapper">
-                            <input type="text" id="outputNameInput" class="vf-input" placeholder="Output filename" autocomplete="off" spellcheck="false">
-                        </div>
+                    <div class="models" id="models">
+                        <button type="button" class="choice" data-model="recommended"><span><b>Recommended</b><small>Real footage, clean and sharp</small></span><b class="num model-time"></b></button>
+                        <button type="button" class="choice" data-model="animation"><span><b>Animation</b><small>Cartoons and anime</small></span><b class="num model-time"></b></button>
+                        <button type="button" class="choice" data-model="best"><span><b>Best quality</b><small>Very slow, for short clips</small></span><b class="num model-time"></b></button>
                     </div>
+                    <div class="small ai-note" id="aiNote" hidden></div>
+                </fieldset>
 
-                    <div class="control-group">
-                        <label class="control-label">EXPORT PATH</label>
-                        <div class="path-selection-box">
-                            <span class="path-text">/outputs/exports</span>
-                            <button class="path-browse-btn" type="button">Choose…</button>
+                <fieldset class="group group-clean" id="cleanGroup">
+                    <h2>Clean up</h2>
+                    <label class="check"><span>Deinterlace old discs</span><input type="checkbox" id="deinterlace"></label>
+                    <label class="check"><span>Reduce tape noise</span><input type="checkbox" id="noise"></label>
+                </fieldset>
+
+                <div class="group">
+                    <fieldset id="encoderGroup">
+                        <h2>Encoder</h2>
+                        <div class="encoders" id="encoders">
+                            <button type="button" class="choice" data-encoder="gpu"><span><b>Fast</b><small id="gpuEncoderNote">Uses the GPU</small></span></button>
+                            <button type="button" class="choice" data-encoder="cpu"><span><b>Smaller file</b><small>Uses the CPU</small></span></button>
                         </div>
-                    </div>
-
-                    <div class="action-buttons-box">
-                        <button class="convert-btn" id="convertBtn" disabled>START EXPORT</button>
-                    </div>
-                </div>
-            </aside>
-        </main>
-
-        <!-- BOTTOM CONSOLE / ENCODE QUEUE MONITOR -->
-        <footer class="footer-bar">
-            <div class="console-tab-header">ENCODE QUEUE</div>
-            
-            <div class="queue-monitor-container">
-                <!-- SSE Progress row -->
-                <div class="progress-wrap" id="progressWrap">
-                    <div class="queue-row">
-                        <div class="q-cell index-col">01</div>
-                        <div class="q-cell name-col">Processing Asset</div>
-                        <div class="q-cell status-col" id="progressStatus">Queued</div>
-                        <div class="q-cell progress-col">
-                            <div class="progress-track">
-                                <div class="progress-bar" id="progressBar"></div>
-                            </div>
-                            <span class="progress-pct" id="progressPct">0%</span>
-                        </div>
-                        <div class="q-cell detail-col" id="progressStage"></div>
-                    </div>
-                </div>
-
-                <!-- Transcode report / Done Box -->
-                <div class="done-box" id="doneBox">
-                    <div class="done-row">
-                        <span class="done-status-badge">SUCCESSFUL</span>
-                        <span class="time-badge" id="timeBadge">—</span>
-                        
-                        <div class="transcode-report-grid">
-                            <div class="report-col">
-                                <div class="report-header-text"><span class="dot input"></span> SOURCE METADATA</div>
-                                <div id="reportInput"></div>
-                            </div>
-                            <div class="report-col">
-                                <div class="report-header-text"><span class="dot output"></span> EXPORTED METADATA</div>
-                                <div id="reportOutput"></div>
-                            </div>
-                        </div>
-
-                        <div class="done-actions-row">
-                            <button class="dl-btn" id="dlBtn">Download File</button>
-                            <button class="new-btn" id="newBtn">Clear Job</button>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Warnings logs -->
-                <div class="warning-notice" id="warningNotice">
-                    <span class="warning-notice-icon">⚠</span>
-                    <span class="warning-notice-text" id="warningText"></span>
-                </div>
-
-                <!-- Error console logs -->
-                <div class="error-box" id="errorBox">
-                    <span class="error-icon">✕</span>
-                    <span class="error-text" id="errorText"></span>
+                    </fieldset>
+                    <details class="more" id="moreOptions">
+                        <summary>More options<svg class="icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></summary>
+                        <label class="field"><span>File name</span><input type="text" id="outputName" autocomplete="off" spellcheck="false"></label>
+                        <label class="field"><span>Resolution</span><select id="resolution">
+                            <option value="source">Same as source</option>
+                            <option value="3840x2160">3840 × 2160 (4K)</option>
+                            <option value="2560x1440">2560 × 1440</option>
+                            <option value="1920x1080">1920 × 1080</option>
+                            <option value="1280x720">1280 × 720</option>
+                            <option value="854x480">854 × 480</option>
+                        </select></label>
+                        <div class="small num scale-hint" id="scaleHint" role="status" hidden></div>
+                        <label class="field"><span>Quality</span><select id="quality">
+                            <option value="high">High</option>
+                            <option value="medium">Medium</option>
+                            <option value="low">Low, smaller file</option>
+                        </select></label>
+                        <label class="check"><span>Sharpen</span><input type="checkbox" id="sharpen"></label>
+                    </details>
                 </div>
             </div>
-        </footer>
-    </div>
 
-    <!-- Application Controller -->
+            <div class="settings-foot">
+                <div class="save-to">
+                    <div><div class="small">Save to</div><div class="save-path" id="savePath">…</div></div>
+                    <button type="button" class="btn" id="changeFolder">Change</button>
+                </div>
+                <button type="button" class="export" id="exportBtn" disabled>Export</button>
+            </div>
+        </aside>
+    </main>
+
+    <dialog class="about" id="about" aria-label="About VideoForge">
+        <img src="splash/dawn-6.jpg" alt="" class="about-picture">
+        <div class="about-shade"></div>
+        <div class="about-title" aria-hidden="true"><span>Video</span>Forge</div>
+        <div class="about-left">
+            <img src="splash/soft.jpg" alt="" class="about-picture">
+            <div class="about-dark"></div>
+            <h2 class="about-title"><span>Video</span>Forge</h2>
+        </div>
+        <svg class="about-logo" viewBox="118 238 790 476" aria-hidden="true"><path d="M122 243H273L462 606Q472 624 497 619L443 708H362Z" fill="#fff"></path><path d="M197 285L345 650" stroke="#17191e" stroke-width="30" stroke-dasharray="26 28" fill="none"></path><path d="M586 245H900L852 321H627L550 451L473 395L560 258Q568 245 586 245ZM649 408H824L775 487H705L576 708H479L555 580L610 543Q623 533 623 518Q623 503 610 497L600 490Z" fill="#9aa2b1"></path><path d="M470 444L580 518L470 594Z" fill="#ff8a1f" stroke="#ff8a1f" stroke-width="18" stroke-linejoin="round"></path></svg>
+        <div class="about-text">
+            <p>Version %VERSION%, %RELEASE%</p>
+            <p>Converts and restores old video formats.</p>
+            <p>Developed by Soubhik Sadhu</p>
+            <p>Open source, MIT License</p>
+            <div class="about-links">
+                <a href="https://github.com/SoubhLance/VideoForge" target="_blank" rel="noopener noreferrer">GitHub</a>
+                <button type="button" id="licensesBtn">Licenses</button>
+                <button type="button" id="systemInfoBtn">Copy system info</button>
+            </div>
+        </div>
+        <button type="button" class="about-close" id="aboutClose" aria-label="Close"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button>
+    </dialog>
+
+    <script src="ui.js"></script>
+    <script src="player.js"></script>
     <script src="app.js"></script>
 </body>
 

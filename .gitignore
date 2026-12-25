@@ -9,6 +9,9 @@ uploads/
 outputs/
 !outputs/.gitkeep
 
+# Saved settings in browser mode
+settings.json
+
 # AI pipeline temp frames
 temp/
 !temp/.gitkeep
@@ -38,6 +41,7 @@ Desktop.ini
 
 # Logs
 *.log
+test-results/
 npm-debug.log*
 
 # Environment
@@ -46,6 +50,7 @@ npm-debug.log*
 .env.*.local
 dist/
 
+tools/ffmpeg-*.txt
 tools/ffmpeg.exe
 tools/ffprobe.exe
 tools/ffmpeg

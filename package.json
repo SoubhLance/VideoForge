@@ -1,11 +1,15 @@
 {
   "name": "videoforge",
-  "version": "1.0.0",
+  "version": "2.0.0",
+  "releaseName": "Dawn",
+  "license": "MIT",
+  "author": "Soubhik Sadhu",
   "description": "Video converter and upscaler powered by FFmpeg",
   "main": "main.js",
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
+    "test": "node --test test/storage.test.js test/settings.test.js test/player.test.js test/move-exports.test.js test/formats.test.js test/server.test.js test/media.test.js test/setup.test.js test/ai.test.js",
     "electron": "electron .",
     "dist": "electron-builder --win nsis portable",
     "dist:win": "electron-builder --win nsis portable",
@@ -14,15 +18,13 @@
     "dist:portable": "electron-builder --win portable"
   },
   "dependencies": {
-    "cors": "^2.8.5",
-    "express": "^4.21.0",
+    "express": "^4.22.3",
     "fluent-ffmpeg": "^2.1.3",
-    "multer": "^1.4.5-lts.1",
-    "uuid": "^9.0.1"
+    "multer": "^2.5.0"
   },
   "devDependencies": {
-    "electron": "^34.2.0",
-    "electron-builder": "^25.1.8",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
     "rcedit": "^5.0.2"
   },
   "build": {
@@ -36,16 +38,45 @@
       "main.js",
       "server.js",
       "ai-upscaler.js",
+      "paths.js",
+      "storage.js",
+      "settings.js",
+      "job-control.js",
+      "security.js",
+      "preload.js",
+      "encoders.js",
+      "preview.js",
+      "about.js",
+      "recent.js",
+      "LICENSE",
+      "ai-tools.js",
+      "licenses/*",
       "public/**/*",
-      "build/*",
+      "!public/logo.png",
+      "!public/icon.png",
+      "build/icon.ico",
       "package.json"
     ],
     "extraResources": [
       {
+        "from": "models",
+        "to": "models"
+      },
+      {
+        "from": "licenses",
+        "to": "tools"
+      },
+      {
         "from": "tools",
         "to": "tools",
         "filter": [
-          "**/*"
+          "ffmpeg*",
+          "ffprobe*",
+          "realesrgan-ncnn-vulkan*",
+          "vcomp140.dll",
+          "models/realesr-animevideov3-x2.*",
+          "models/realesr-animevideov3-x4.*",
+          "models/realesrgan-x4plus.*"
         ]
       }
     ],
@@ -56,7 +87,6 @@
       ],
       "icon": "build/icon.ico",
       "signAndEditExecutable": false,
-      "sign": null,
       "verifyUpdateCodeSignature": false
     },
     "nsis": {
@@ -66,7 +96,7 @@
       "createStartMenuShortcut": true,
       "shortcutName": "VideoForge",
       "uninstallDisplayName": "VideoForge",
-      "artifactName": "VideoForge Setup 1.0.0.exe",
+      "artifactName": "VideoForge Setup ${version}.exe",
       "perMachine": false
     },
     "mac": {
