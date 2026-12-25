@@ -186,7 +186,9 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
 .tag-right { right: 14px; text-align: right; }
 .tag-action { pointer-events: auto; padding: 0; display: flex; align-items: center; }
 .tag-action > span { padding: 0 0 0 12px; }
-.tag-action button { height: 36px; padding: 0 12px; font-weight: 650; border-radius: 10px; }
+.tag-action:not(:has(span:not([hidden]))) { background: none; }
+.tag-action button { height: 36px; padding: 0 14px; font-weight: 650; border: 1px solid var(--mute); border-radius: 9px; background: var(--raised); }
+.tag-action button:hover { background: var(--selected); }
 
 /* Without a thumb, a click lands exactly where the line is drawn */
 .compare input, .strip input { appearance: none; }
@@ -305,6 +307,7 @@ fieldset:disabled .models.off { opacity: 1; }
 .field { display: grid; grid-template-columns: 84px minmax(0, 1fr); align-items: center; min-height: 42px; }
 .field input, .field select { width: 100%; height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); }
 .field :disabled { opacity: .45; }
+.scale-hint { padding: 2px 0 6px; white-space: nowrap; }
 .settings-foot { flex: none; margin: 0 16px; padding: 10px 0 16px; border-top: 1px solid var(--line); }
 .save-to { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
 .save-to > div { min-width: 0; }

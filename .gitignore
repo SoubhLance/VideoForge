@@ -49,6 +49,7 @@ npm-debug.log*
 .env.*.local
 dist/
 
+tools/ffmpeg-*.txt
 tools/ffmpeg.exe
 tools/ffprobe.exe
 tools/ffmpeg

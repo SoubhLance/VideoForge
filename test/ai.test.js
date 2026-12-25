@@ -286,6 +286,12 @@ test('DVD video is upscaled with the right shape', async () => {
     assert.ok(gray(232) < 40 && gray(248) > 200); // black bar, then picture
 });
 
+test('the page knows the size with square pixels', async () => {
+    const dvd = make('square.mpg', '-f', 'lavfi', '-i', 'color=white:s=720x576:r=25:d=0.2,setsar=16/15', '-c:v', 'mpeg2video');
+    const { id } = server.app.importFile(dvd);
+    assert.deepEqual((await server.api(`/api/probe/${id}`)).video.square, { width: 768, height: 576 });
+});
+
 test('colors stay the same when SD becomes HD', async () => {
     const clip = make('red.mp4', '-f', 'lavfi', '-i', 'color=0xC03020:s=720x480:r=25:d=0.2', '-vf', 'scale=out_color_matrix=bt601', ...X264);
     const { job } = await upscale(clip, { outputName: 'red' });

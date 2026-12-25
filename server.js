@@ -2,7 +2,7 @@ const express = require('express');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
-const { v4: uuidv4 } = require('uuid');
+const { randomUUID } = require('crypto');
 const ffmpeg = require('fluent-ffmpeg');
 const aiUpscaler = require('./ai-upscaler');
 const paths = require('./paths');
@@ -79,7 +79,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 const uploadStorage = multer.diskStorage({
     destination: (req, file, cb) => cb(null, UPLOAD_DIR),
     filename: (req, file, cb) => {
-        const id = uuidv4();
+        const id = randomUUID();
         const ext = path.extname(file.originalname);
         cb(null, id + ext);
     }
@@ -233,7 +233,7 @@ function importFile(filePath) {
         throw new Error('This file is in a temporary folder that VideoForge cleans. Move it to another folder first.');
     }
 
-    const id = uuidv4();
+    const id = randomUUID();
     const originalName = path.basename(filePath);
     addJob(id, originalName, filePath);
     return { id, originalName, size: stat.size, ext };
@@ -350,6 +350,15 @@ function fpsLabel(stream) {
     return String(Number(fps.toFixed(2)));
 }
 
+/** The size of the picture with square pixels, which is what AI upscaling enlarges. */
+function squareSize(metadata) {
+    try {
+        return aiUpscaler.outputSize(aiUpscaler.describeSource(metadata), 1, 'source').picture;
+    } catch (e) {
+        return null; // only a cover picture
+    }
+}
+
 // ─── GET /api/probe/:id ─────────────────────────────────────────────
 app.get('/api/probe/:id', (req, res) => {
     const job = getOrCreateJob(req.params.id);
@@ -389,6 +398,7 @@ app.get('/api/probe/:id', (req, res) => {
             } : null,
         };
 
+        if (videoStream) info.video.square = squareSize(metadata);
         job.probeInfo = info;
         res.json(info);
     });
@@ -541,7 +551,7 @@ function prepareOutputDir(dir) {
     if (isWorkFolder(resolved)) throw new Error(WORK_FOLDER_ERROR);
     try {
         fs.mkdirSync(resolved, { recursive: true });
-        const testFile = path.join(resolved, `.videoforge-${uuidv4()}`);
+        const testFile = path.join(resolved, `.videoforge-${randomUUID()}`);
         fs.writeFileSync(testFile, '', { flag: 'wx' });
         fs.unlinkSync(testFile);
     } catch (e) {
@@ -764,7 +774,7 @@ app.post('/api/convert', (req, res) => {
 
     if (newJob) {
         const { originalName, inputPath } = job;
-        id = uuidv4();
+        id = randomUUID();
         addJob(id, originalName, inputPath);
         job = jobs.get(id);
     }

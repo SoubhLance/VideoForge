@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, nativeTheme, session, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, nativeTheme, Notification, session, shell } = require('electron');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -174,6 +174,8 @@ function registerIpc() {
         return Boolean(file);
     });
 
+    handle('export-ended', notifyEnd);
+
     handle('load-library', () => {
         try {
             return JSON.parse(fs.readFileSync(libraryFile, 'utf8'));
@@ -182,6 +184,29 @@ function registerIpc() {
         }
     });
     handle('save-library', (library) => fs.writeFileSync(libraryFile, JSON.stringify(library)));
+}
+
+const notices = []; // a notification that is not kept here loses its click
+
+/** Tell Windows that an export ended, if the user is in another program. */
+function notifyEnd(id) {
+    const job = serverModule.jobs.get(id);
+    if (!['done', 'error'].includes(job?.status) || mainWindow?.isFocused() || !Notification.isSupported()) return;
+    const done = job.status === 'done';
+    const notice = new Notification({
+        title: done ? 'Export finished' : 'Export failed',
+        body: done ? job.outputFileName : `${job.outputFileName}\n${job.error}`,
+    });
+    notice.on('click', () => focusWindow(mainWindow));
+    notices.push(notice);
+    notice.show();
+}
+
+function focusWindow(window) {
+    if (!window) return;
+    if (window.isMinimized()) window.restore();
+    window.show();
+    window.focus();
 }
 
 function createWindow() {
@@ -297,10 +322,7 @@ if (!app.requestSingleInstanceLock()) {
     app.quit();
 } else {
     app.on('second-instance', () => {
-        const window = splashWindow || mainWindow;
-        if (!window) return;
-        if (window.isMinimized()) window.restore();
-        window.focus();
+        focusWindow(splashWindow || mainWindow);
     });
 
     app.on('ready', startApp);

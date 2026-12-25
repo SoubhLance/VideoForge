@@ -114,4 +114,8 @@ test('the installer includes every file the app loads', () => {
         for (const [, file] of source.matchAll(/require\('\.\/([\w-]+)'\)/g)) assert.ok(files.includes(`${file}.js`), file);
     }
     assert.ok(files.includes('LICENSE'));
+    // Only named files of tools/, and no tests, docs, samples or pictures for this repo
+    const { extraResources } = require('../package.json').build;
+    const packed = [...files, ...extraResources.flatMap(r => r.filter || [])].filter(name => !name.startsWith('!'));
+    assert.deepEqual(packed.filter(name => /^(test|docs|README|\*)|\.(mp4|jpg|md)$/i.test(name)), []);
 });

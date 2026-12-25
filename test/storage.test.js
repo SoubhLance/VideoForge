@@ -49,7 +49,7 @@ ffmpeg.setFfmpegPath = ffmpeg.setFfprobePath = () => {};
 ffmpeg.ffprobe = (file, cb) => cb(new Error('not needed'));
 
 const fakes = {
-    express, multer, uuid: { v4: () => 'id' }, 'fluent-ffmpeg': ffmpeg,
+    express, multer, 'fluent-ffmpeg': ffmpeg,
     child_process: { spawn() { throw new Error('no GPU check in tests'); } },
 };
 const realLoad = Module._load;

@@ -14,9 +14,13 @@ const ask = (program, args) => new Promise((resolve) => {
 async function licenses(ffmpegPath) {
     const read = (file) => fs.readFileSync(file, 'utf8').trim();
     const models = paths.modelDirs().map(dir => path.join(dir, 'THIRD-PARTY-LICENSES.txt')).find(fs.existsSync);
+    const [notice, license] = ['ffmpeg-SOURCE.txt', 'ffmpeg-LICENSE.txt'].map(name =>
+        [path.join(__dirname, 'licenses'), path.dirname(ffmpegPath)].map(dir => path.join(dir, name)).find(fs.existsSync));
     const parts = [
         ['VideoForge', read(path.join(__dirname, 'LICENSE'))],
-        ['FFmpeg', `https://ffmpeg.org\n\n${await ask(ffmpegPath, ['-hide_banner', '-L']) || 'FFmpeg was not found.'}`],
+        ['FFmpeg', notice && license // only the bundled copy has its license next to it
+            ? `${read(notice)}\n\n${read(license)}`
+            : `https://ffmpeg.org\n\n${await ask(ffmpegPath, ['-hide_banner', '-L']) || 'FFmpeg was not found.'}`],
         ['Real-ESRGAN', models ? read(models) : 'The license file is missing.'],
         ['Hanken Grotesk (font)', read(path.join(__dirname, 'public', 'fonts', 'OFL-LICENSE.txt'))],
     ];

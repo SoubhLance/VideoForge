@@ -281,7 +281,7 @@ const estimates = new Map(); // key → seconds
 let estimating = new AbortController();
 let estimateTimer = null;
 
-const estimateKey = (model) => [file.id, model, options.scale, options.deinterlace, options.noise].join();
+const estimateKey = (model, scale = options.scale) => [file.id, model, scale, options.deinterlace, options.noise].join();
 
 function stopEstimates() {
     clearTimeout(estimateTimer);
@@ -294,11 +294,11 @@ function planEstimates() {
     if (!file || !usesAI() || compare.running) return;
     const { signal } = estimating = new AbortController();
     estimateTimer = setTimeout(async () => {
-        const models = [options.model, ...Object.keys(MODEL_NAMES)].filter(name => ai.models[name]);
-        for (const model of models) {
-            if (estimates.has(estimateKey(model))) continue;
+        const models = Object.keys(MODEL_NAMES).filter(name => ai.models[name]).map(name => [name]);
+        for (const [model, scale] of [[options.model], ...(hasMoreRoom() ? [[options.model, '4x']] : []), ...models]) {
+            if (estimates.has(estimateKey(model, scale))) continue;
             try {
-                if (await estimate(model, signal) === null) return; // an AI export is running, see endExport
+                if (await estimate(model, signal, scale) === null) return; // an AI export is running, see endExport
             } catch (err) {
                 if (!signal.aborted) console.warn(`No estimate for ${model}: ${err.message}`);
             }
@@ -311,10 +311,10 @@ function planEstimates() {
 let measuring = null; // { key, result } of the measurement that runs now
 
 /** Seconds, or null if the GPU is busy with an export. */
-async function estimate(model, signal) {
-    const key = estimateKey(model);
+async function estimate(model, signal, scale = options.scale) {
+    const key = estimateKey(model, scale);
     if (!estimates.has(key)) {
-        const result = getJson('/api/ai-estimate', { id: file.id, ...aiRequest(), aiModel: model }, signal);
+        const result = getJson('/api/ai-estimate', { id: file.id, ...aiRequest(), aiModel: model, upscaleMode: scale }, signal);
         measuring = { key, result };
         const data = await result;
         if (data.busy) return null;
@@ -323,8 +323,21 @@ async function estimate(model, signal) {
     return estimates.get(key);
 }
 
+/** Is the chosen resolution larger than the result of 2x? Then 4x gives a sharper picture. */
+function hasMoreRoom() {
+    const size = file?.info.video?.square;
+    if (!size || !usesAI() || options.scale !== '2x' || options.resolution === 'source') return false;
+    const [width, height] = options.resolution.split('x').map(Number);
+    return Math.min(width, height * size.width / size.height) > size.width * 2;
+}
+
 function showTimes() {
     const show = Boolean(file) && usesAI();
+    $('scaleHint').hidden = !hasMoreRoom();
+    if (hasMoreRoom()) {
+        const seconds = estimates.get(estimateKey(options.model, '4x'));
+        $('scaleHint').textContent = `4× gives more detail here, ${seconds === undefined ? 'estimating' : seconds < 60 ? 'under 1 min' : `about ${formatEstimate(seconds)}`}`;
+    }
     for (const button of $('models').children) {
         const seconds = show ? estimates.get(estimateKey(button.dataset.model)) : undefined;
         const time = button.querySelector('.model-time');
@@ -557,6 +570,7 @@ function endExport(id, entry, data) {
             }
         }]]);
     }
+    if (data.status !== 'cancelled') window.videoforge?.exportEnded(id);
     if (!estimateTimer || job.body.aiUpscale) planEstimates(); // the GPU is free again
 }
 

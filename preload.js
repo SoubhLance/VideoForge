@@ -17,6 +17,9 @@ contextBridge.exposeInMainWorld('videoforge', {
     openExport: (id) => ipcRenderer.invoke('open-export', id),
     showExport: (id) => ipcRenderer.invoke('show-export', id),
 
+    /** An export finished or failed. Shows a notification if the window is not in focus. */
+    exportEnded: (id) => ipcRenderer.invoke('export-ended', id),
+
     /** Recent files, by a key. The page never gets to name a path. */
     listRecent: () => ipcRenderer.invoke('list-recent'),
     openRecent: (key) => ipcRenderer.invoke('open-recent', key),

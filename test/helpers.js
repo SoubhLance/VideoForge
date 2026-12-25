@@ -7,6 +7,9 @@ const path = require('path');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videoforge-real-'));
 
+// The bundled FFmpeg comes first, so the tests also run on a PC without FFmpeg
+process.env.PATH = path.join(__dirname, '..', 'tools') + path.delimiter + process.env.PATH;
+
 // Remember every process the server starts, and swap Real-ESRGAN for the fake one.
 // This must happen before the server is loaded.
 const spawned = [];

@@ -13,6 +13,7 @@ const { startServer, probe, isRunning } = require('./helpers');
 const { createGuard } = require('../security');
 
 const token = 'test-token';
+const bundled = path.join(__dirname, '..', 'tools', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
 let server, longClip, shortClip;
 
 before(async () => {
@@ -190,6 +191,16 @@ test('an AI failure is an error, not a plain resize', async () => {
     assert.match(job.error, /Real-ESRGAN failed on frame 1 after 3 attempts: out of memory/);
     assert.ok(!fs.existsSync(path.join(server.exportDir, 'ai-fail.mp4')));
     assert.deepEqual([...partFiles(), ...tempFiles()], []);
+});
+
+test('the FFmpeg in tools/ is used, not the one on PATH', { skip: !fs.existsSync(bundled) && 'run "node setup-tools.js" first' }, async () => {
+    const id = await server.upload(shortClip);
+    await server.convert(id, { format: 'mp4', outputName: 'bundled' });
+    await server.waitFor(id, ['done', 'error']);
+    const programs = server.spawned.map(p => p.spawnfile).filter(file => /ff(mpeg|probe)/.test(path.basename(file)));
+    assert.deepEqual([...new Set(programs.map(file => path.dirname(file)))], [path.dirname(bundled)]);
+    const licenses = await (await fetch(`${server.base}/api/licenses`, { headers: { 'x-videoforge-token': token } })).text();
+    for (const text of ['Gyan Doshi', 'ffmpeg-9.0.2.tar.xz', 'TERMS AND CONDITIONS']) assert.ok(licenses.includes(text), text);
 });
 
 test('a failed export gives a plain reason and keeps the details', async () => {

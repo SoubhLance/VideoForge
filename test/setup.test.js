@@ -2,21 +2,22 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
-const { EXE_NAME, DOWNLOADS, findModelDir } = require('../ai-tools');
-const { install, missingFiles } = require('../setup-tools');
+const { EXE_NAME, DOWNLOADS, FFMPEG, findModelDir } = require('../ai-tools');
+const { install, installFFmpeg, missingFiles, missingFFmpeg } = require('../setup-tools');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videoforge-setuptest-'));
 const MODELS = ['realesr-animevideov3-x2', 'realesr-animevideov3-x4', 'realesrgan-x4plus'].flatMap(m => [`${m}.param`, `${m}.bin`]);
 let server;
 
-function makeZip(name, models) {
+function makeZip(name, files) {
     const dir = path.join(root, name);
-    fs.mkdirSync(path.join(dir, 'models'), { recursive: true });
-    for (const file of [EXE_NAME, 'vcomp140.dll', 'input.jpg', ...models.map(m => `models/${m}`)]) {
+    for (const file of files) {
+        fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
         fs.writeFileSync(path.join(dir, file), 'new');
     }
     const zip = path.join(root, `${name}.zip`);
@@ -31,11 +32,15 @@ const source = (name) => ({
     url: `http://127.0.0.1:${server.address().port}/${name}.zip`,
     size: fs.statSync(path.join(root, `${name}.zip`)).size,
 });
+const sourceWithHash = (name) => ({ ...source(name), sha256: crypto.createHash('sha256').update(fs.readFileSync(path.join(root, `${name}.zip`))).digest('hex') });
 const folder = (name) => path.join(root, `tools-${name}`);
 
 before(async () => {
-    makeZip('good', MODELS);
-    makeZip('no-models', []);
+    const program = [EXE_NAME, 'vcomp140.dll', 'input.jpg'];
+    makeZip('good', [...program, ...MODELS.map(m => `models/${m}`)]);
+    makeZip('no-models', program);
+    makeZip('ffmpeg', [...Object.values(FFMPEG.files), 'bin/ffplay.exe', 'doc/ffmpeg.html'].map(file => `ffmpeg-build/${file}`));
+    makeZip('no-license', ['ffmpeg-build/bin/ffmpeg.exe', 'ffmpeg-build/bin/ffprobe.exe']);
     server = http.createServer((req, res) => fs.createReadStream(path.join(root, req.url)).pipe(res));
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 });
@@ -81,4 +86,27 @@ test('refuses a zip without models and a damaged download', async () => {
     await assert.rejects(install(dir, source('no-models')), /incomplete.*realesrgan-x4plus\.bin/);
     await assert.rejects(install(dir, { ...source('good'), size: 5 }), /damaged/);
     assert.ok(!fs.existsSync(dir));
+});
+
+test('installs FFmpeg with its license, and nothing else from the zip', async () => {
+    const dir = folder('ffmpeg');
+    assert.equal(await installFFmpeg(dir, sourceWithHash('ffmpeg')), true);
+    assert.deepEqual(fs.readdirSync(dir).sort(), Object.keys(FFMPEG.files).sort());
+    fs.rmSync(path.join(dir, 'ffmpeg-LICENSE.txt'));
+    await installFFmpeg(dir, sourceWithHash('ffmpeg'));
+    assert.deepEqual(missingFFmpeg(dir), []);
+});
+
+test('refuses an FFmpeg download that was changed or has no license', async () => {
+    const dir = folder('ffmpeg-bad');
+    await assert.rejects(installFFmpeg(dir, { ...source('ffmpeg'), sha256: '0'.repeat(64) }), /SHA-256/);
+    await assert.rejects(installFFmpeg(dir, sourceWithHash('no-license')), /ffmpeg-LICENSE\.txt/);
+    assert.deepEqual(fs.existsSync(dir) ? fs.readdirSync(dir) : [], []);
+});
+
+test('FFmpeg is version 8 or newer, from a fixed release, and its source is named', () => {
+    assert.ok(parseInt(FFMPEG.version, 10) >= 8);
+    assert.ok(FFMPEG.url.startsWith('https://github.com/') && FFMPEG.url.includes(`/${FFMPEG.version}/`));
+    const notice = fs.readFileSync(path.join(__dirname, '..', 'licenses', 'ffmpeg-SOURCE.txt'), 'utf8');
+    for (const text of ['GNU General Public License', `ffmpeg-${FFMPEG.version}.tar.xz`, `releases/tag/${FFMPEG.version}`]) assert.ok(notice.includes(text), text);
 });

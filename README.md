@@ -5,8 +5,8 @@
 Developed by **[Soubhik Sadhu](https://github.com/SoubhLance)**
 
 ![Version](https://img.shields.io/badge/version-2.0.0-orange)
-![Node.js](https://img.shields.io/badge/Node.js-18%2B-339933?logo=node.js&logoColor=white)
-![FFmpeg](https://img.shields.io/badge/FFmpeg-required-007808?logo=ffmpeg&logoColor=white)
+![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?logo=node.js&logoColor=white)
+![FFmpeg](https://img.shields.io/badge/FFmpeg-9.0-007808?logo=ffmpeg&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)
 
@@ -44,7 +44,8 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 - **Native-style File Browser** — Pick output directories without leaving the app
 - **Encode Queue** — FIFO job queue with live progress, speed and time left
 - **One-click Presets** — Web (720p), High Quality (1080p), 4K Master, GIF, Archive, and Audio-only
-- **Works Offline** — The font and all images are part of the app
+- **Notifications** — Windows tells you when an export ends while you use another program
+- **Works Offline** — FFmpeg, the AI models, the font and all images are part of the installed app
 - **Keyboard Shortcuts** — `Ctrl+O` Import, `Ctrl+E` Export, `Ctrl+N` Clear workspace
 - **Metadata Probe** — FFprobe integration for codec, resolution, FPS, and bitrate inspection
 
@@ -96,8 +97,8 @@ Real-ESRGAN NCNN Vulkan requires a Vulkan-compatible GPU. Without one, the AI op
 
 | Tool | Required | Notes |
 |---|---|---|
-| **Node.js** | Yes — v18+ | [nodejs.org](https://nodejs.org/) |
-| **FFmpeg** | Yes | Must be available on your system `PATH`. [ffmpeg.org](https://ffmpeg.org/download.html) |
+| **Node.js** | Yes — v22+ | [nodejs.org](https://nodejs.org/) |
+| **FFmpeg** | Yes, 8 or newer | On Windows, `node setup-tools.js` installs it into `tools/`. Elsewhere it must be on your `PATH` |
 | **Real-ESRGAN** | Optional | Enables AI upscaling. Installed via `node setup-tools.js` (Windows portable binary) |
 
 ---
@@ -112,7 +113,7 @@ cd VideoForge
 # 2. Install dependencies
 npm install
 
-# 3. (Optional) Install AI upscaling tools — Windows
+# 3. Get FFmpeg (Windows) and the AI upscaling tools
 node setup-tools.js
 
 # 4. Start the server
@@ -121,7 +122,9 @@ npm run dev
 
 Open **http://localhost:3000** in your browser.
 
-> A packaged Windows installer (Electron + NSIS) is planned — see [Roadmap](#roadmap).
+To run the desktop app instead, use `npm run electron`. To build the Windows installer, use `npm run dist:installer`. It ends up in `dist/`.
+
+**Windows is supported. The macOS version is untested**, and its build only starts by hand.
 
 ---
 
@@ -139,10 +142,10 @@ VideoForge/
 ├── job-control.js         # Tracks and stops running processes
 ├── encoders.js            # NVENC test and encoder choice
 ├── preview.js             # Direct playback, on-demand conversion and timeline pictures
-├── ai-tools.js            # Real-ESRGAN download and model list
+├── ai-tools.js            # Real-ESRGAN and FFmpeg downloads and file lists
 ├── security.js            # Request checks and content policy
 ├── preload.js             # Desktop bridge: import in place, folder dialog, history file
-├── setup-tools.js         # Auto-installer for the Real-ESRGAN portable binary
+├── setup-tools.js         # Downloads Real-ESRGAN and FFmpeg into tools/
 ├── package.json
 ├── public/
 │   ├── index.html         # Main UI — desktop shell layout
@@ -154,7 +157,8 @@ VideoForge/
 │   └── splash/            # Startup screen of the desktop app
 ├── docs/                  # Pictures for this page
 ├── models/                # The Recommended AI model and the Real-ESRGAN licenses
-├── tools/                 # Real-ESRGAN binary + its own models (auto-installed)
+├── licenses/              # License and source notice of the bundled FFmpeg
+├── tools/                 # FFmpeg, Real-ESRGAN and its models (auto-installed)
 ├── uploads/                # Copies of imported files in browser mode (auto-cleaned)
 ├── outputs/                # Exports in browser mode (never auto-cleaned)
 └── temp/                    # AI pipeline temporary frames
@@ -271,10 +275,11 @@ DAT and VOB files (VCD/DVD) are auto-detected and decoded as raw video/audio str
 
 | Issue | Solution |
 |---|---|
-| `FFmpeg not found` | Install FFmpeg and add it to your system PATH |
+| `FFmpeg not found` | Run `node setup-tools.js` (Windows), or install FFmpeg 8 or newer and add it to your PATH |
 | `AI upscaler unavailable` | Run `node setup-tools.js`, or install Real-ESRGAN manually into `tools/` |
 | `Port already in use` | Run on a different port: `PORT=3001 npm run dev` |
 | `Lost connection to server` | Check the terminal for errors; the server recovers from most crashes automatically |
+| Windows blocks the installer, or `npm run dist:installer` stops with `spawn UNKNOWN` | The installer is not code signed, and Smart App Control in Windows 11 blocks unsigned installers. Use a PC without Smart App Control, or a signed build |
 | `Conversion fails` | Check the encode queue error message; try a different format or quality preset |
 
 ---
@@ -282,7 +287,7 @@ DAT and VOB files (VCD/DVD) are auto-detected and decoded as raw video/audio str
 ## Roadmap
 
 - [x] Electron + NSIS packaged installer for Windows (`VideoForge Setup 2.0.0.exe`)
-- [ ] macOS Universal DMG packaging (Coming Soon — CI workflow setup ready)
+- [ ] macOS (untested, the build can be started by hand on GitHub)
 - [ ] Linux AppImage / Deb packaging (Coming Soon)
 - [ ] Batch conversion queue improvements
 
@@ -315,6 +320,8 @@ VideoForge is released under the **[MIT License](LICENSE)**. In short: you're fr
 ```
 Copyright (c) 2026 Soubhik Sadhu
 ```
+
+The Windows installer also contains FFmpeg as a separate program, under the **GNU GPL v3**. Its license, build details and source are in [licenses/ffmpeg-SOURCE.txt](licenses/ffmpeg-SOURCE.txt) and in **Help > About > Licenses**.
 
 ---
 
