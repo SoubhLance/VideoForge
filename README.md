@@ -1,5 +1,7 @@
 # 🎬 VideoForge
 
+> **Version 2.0 is ready on `main`, but not released yet.** The [releases page](https://github.com/SoubhLance/VideoForge/releases) still has version 1.0. **Version 1.0 deletes videos in its default `outputs` folder after about an hour**, so move your exports to another folder right away.
+
 **A local-first video conversion and AI upscaling workstation, built for footage nothing else will open.**
 
 Developed by **[Soubhik Sadhu](https://github.com/SoubhLance)**
@@ -95,7 +97,9 @@ Real-ESRGAN NCNN Vulkan requires a Vulkan-compatible GPU. Without one, the AI op
 
 ## Install on Windows
 
-1. Download `VideoForge Setup 2.0.0.exe` from the [releases page](https://github.com/SoubhLance/VideoForge/releases).
+These steps are for version 2.0, which is not released yet. Until then, you can [run it from the source code](#quick-start).
+
+1. When 2.0 is released, download `VideoForge Setup 2.0.0.exe` from the [releases page](https://github.com/SoubhLance/VideoForge/releases).
 2. Optional: check the file. Run this in PowerShell in the download folder, and compare the result with the SHA-256 given with the download:
 
    ```powershell
@@ -106,7 +110,7 @@ Real-ESRGAN NCNN Vulkan requires a Vulkan-compatible GPU. Without one, the AI op
 
 To remove it, use **Settings > Apps > Installed apps**. Your exported videos stay in `Videos\VideoForge`. Do not install the app into that folder.
 
-**Updating from 1.0:** install the new version over the old one. Version 1.0 kept its exports in an `outputs` folder inside its install folder. The installer moves them to `Videos\VideoForge` before it removes the old version, and never overwrites a file: a second `clip.mp4` becomes `clip_1.mp4`. If a video cannot be moved, the installer stops and the old version stays. Update soon: while it runs, version 1.0 deletes files in `outputs` that are older than one hour.
+**Updating from 1.0:** when 2.0 is released, install it over the old version. Version 1.0 kept its exports in an `outputs` folder inside its install folder. The installer moves them to `Videos\VideoForge` before it removes the old version, and never overwrites a file: a second `clip.mp4` becomes `clip_1.mp4`. If a video cannot be moved, the installer stops and the old version stays. Do not wait for the update to save your videos: while it runs, version 1.0 deletes files in `outputs` that are older than one hour.
 
 ### If Windows blocks VideoForge
 
@@ -148,7 +152,7 @@ npm run dev
 
 Open **http://localhost:3000** in your browser.
 
-To run the desktop app instead, use `npm run electron`. To build the Windows installer, use `npm run dist:installer`. It ends up in `dist/`. GitHub also builds it, installs it and tests it on every push to `v1.1-upgrade`, and attaches it to the run.
+To run the desktop app instead, use `npm run electron`. To build the Windows installer, use `npm run dist:installer`. It ends up in `dist/`. GitHub also builds it, installs it and tests it on every push to `main` and `v2.1`, and attaches it to the run.
 
 **Windows is supported. The macOS version is untested**, and its build only starts by hand.
 
