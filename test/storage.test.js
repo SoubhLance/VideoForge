@@ -147,14 +147,12 @@ for (const [name, clean] of Object.entries(cleaners)) {
             const job = addJob('busy', status);
             const frames = path.join(tempDir, 'busy');
             const frame = write(path.join(frames, 'frames_output', 'frame_000001.jpg'));
-            const preview = write(path.join(tempDir, 'preview_busy.mp4'));
-            makeOld(job.inputPath, frames, preview);
+            makeOld(job.inputPath, frames);
 
             clean();
 
             assert.ok(fs.existsSync(job.inputPath));
             assert.ok(fs.existsSync(frame));
-            assert.ok(fs.existsSync(preview));
             assert.ok(jobs.has('busy'));
         });
     }

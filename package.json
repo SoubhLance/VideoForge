@@ -1,6 +1,8 @@
 {
   "name": "videoforge",
-  "version": "1.0.0",
+  "version": "2.0.0",
+  "releaseName": "Dawn",
+  "license": "MIT",
   "description": "Video converter and upscaler powered by FFmpeg",
   "main": "main.js",
   "scripts": {
@@ -44,6 +46,8 @@
       "preload.js",
       "encoders.js",
       "preview.js",
+      "about.js",
+      "LICENSE",
       "ai-tools.js",
       "public/**/*",
       "build/*",
@@ -79,7 +83,7 @@
       "createStartMenuShortcut": true,
       "shortcutName": "VideoForge",
       "uninstallDisplayName": "VideoForge",
-      "artifactName": "VideoForge Setup 1.0.0.exe",
+      "artifactName": "VideoForge Setup ${version}.exe",
       "perMachine": false
     },
     "mac": {

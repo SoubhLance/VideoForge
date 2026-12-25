@@ -1,0 +1,168 @@
+/* ui.js - Small helpers for the page: texts, menus, popups, dialogs and messages. */
+
+const $ = (id) => document.getElementById(id);
+
+/** Create an element. Texts are set as text, so names of files are always safe. */
+function el(tag, props = {}, ...children) {
+    const { role, ...rest } = props;
+    const node = Object.assign(document.createElement(tag), rest);
+    if (role) node.setAttribute('role', role);
+    node.append(...children);
+    return node;
+}
+
+// ─── Texts ──────────────────────────────────────────────────────────
+function formatBytes(bytes) {
+    if (!bytes) return '0 MB';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+    const value = bytes / 1024 ** i;
+    return `${value.toFixed(value < 10 && i > 1 ? 1 : 0)} ${units[i]}`;
+}
+
+/** 18:04, or 1:02:03 */
+function formatClock(seconds) {
+    const s = Math.max(0, Math.floor(seconds || 0));
+    const two = (n) => String(n).padStart(2, '0');
+    const h = Math.floor(s / 3600);
+    return `${h ? `${h}:` : ''}${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
+}
+
+/** < 1 min, 45 min, 1 h 20 min, 8 h */
+function formatEstimate(seconds) {
+    if (seconds < 60) return '< 1 min';
+    const minutes = Math.round(seconds / 60);
+    if (minutes < 60) return `${minutes} min`;
+    const hours = Math.floor(minutes / 60);
+    return hours < 5 && minutes % 60 ? `${hours} h ${minutes % 60} min` : `${Math.round(minutes / 60)} h`;
+}
+
+/** A list of facts: { Label: value }. Empty values are left out. */
+function factList(facts) {
+    const list = el('dl', { className: 'facts' });
+    for (const [label, value] of Object.entries(facts)) {
+        if (value !== null && value !== undefined && value !== '') list.append(el('dt', { textContent: label }), el('dd', { textContent: value }));
+    }
+    return list;
+}
+
+// ─── Menus and popups ───────────────────────────────────────────────
+let popup = null; // { node, anchor }
+
+function closePopup(returnFocus = false) {
+    if (!popup) return;
+    const { node, anchor } = popup;
+    popup = null;
+    node.remove();
+    anchor.setAttribute('aria-expanded', 'false');
+    if (returnFocus) anchor.focus();
+}
+
+/** Show a node next to its button. A second click on the button closes it. */
+function openPopup(anchor, node) {
+    const wasOpen = popup?.anchor === anchor;
+    closePopup();
+    if (wasOpen) return;
+    node.classList.add('popup');
+    document.body.append(node);
+    const at = anchor.getBoundingClientRect();
+    const { width, height } = node.getBoundingClientRect();
+    node.style.left = `${Math.max(10, Math.min(at.left, innerWidth - width - 10))}px`;
+    node.style.top = `${at.bottom + 4 + height < innerHeight ? at.bottom + 4 : at.top - height - 4}px`;
+    anchor.setAttribute('aria-expanded', 'true');
+    popup = { node, anchor };
+}
+
+/** items: { label, action, checked } or null for a line */
+function openMenu(anchor, items) {
+    const menu = el('div', { role: 'menu' });
+    for (const item of items) {
+        if (!item) {
+            menu.append(el('hr'));
+            continue;
+        }
+        const button = el('button', { type: 'button', textContent: item.label, role: 'checked' in item ? 'menuitemradio' : 'menuitem' });
+        if ('checked' in item) button.setAttribute('aria-checked', item.checked);
+        button.addEventListener('click', () => { closePopup(true); item.action(); });
+        menu.append(button);
+    }
+    menu.addEventListener('keydown', (e) => {
+        const buttons = [...menu.querySelectorAll('button')];
+        const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+        if (!step) return;
+        e.preventDefault();
+        buttons.at((buttons.indexOf(document.activeElement) + step) % buttons.length).focus();
+    });
+    openPopup(anchor, menu);
+    if (popup) menu.querySelector('button').focus();
+}
+
+document.addEventListener('pointerdown', (e) => {
+    if (popup && !popup.node.contains(e.target) && !popup.anchor.contains(e.target)) closePopup();
+});
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closePopup(true);
+    if (e.key === 'Tab') closePopup();
+});
+window.addEventListener('resize', () => closePopup());
+
+// ─── Dialogs ────────────────────────────────────────────────────────
+const closeOnOutsideClick = (dialog) => dialog.addEventListener('pointerdown', (e) => {
+    const box = dialog.getBoundingClientRect();
+    const inside = e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom;
+    if (e.target === dialog && !inside) dialog.close();
+});
+
+/**
+ * Open a dialog. buttons: { label, action, main }. An action that returns false keeps it open.
+ * Esc and a click outside close it.
+ */
+function openDialog(title, body, { width = 460, buttons = [], onClose = () => {} } = {}) {
+    const foot = el('div', { className: 'dialog-foot' });
+    const dialog = el('dialog', { className: 'dialog' }, el('h2', { textContent: title }), el('div', { className: 'dialog-body' }, body), foot);
+    dialog.style.setProperty('--width', `${width}px`);
+    dialog.setAttribute('aria-label', title);
+    for (const { label, action, main } of [...buttons, ...(buttons.some(b => b.main) ? [] : [{ label: 'Close' }])]) {
+        const button = el('button', { type: 'button', className: 'btn', textContent: label, autofocus: Boolean(main) });
+        button.addEventListener('click', async () => { if (await action?.() !== false) dialog.close(); });
+        foot.append(button);
+    }
+    closeOnOutsideClick(dialog);
+    dialog.addEventListener('close', () => { dialog.remove(); onClose(); });
+    document.body.append(dialog);
+    dialog.showModal();
+    return dialog;
+}
+
+/** Ask a question. Resolves to true or false. */
+function ask(title, text, yes) {
+    return new Promise((resolve) => {
+        openDialog(title, el('p', { textContent: text }), {
+            buttons: [{ label: 'Cancel' }, { label: yes, main: true, action: () => resolve(true) }],
+            onClose: () => resolve(false), // does nothing after a yes
+        });
+    });
+}
+
+// ─── Messages ───────────────────────────────────────────────────────
+let toastTimer = null;
+
+function showToast(text, isError = false) {
+    document.querySelector('.toast')?.remove();
+    const toast = el('div', { className: `toast${isError ? ' bad' : ''}`, textContent: text, role: isError ? 'alert' : 'status', popover: 'manual' });
+    document.body.append(toast);
+    toast.showPopover(); // above open dialogs
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.remove(), isError ? 8000 : 3000);
+}
+const showError = (text) => showToast(text, true);
+
+/** Fetch from the server. Throws the server's own message. */
+async function request(url, body, signal) {
+    const res = await fetch(url, body ? {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
+    } : { signal });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'The server did not answer correctly.');
+    return res;
+}
+const getJson = async (...args) => (await request(...args)).json();

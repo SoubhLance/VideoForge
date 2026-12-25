@@ -13,6 +13,10 @@ contextBridge.exposeInMainWorld('videoforge', {
         return filePath ? ipcRenderer.invoke('import-file', filePath) : null;
     },
 
+    /** A finished export, by its id. */
+    openExport: (id) => ipcRenderer.invoke('open-export', id),
+    showExport: (id) => ipcRenderer.invoke('show-export', id),
+
     /** History and recent files. Kept in a file, because localStorage depends on the port. */
     loadLibrary: () => ipcRenderer.invoke('load-library'),
     saveLibrary: (library) => ipcRenderer.invoke('save-library', library),

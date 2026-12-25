@@ -3,7 +3,6 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const paths = require('./paths');
-const settings = require('./settings');
 const { TOKEN_HEADER } = require('./security');
 
 // Exports go to the user's Videos folder. Uploads and temp files stay in app data.
@@ -51,8 +50,7 @@ async function startServer() {
 
 async function startApp() {
     registerIpc();
-    applyTheme(settings.load());
-    settings.onChange(applyTheme);
+    nativeTheme.themeSource = 'dark'; // title bar and system dialogs
     await showSplash(); // everything else starts behind it
 
     try {
@@ -127,12 +125,6 @@ function showApp() {
     splashWindow?.destroy();
 }
 
-/** Title bar, system dialogs and window background follow the theme. */
-function applyTheme({ theme }) {
-    nativeTheme.themeSource = theme === 'arctic' ? 'light' : 'dark';
-    mainWindow?.setBackgroundColor(settings.THEMES[theme]);
-}
-
 function registerIpc() {
     ipcMain.on('splash-done', endSplash);
 
@@ -159,6 +151,21 @@ function registerIpc() {
         }
     });
 
+    // The page names an export by its id, never by a path
+    const exportPath = (id) => {
+        const job = serverModule.jobs.get(id);
+        return job?.status === 'done' ? job.outputPath : null;
+    };
+    handle('open-export', async (id) => {
+        const file = exportPath(id);
+        return file ? shell.openPath(file) : 'The export was not found.';
+    });
+    handle('show-export', (id) => {
+        const file = exportPath(id);
+        if (file) shell.showItemInFolder(file);
+        return Boolean(file);
+    });
+
     handle('load-library', () => {
         try {
             return JSON.parse(fs.readFileSync(libraryFile, 'utf8'));
@@ -172,14 +179,15 @@ function registerIpc() {
 function createWindow() {
     appPainted = false;
     mainWindow = new BrowserWindow({
-        width: 1280,
-        height: 850,
-        minWidth: 900,
-        minHeight: 650,
-        title: 'VideoForge — Video Converter & Upscaler',
+        width: 1440,
+        height: 900,
+        useContentSize: true,
+        minWidth: 960,
+        minHeight: 620,
+        title: 'VideoForge',
         icon: path.join(__dirname, 'build', 'icon.ico'),
         autoHideMenuBar: true,
-        backgroundColor: settings.THEMES[settings.load().theme],
+        backgroundColor: '#0b0c0e',
         show: false,
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),

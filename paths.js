@@ -4,7 +4,7 @@
  *   exports/  finished videos. Belong to the user, never cleaned.
  *   uploads/  copies of imported files. App-owned, may be cleaned.
  *   temp/     AI frames and previews. App-owned, may be cleaned.
- *   settings.json  the user's choices, such as the theme.
+ *   settings.json  the user's choices, such as the export folder.
  *
  * main.js calls configure() before loading the server. In browser mode
  * (npm start) the defaults below keep everything in the project folder.

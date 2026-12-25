@@ -4,11 +4,11 @@
  */
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { startServer, probe, root, breakEncoder } = require('./helpers');
+const { startServer, probe, isRunning, root, breakEncoder } = require('./helpers');
 const { chooseEncoders } = require('../encoders');
 
 let server, encoders;
@@ -50,7 +50,7 @@ test('import, preview, export, cancel and cleanup leave the source untouched', a
     assert.equal(originalName, 'holiday.avi');
     assert.equal(size, fs.statSync(source).size);
     assert.deepEqual(fs.readdirSync(path.join(server.workDir, 'uploads')), []); // no copy
-    assert.equal((await server.api(`/api/probe/${id}`)).preview, 'clip');
+    assert.equal((await server.api(`/api/probe/${id}`)).preview, 'stream');
     assert.equal((await fetch(`${server.base}/api/preview/${id}`)).status, 200);
 
     // Export into the source's own folder, with the source's own name and type
@@ -98,10 +98,10 @@ for (const [name, args, expected] of [
     ['b.mkv', X264, 'direct'],
     ['c.mov', X264, 'direct'],
     ['d.webm', ['-c:v', 'libvpx'], 'direct'],
-    ['e.mp4', ['-c:v', 'mpeg4'], 'clip'], // right container, wrong codec
-    ['f.mp4', ['-c:v', 'libx264', '-pix_fmt', 'yuv420p10le'], 'clip'],
-    ['g.avi', X264, 'clip'],
-    ['h.mpg', ['-r', '25', '-c:v', 'mpeg2video'], 'clip'],
+    ['e.mp4', ['-c:v', 'mpeg4'], 'stream'], // right container, wrong codec
+    ['f.mp4', ['-c:v', 'libx264', '-pix_fmt', 'yuv420p10le'], 'stream'],
+    ['g.avi', X264, 'stream'],
+    ['h.mpg', ['-r', '25', '-c:v', 'mpeg2video'], 'stream'],
 ]) {
     test(`preview of ${name} is ${expected}`, async () => {
         const { id } = server.app.importFile(make(name, ...TINY, ...args));
@@ -119,17 +119,92 @@ test('direct preview serves parts of the original', async () => {
     assert.deepEqual(Buffer.from(await res.arrayBuffer()), fs.readFileSync(file).subarray(10, 20));
 });
 
-test('the preview clip is short, and made once for several requests', async () => {
-    const file = make('long.avi', '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=10:d=90', '-c:v', 'mpeg4');
-    const { id } = server.app.importFile(file);
-    const started = server.spawned.length;
-    const responses = await Promise.all([1, 2, 3].map(() => fetch(`${server.base}/api/preview/${id}`)));
-    const bodies = await Promise.all(responses.map(async r => Buffer.from(await r.arrayBuffer())));
-    assert.ok(bodies[0].length > 0 && bodies.every(b => b.equals(bodies[0])));
-    assert.equal(server.spawned.slice(started).filter(p => p.spawnargs.includes('-t')).length, 1);
-    const clip = path.join(root, 'clip.mp4');
-    fs.writeFileSync(clip, bodies[0]);
-    assert.ok(Math.abs(probe(clip).format.duration - 30) < 0.5);
+/** Read a preview stream, whole or only its start, into a file. */
+async function readPreview(id, from, name) {
+    const res = await fetch(`${server.base}/api/preview/${id}?from=${from}`);
+    assert.equal(res.status, 200);
+    const file = path.join(root, name);
+    fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+    const { streams } = probe(file);
+    return { file, video: streams.find(s => s.codec_type === 'video'), audio: streams.find(s => s.codec_type === 'audio') };
+}
+const previewProcesses = () => server.spawned.filter(p => p.spawnargs.includes('pipe:1') && isRunning(p.pid));
+async function until(check) {
+    for (const end = Date.now() + 10000; !check();) {
+        assert.ok(Date.now() < end, `still waiting for ${check}`);
+        await new Promise(r => setTimeout(r, 20));
+    }
+}
+
+test('the preview starts anywhere, with square pixels and sound of the same length', async () => {
+    const source = make('vcd.mpg', '-f', 'lavfi', '-i', 'testsrc2=s=352x288:r=25:d=20', '-f', 'lavfi', '-i', 'sine=d=20:r=44100',
+        '-vf', 'setsar=178/163', '-c:v', 'mpeg1video', '-c:a', 'mp2');
+    const { id } = server.app.importFile(source);
+    for (const [from, seconds] of [[0, 20], [12, 8], [12, 8]]) {
+        const { video, audio } = await readPreview(id, from, 'part.mp4');
+        assert.equal(video.codec_name, 'h264');
+        assert.equal(video.sample_aspect_ratio, '1:1');
+        assert.ok(Math.abs(video.width / video.height - 4 / 3) < 0.02, `${video.width}x${video.height}`);
+        for (const { start_time, duration } of [video, audio]) {
+            assert.ok(Math.abs(start_time) < 0.1, `from ${from} starts at ${start_time}`);
+            assert.ok(Math.abs(duration - seconds) < 0.4, `from ${from} lasts ${duration}`);
+        }
+    }
+    // The sound starts together with the picture, not only the track: no silence in front
+    const { file } = await readPreview(id, 12, 'part.mp4');
+    const { stderr } = spawnSync('ffmpeg', ['-i', file, '-t', '2', '-af', 'volumedetect', '-vn', '-f', 'null', '-'], { encoding: 'utf8' });
+    assert.ok(Number(stderr.match(/mean_volume: (-?[\d.]+)/)[1]) > -40, stderr);
+    for (const from of ['-1', 'x', 'Infinity']) assert.equal((await fetch(`${server.base}/api/preview/${id}?from=${from}`)).status, 400);
+    assert.deepEqual(fs.readdirSync(path.join(server.workDir, 'temp')).filter(name => name.includes('preview')), []); // nothing saved
+});
+
+test('a new seek or a closed player stops the old FFmpeg', async () => {
+    const { id } = server.app.importFile(make('long.avi', '-f', 'lavfi', '-i', 'testsrc2=s=640x480:r=25:d=120', '-c:v', 'mpeg4', '-q:v', '5'));
+    const open = async (from) => {
+        const controller = new AbortController();
+        const res = await fetch(`${server.base}/api/preview/${id}?from=${from}`, { signal: controller.signal });
+        const reader = res.body.getReader();
+        await reader.read();
+        return controller;
+    };
+    await open(0);
+    assert.equal(previewProcesses().length, 1);
+    const second = await open(60);
+    await until(() => previewProcesses().length === 1); // the first one is gone
+    second.abort();
+    await until(() => previewProcesses().length === 0);
+});
+
+test('timeline frames are small pictures', async () => {
+    const { id } = server.app.importFile(server.makeClip({ seconds: 20 }));
+    for (const index of [0, 11]) {
+        const res = await fetch(`${server.base}/api/frame/${id}/${index}`);
+        assert.equal(res.headers.get('content-type'), 'image/jpeg');
+        assert.deepEqual([...new Uint8Array(await res.arrayBuffer())].slice(0, 2), [0xff, 0xd8]);
+    }
+    for (const index of [-1, 12, 'x']) assert.equal((await fetch(`${server.base}/api/frame/${id}/${index}`)).status, 404);
+});
+
+test('a disc with 25 pictures per second does not say 50', async () => {
+    // Two fields per picture: r_frame_rate says 50, avg_frame_rate says 25
+    const file = make('fields.mkv', '-f', 'lavfi', '-i', 'testsrc2=s=352x288:r=50:d=4', '-vf', 'interlace', '-c:v', 'libx264', '-flags', '+ildct+ilme', '-x264-params', 'tff=1');
+    const { fps } = (await server.api(`/api/probe/${server.app.importFile(file).id}`)).video;
+    assert.equal(fps, '25');
+    const { pickFrameRate, describeSource } = require('../ai-upscaler');
+    const vcd = { codec_type: 'video', codec_name: 'mpeg1video', width: 352, height: 288, r_frame_rate: '50/1', avg_frame_rate: '25/1' };
+    assert.equal(pickFrameRate(vcd), '25/1');
+    assert.equal(describeSource({ streams: [vcd], format: { duration: 10, format_name: 'mpeg' } }).fps, '25/1'); // AI export, estimate and preview
+});
+
+test('one file can be exported several times at once', async () => {
+    const { id } = server.app.importFile(server.makeClip({ seconds: 2 }));
+    const started = await Promise.all([1, 2, 3].map(() => server.convert(id, { newJob: true, outputName: 'same' })));
+    assert.equal(new Set([id, ...started.map(s => s.id)]).size, 4);
+    const names = [];
+    for (const { id: jobId } of started) names.push((await server.waitFor(jobId, ['done'])).outputFileName);
+    assert.equal(new Set(names).size, 3);
+    await server.api('/api/clear-cache', { keep: id });
+    assert.equal((await server.api(`/api/probe/${id}`)).preview, 'stream'); // the open file still works
 });
 
 // ─── Encoder choice ─────────────────────────────────────────────────

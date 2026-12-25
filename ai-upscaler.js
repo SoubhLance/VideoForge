@@ -8,7 +8,7 @@
  * Real-ESRGAN exits with code 0 even when the GPU fails or a frame is missing,
  * so every frame is checked here.
  */
-const { spawn } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -278,6 +278,24 @@ function watchDamage(reader, seek, offset, damage) {
 }
 
 // ─── Read frames ────────────────────────────────────────────────────
+/**
+ * A damaged sound packet can look like another sound format. FFmpeg then starts its filters
+ * again, which puts silence as long as the whole video so far into the sound. FFmpeg 8 can
+ * drop such packets, but it trusts the first one. So the first ones must all look the same.
+ */
+function dropOtherSound(job, ffmpegPath) {
+    return new Promise((resolve) => {
+        const option = ['-drop_changed:a', '1'];
+        execFile(ffmpegPath, ['-hide_banner', '-nostats', '-nostdin', ...option, ...sourceArgs(job), '-map', '0:a:0', '-af', 'ashowinfo', '-frames:a', '20', '-f', 'null', '-'],
+            { windowsHide: true, timeout: 20000, maxBuffer: 1e7 }, (err, stdout, stderr) => {
+                const shown = [...stderr.matchAll(/ n:(\d+) .* fmt:(\S+) .*chlayout:(\S+) rate:(\d+)/g)].map(m => m.slice(2).join());
+                const stream = stderr.match(/Stream #0.*Audio: .*?, (\d+) Hz, (\w+)/);
+                const fits = shown.length >= 10 && shown[0].endsWith(`,${stream?.[2]},${stream?.[1]}`);
+                resolve(!err && fits ? option : []);
+            });
+    });
+}
+
 const sourceArgs = (job) => ['-max_error_rate', '1', ...(job.inputExt === '.dat' ? ['-f', 'mpeg'] : []), '-i', job.inputPath];
 
 const clockArgs = (source) => (source.steadyClock ? ['-copyts', '-start_at_zero'] : []);
@@ -412,6 +430,7 @@ async function upscaleChunk(job, ai, model, scale, chunk, state) {
     let reason = '';
     for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
         const upscaler = startUpscaler(job, ai, model, scale, state.level, chunk);
+        if (state.onOutput) upscaler.proc.stderr.on('data', state.onOutput);
         const code = await upscaler.done;
         control.throwIfCancelled(job);
 
@@ -452,7 +471,7 @@ function startWriter(job, options, source, encoder, { picture, frame }) {
         '-af', `${source.steadyClock ? `a${skipWrongTimes('select', 0)},` : ''}aresample=async=1:first_pts=0`, // keeps a late start and gaps in the sound
     ] : [];
     const writer = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-progress', 'pipe:1', ...clockArgs(source),
-        '-f', 'image2pipe', '-c:v', 'png', '-framerate', source.fps, '-i', 'pipe:0', ...sourceArgs(job),
+        '-f', 'image2pipe', '-c:v', 'png', '-framerate', source.fps, '-i', 'pipe:0', ...source.dropOtherSound, ...sourceArgs(job),
         '-map', '0:v:0', '-vf', filters.join(','), '-c:v', encoder, ...encoderOptions(encoder, format, settings),
         ...audio, ...settings.extraArgs, partPath], { stdio: ['pipe', 'pipe', 'pipe'] });
 
@@ -564,6 +583,7 @@ async function processVideoWithAI(job, options) {
         job.stage = 'Reading the video';
         const source = await probeSource(job.inputPath);
         source.steadyClock = await hasSteadyClock(job.inputPath, source);
+        source.dropOtherSound = source.hasAudio ? await dropOtherSound(job, options.ffmpegPath) : [];
         const size = outputSize(source, options.scale, options.resolution);
         const encoder = await pickEncoder(options, size.frame);
         control.throwIfCancelled(job);
@@ -632,7 +652,7 @@ function measureSpeed(times) {
 
 /** Upscale a few frames for real and work out how long the whole video takes. */
 async function estimateTime(target, options) {
-    const job = { inputPath: target.inputPath, inputExt: target.inputExt };
+    const job = Object.assign(options.task || {}, { inputPath: target.inputPath, inputExt: target.inputExt });
     const model = { ...MODELS[options.model], dir: options.ai.models[options.model] };
     const dir = path.join(TEMP_DIR, `estimate_${target.id}`);
     try {
@@ -666,7 +686,61 @@ async function estimateTime(target, options) {
     }
 }
 
+// ─── One frame, to compare before and after ─────────────────────────
+/** Save a PNG as a JPEG of the given size. */
+async function toJpeg(job, ffmpegPath, input, output, { width, height }) {
+    const convert = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostdin', '-i', input,
+        '-vf', `scale=${width}:${height}:flags=lanczos+accurate_rnd,setsar=1`, '-pix_fmt', 'yuvj444p', '-q:v', '2', output],
+    { stdio: ['ignore', 'ignore', 'pipe'] });
+    if (await convert.done !== 0) throw new Error(`Could not save the picture: ${lastLine(convert.output)}`);
+    return fs.promises.readFile(output);
+}
+
+/**
+ * The frame at options.at, before and after, made like an export makes it.
+ * task is cancelled like a job. options: { ai, ffmpegPath, model, scale, resolution, deinterlace, denoise, at }
+ * Returns JPEGs: { before, after, from: { width, height }, to: { width, height } }
+ */
+async function upscaleFrame(task, target, options, onProgress = () => {}) {
+    const job = Object.assign(task, { inputPath: target.inputPath, inputExt: target.inputExt });
+    const model = { ...MODELS[options.model], dir: options.ai.models[options.model] };
+    const dir = path.join(TEMP_DIR, `compare_${target.id}`);
+    const readFrame = async (source, filters, name) => {
+        const reader = startReader(job, options.ffmpegPath, source, filters, new DamageLog(), { seek: options.at, frames: 1 });
+        const frames = (async function* () {
+            for await (const png of readPngs(reader.proc.stdout)) yield { png, repeat: 1 };
+        })();
+        const chunk = await readChunk(frames, path.join(dir, name), 1, 1).finally(() => stop(reader));
+        control.throwIfCancelled(job);
+        if (!chunk) throw new Error('There is no readable picture at this position.');
+        return chunk;
+    };
+    const fileOf = (chunk, folder) => path.join(chunk[folder], chunk.names[0]);
+
+    try {
+        const source = await probeSource(job.inputPath);
+        const from = outputSize(source, 1, 'source').picture;
+        const to = outputSize(source, options.scale, options.resolution).picture;
+        const original = await readFrame(source, {}, 'original');
+        const before = await toJpeg(job, options.ffmpegPath, fileOf(original, 'inDir'), path.join(dir, 'before.jpg'), from);
+
+        const chunk = await readFrame(source, options, 'cleaned');
+        await upscaleChunk(job, options.ai, model, options.scale, chunk, {
+            level: 0,
+            onOutput: (data) => {
+                const percent = String(data).match(/([\d.]+)%/);
+                if (percent) onProgress(Math.round(Number(percent[1])));
+            },
+        });
+        const after = await toJpeg(job, options.ffmpegPath, fileOf(chunk, 'outDir'), path.join(dir, 'after.jpg'), to);
+        return { before, after, from: { width: source.width, height: source.height }, to };
+    } finally {
+        removeFolder(dir);
+    }
+}
+
 module.exports = {
-    checkAIAvailability, processVideoWithAI, estimateTime,
+    checkAIAvailability, processVideoWithAI, estimateTime, upscaleFrame,
+    sourceArgs, clockArgs, skipWrongTimes, hasSteadyClock, toNumber,
     parseGpus, gpuRank, pickFrameRate, describeSource, outputSize, upscalerSettings, measureSpeed, MODELS, limits, TEMP_DIR,
 };

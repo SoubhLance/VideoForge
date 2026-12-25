@@ -48,8 +48,8 @@ module.exports = async function afterPack(context) {
             OriginalFilename: 'VideoForge.exe',
             LegalCopyright: 'Copyright © 2024-2026 VideoForge. All rights reserved.',
         },
-        'file-version': '1.0.0',
-        'product-version': '1.0.0',
+        'file-version': context.packager.appInfo.version,
+        'product-version': context.packager.appInfo.version,
     });
 
     console.log('  • executable branding complete');

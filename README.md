@@ -4,7 +4,7 @@
 
 Developed by **[Soubhik Sadhu](https://github.com/SoubhLance)**
 
-![Version](https://img.shields.io/badge/version-1.0.0-orange)
+![Version](https://img.shields.io/badge/version-2.0.0-orange)
 ![Node.js](https://img.shields.io/badge/Node.js-18%2B-339933?logo=node.js&logoColor=white)
 ![FFmpeg](https://img.shields.io/badge/FFmpeg-required-007808?logo=ffmpeg&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -24,7 +24,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 
 ## Screenshots
 
-**Workstation UI** — dark-themed desktop layout with format selection, encoder profile, deinterlacing, and neural upscaling controls in the inspector panel:
+**Editor** — preview, timeline and queue, with the export settings on the right:
 
 <img width="1919" height="953" alt="image" src="https://github.com/user-attachments/assets/beb76d4f-30fd-4996-8301-af9e7cdfd5d4" />
 
@@ -39,11 +39,11 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 - **Deinterlacing** — YADIF filter for fixing interlacing artifacts on old DAT/VOB/VHS-sourced video
 - **Honest AI Status** — AI options are disabled when Real-ESRGAN or a compatible GPU is missing, never replaced by a plain resize
 - **Damaged Sources** — AI exports go on past damaged frames, stay in sync and list the damaged times in the report
-- **Live Preview** — Built-in player with timeline scrubbing and timecode display
+- **Full-length Preview** — Every file plays from the timeline. Old formats are converted while you watch, never as a whole file first
+- **Upscale Preview** — Compare one frame before and after AI upscaling, before a long export
 - **Native-style File Browser** — Pick output directories without leaving the app
 - **Encode Queue** — FIFO job queue with real-time progress via Server-Sent Events
 - **One-click Presets** — Web (720p), High Quality (1080p), 4K Master, GIF, Archive, and Audio-only
-- **Five Themes** — Dark (default), Dusk, Ocean, Forest and Arctic. The choice is saved
 - **Works Offline** — The font and all images are part of the app
 - **Keyboard Shortcuts** — `Ctrl+O` Import, `Ctrl+E` Export, `Ctrl+N` Clear workspace
 - **Metadata Probe** — FFprobe integration for codec, resolution, FPS, and bitrate inspection
@@ -133,10 +133,11 @@ VideoForge/
 ├── ai-upscaler.js         # Real-ESRGAN integration — GPU check, chunked upscaling, time estimate
 ├── paths.js               # Where exports, uploads and temp files are stored
 ├── storage.js             # Safe cleanup and export naming
-├── settings.js            # Saved choices, such as the theme
+├── settings.js            # The saved export folder
+├── about.js               # Licenses and system info for the About popup
 ├── job-control.js         # Tracks and stops running processes
 ├── encoders.js            # NVENC test and encoder choice
-├── preview.js             # Direct playback or a short preview clip
+├── preview.js             # Direct playback, on-demand conversion and timeline pictures
 ├── ai-tools.js            # Real-ESRGAN download and model list
 ├── security.js            # Request checks and content policy
 ├── preload.js             # Desktop bridge: import in place, folder dialog, history file
@@ -144,10 +145,10 @@ VideoForge/
 ├── package.json
 ├── public/
 │   ├── index.html         # Main UI — desktop shell layout
-│   ├── app.js             # Frontend logic — upload, preview, convert, folder browser
-│   ├── styles.css         # Layout, dialogs, animations
-│   ├── themes.css         # Font and the colours of the five themes
-│   ├── themes.js          # Theme buttons
+│   ├── app.js             # Import, export settings, queue, menus
+│   ├── styles.css         # Colors and layout
+│   ├── player.js          # Playback, timeline and before/after
+│   ├── ui.js              # Menus, dialogs and messages
 │   ├── fonts/             # Hanken Grotesk and its license
 │   └── splash/            # Startup screen of the desktop app
 ├── models/                # The Recommended AI model and the Real-ESRGAN licenses
@@ -167,7 +168,7 @@ VideoForge/
 |---|---|---|
 | `PORT` | `3000` | Server port. The desktop app uses a free port if it is taken |
 
-**Output directory** — the desktop app saves to `Videos/VideoForge` and browser mode saves to `outputs/`. Existing files are never overwritten. To change it, click **Choose…** in Export Settings to pick any writable directory. The server validates write permissions before accepting.
+**Output directory** — the desktop app saves to `Videos/VideoForge` and browser mode saves to `outputs/`. Existing files are never overwritten. To change it, click **Change** next to Save to and pick any writable directory. The choice is saved. The server validates write permissions before accepting.
 
 **Quality presets**
 
@@ -217,7 +218,12 @@ VideoForge uses the fastest tile and thread settings from these tests. It saves 
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/api/upload` | Upload a copy (browser mode; the desktop app reads files in place) |
-| `GET` | `/api/preview/:id` | Short preview clip for formats the player cannot open |
+| `GET` | `/api/preview/:id` | The video from `?from=seconds` on, converted while it is watched |
+| `GET` | `/api/frame/:id/:index` | One of 12 small pictures for the timeline |
+| `POST` | `/api/compare` | Upscale one frame. Replies with progress lines |
+| `GET` | `/api/compare/:id/:side` | The frame `before` or `after` |
+| `GET` | `/api/licenses` | License texts |
+| `GET` | `/api/system-info` | Version, GPU and FFmpeg, for bug reports |
 | `GET` | `/api/probe/:id` | Get video metadata (FFprobe) |
 | `GET` | `/api/stream/:id` | Stream uploaded video for preview |
 | `POST` | `/api/convert` | Start a conversion/upscaling job |
@@ -229,8 +235,6 @@ VideoForge uses the fastest tile and thread settings from these tests. It saves 
 | `POST` | `/api/ai-estimate` | Time a few frames and estimate an AI export |
 | `GET` | `/api/output-path` | Get the current output directory |
 | `POST` | `/api/set-output-path` | Set a custom output directory |
-| `GET` | `/api/settings` | Get the saved settings |
-| `POST` | `/api/settings` | Change settings, for example `{"theme":"ocean"}` |
 | `GET` | `/api/browse-dirs` | Browse folders (browser mode only) |
 
 The server only accepts connections from this computer. In the desktop app, every request also needs a token that is created at each start.
@@ -272,7 +276,7 @@ DAT and VOB files (VCD/DVD) are auto-detected and decoded as raw video/audio str
 
 ## Roadmap
 
-- [x] Electron + NSIS packaged installer for Windows (`VideoForge Setup 1.0.0.exe`)
+- [x] Electron + NSIS packaged installer for Windows (`VideoForge Setup 2.0.0.exe`)
 - [ ] macOS Universal DMG packaging (Coming Soon — CI workflow setup ready)
 - [ ] Linux AppImage / Deb packaging (Coming Soon)
 - [ ] Batch conversion queue improvements

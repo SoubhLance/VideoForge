@@ -365,3 +365,85 @@ test('the estimate times real frames, leaves nothing behind and waits for no one
     await server.api(`/api/cancel/${other}`, {});
     await assert.rejects(server.api('/api/ai-estimate', { ...options, aiModel: 'x' }), /Invalid AI model/);
 });
+
+test('a damaged sound packet with another format does not add silence', async () => {
+    const clip = mpeg('format.mpg');
+    const data = fs.readFileSync(clip);
+    // Mark one stereo packet as mono. Its length stays the same.
+    let at = Math.floor(data.length / 2);
+    while (!(data[at] === 0xFF && data[at + 1] === 0xFD && (data[at + 2] & 0x0C) === 0 && data[at + 2] >> 4 > 4)) at++;
+    data[at + 3] ^= 0xC0;
+    fs.writeFileSync(clip, data);
+    const { job } = await upscale(clip, { outputName: 'format' });
+    const packets = execFileSync('ffprobe', ['-v', 'error', '-count_packets', '-select_streams', 'a:0', '-show_entries', 'stream=nb_read_packets',
+        '-of', 'csv=p=0', job.outputPath]).toString();
+    assert.ok(Math.abs(parseInt(packets, 10) * 1024 / 44100 - 6) < 0.2, packets);
+});
+
+test('a recording that starts in the middle of a sound packet keeps its sound', async () => {
+    const clip = mpeg('cut.mpg');
+    const data = fs.readFileSync(clip);
+    let at = 0;
+    while (!(data[at] === 0xFF && data[at + 1] === 0xFD && (data[at + 2] & 0x0C) === 0 && data[at + 2] >> 4 > 4)) at++;
+    data[at + 3] ^= 0xC0; // the first packet looks like mono
+    fs.writeFileSync(clip, data);
+    const { job } = await upscale(clip, { outputName: 'cut' });
+    const { stderr } = spawnSync('ffmpeg', ['-i', job.outputPath, '-ss', '2', '-af', 'volumedetect', '-vn', '-f', 'null', '-'], { encoding: 'utf8' });
+    assert.ok(Number(stderr.match(/mean_volume: (-?[\d.]+)/)?.[1]) > -40, stderr);
+});
+
+// ─── One frame, before and after ────────────────────────────────────
+const compareFrame = async (id, options = {}, signal) => {
+    const res = await fetch(`${server.base}/api/compare`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+        body: JSON.stringify({ id, at: 1, upscaleMode: '2x', aiModel: 'animation', ...options }),
+    });
+    return res;
+};
+const linesOf = async (res) => (await res.text()).trim().split('\n').map(line => JSON.parse(line));
+const upscalersStarted = () => server.spawned.filter(p => p.spawnargs.some(a => String(a).includes('fake-realesrgan')) && p.spawnargs.includes('-i')).length;
+
+test('compare gives the same frame before and after, and makes it once', async () => {
+    const { id } = server.app.importFile(server.makeClip({ seconds: 2 }));
+    const lines = await linesOf(await compareFrame(id));
+    const { key, from, to } = lines.at(-1);
+    assert.deepEqual([from, to], [{ width: 320, height: 240 }, { width: 640, height: 480 }]);
+    for (const [side, width] of [['before', 320], ['after', 640]]) {
+        const res = await fetch(`${server.base}/api/compare/${id}/${side}?key=${encodeURIComponent(key)}`);
+        const file = path.join(root, `${side}.jpg`);
+        fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+        assert.equal(probe(file).streams[0].width, width);
+    }
+    const { stderr } = spawnSync('ffmpeg', ['-i', path.join(root, 'before.jpg'), '-i', path.join(root, 'after.jpg'),
+        '-lavfi', '[1:v]scale=320:240[b];[0:v][b]psnr', '-f', 'null', '-'], { encoding: 'utf8' });
+    assert.ok(Number(stderr.match(/average:([\d.]+|inf)/)[1].replace('inf', '99')) > 25, stderr);
+
+    const count = upscalersStarted();
+    assert.equal((await linesOf(await compareFrame(id))).at(-1).key, key);
+    assert.equal(upscalersStarted(), count); // kept
+    assert.notEqual((await linesOf(await compareFrame(id, { denoise: true }))).at(-1).key, key);
+    assert.equal(upscalersStarted(), count + 1); // other settings
+    assert.equal((await fetch(`${server.base}/api/compare/${id}/after?key=${encodeURIComponent(key)}`)).status, 404);
+    assert.ok(!fs.existsSync(path.join(server.workDir, 'temp', `compare_${id}`)));
+    for (const bad of [{ at: -1 }, { at: '1' }, { upscaleMode: '8x' }, { aiModel: 'x' }, { resolution: 'x' }]) assert.equal((await compareFrame(id, bad)).status, 400);
+});
+
+test('compare waits for an AI export, and can be cancelled while it waits', async () => {
+    const { id } = server.app.importFile(server.makeClip({ seconds: 20 }));
+    const { id: exportId } = await server.convert(id, { newJob: true, upscale: true, upscaleMode: '2x', aiModel: 'animation' });
+    await server.waitFor(exportId, ['converting']);
+
+    const cancelled = new AbortController();
+    const first = await compareFrame(id, {}, cancelled.signal);
+    const { value } = await first.body.getReader().read();
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(value)), { state: 'waiting' });
+    cancelled.abort();
+
+    const second = compareFrame(id, { at: 2 }).then(linesOf);
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(server.app.jobs.get(exportId).status, 'converting'); // the export goes first
+    await server.api(`/api/cancel/${exportId}`, {});
+    const lines = await second;
+    assert.deepEqual(lines[0], { state: 'waiting' });
+    assert.ok(lines.at(-1).key.startsWith('2.000')); // and the cancelled one did not run
+});

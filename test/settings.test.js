@@ -1,9 +1,10 @@
-/** Saved settings and themes: the file, the page, the API and the colours. */
+/** The saved export folder, the version, and what the pages and the installer hold. */
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
-const { startServer } = require('./helpers');
+const { startServer, root } = require('./helpers');
 const paths = require('../paths');
 const settings = require('../settings');
 
@@ -17,76 +18,59 @@ after(() => server.close());
 beforeEach(() => fs.rmSync(paths.settingsFile, { force: true }));
 
 const get = (url) => fetch(server.base + url, { headers: { 'x-videoforge-token': token } });
-const pageTheme = async (url = '/') => (await (await get(url)).text()).match(/<html[^>]* data-theme="(\w+)"/)[1];
+const { version, releaseName } = require('../package.json');
 
-test('dark is the default, also with a damaged or unknown setting', async () => {
-    assert.deepEqual(settings.load(), { theme: 'dark' });
-    assert.equal(await pageTheme(), 'dark');
-    for (const text of ['{"theme":', 'null', '[]', '{"theme":"pink"}', '{"theme":"toString"}', '{"theme":5}']) {
+test('a damaged file or a theme from an older version does not matter', async () => {
+    for (const text of ['{"theme":', 'null', '[]', '{"theme":"ocean"}', '{"outputDir":5}', '{"outputDir":"relative"}']) {
         fs.writeFileSync(paths.settingsFile, text);
-        assert.deepEqual(settings.load(), { theme: 'dark' }, text);
+        assert.deepEqual(settings.load(), { outputDir: null }, text);
+        assert.equal((await get('/')).status, 200);
     }
 });
 
-test('the chosen theme is saved and already in the page', async () => {
-    for (const theme of Object.keys(settings.THEMES)) {
-        assert.deepEqual(await server.api('/api/settings', { theme }), { theme });
-        assert.deepEqual(JSON.parse(fs.readFileSync(paths.settingsFile, 'utf8')), { theme });
-        assert.deepEqual(await server.api('/api/settings'), { theme });
-        assert.equal(await pageTheme(), theme);
-        assert.equal(await pageTheme('/index.html'), theme);
-    }
-    assert.equal((await get('/')).headers.get('cache-control'), 'no-store');
-});
-
-test('wrong settings are refused and change nothing', async () => {
-    await server.api('/api/settings', { theme: 'ocean' });
-    for (const body of [{ theme: 'pink' }, { theme: '"><script>' }, { theme: null }, { other: 1 }, { theme: 'dusk', other: 1 }]) {
-        await assert.rejects(server.api('/api/settings', body), /Invalid setting/);
-    }
-    assert.equal(settings.load().theme, 'ocean');
-});
-
-test('settings need the token and survive clear cache', async () => {
-    const body = JSON.stringify({ theme: 'dusk' });
-    const res = await fetch(`${server.base}/api/settings`, { method: 'POST', body, headers: { 'Content-Type': 'application/json' } });
-    assert.equal(res.status, 403);
-    assert.equal(settings.load().theme, 'dark');
-
-    await server.api('/api/settings', { theme: 'forest' });
+test('the export folder is remembered, and a missing folder is not used', async () => {
+    const dir = path.join(root, 'chosen folder');
+    fs.mkdirSync(dir);
+    assert.equal((await server.api('/api/set-output-path', { outputDir: dir })).path, dir);
+    assert.equal((await server.api('/api/output-path')).path, dir);
+    assert.deepEqual(settings.load(), { outputDir: dir });
     await server.api('/api/clear-cache', {});
-    assert.equal(settings.load().theme, 'forest');
+    assert.deepEqual(settings.load(), { outputDir: dir });
+    const file = path.join(dir, 'a file');
+    fs.writeFileSync(file, '');
+    await assert.rejects(server.api('/api/set-output-path', { outputDir: file }));
+    assert.deepEqual(settings.load(), { outputDir: dir });
 });
 
-test('the window is told about a new theme', () => {
-    const seen = [];
-    settings.onChange(({ theme }) => seen.push(theme));
-    settings.save({ theme: 'arctic' });
-    assert.throws(() => settings.save({ theme: 'pink' }));
-    assert.deepEqual(seen, ['arctic']);
-});
-
-test('every theme has all colours, the same background as the window, and a button', () => {
-    const css = read('themes.css');
-    const html = read('index.html');
-    const blocks = [...css.matchAll(/\[data-theme="(\w+)"\] \{([^}]+)\}/g)];
-    assert.deepEqual(blocks.map(b => b[1]), Object.keys(settings.THEMES));
-    const names = (block) => [...block.matchAll(/--([\w-]+):/g)].map(m => m[1]);
-    for (const [, theme, block] of blocks) {
-        assert.deepEqual(names(block), names(blocks[0][2]), theme);
-        assert.equal(block.match(/--bg: (#\w+);/)[1], settings.THEMES[theme]);
-        assert.match(block, theme === 'arctic' ? /color-scheme: light/ : /color-scheme: dark/);
-        assert.ok(html.includes(`value="${theme}"`), theme);
+test('the version comes from package.json, and the lockfile agrees', async () => {
+    assert.equal(version, '2.0.0');
+    const lock = require('../package-lock.json');
+    assert.deepEqual([lock.version, lock.packages[''].version], [version, version]);
+    const page = await (await get('/')).text();
+    assert.ok(page.includes(`Version ${version}, ${releaseName}`));
+    assert.ok(!page.includes('%VERSION%'));
+    assert.match(require('../package.json').build.nsis.artifactName, /\$\{version\}/);
+    for (const file of ['afterPack.js', 'main.js', 'server.js', 'public/index.html', 'public/app.js']) {
+        assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), /(?<![\d.])[12]\.0\.0\b/, file);
     }
+});
+
+test('About has all licenses, and system info has no names or folders', async () => {
+    const licenses = await (await get('/api/licenses')).text();
+    for (const text of ['Copyright (c) 2026 Soubhik Sadhu', 'FFmpeg', 'Real-ESRGAN', 'SIL OPEN FONT LICENSE']) assert.ok(licenses.includes(text), text);
+    const info = await (await get('/api/system-info')).text();
+    assert.ok(info.startsWith(`VideoForge ${version}, ${releaseName}`));
+    for (const name of [os.userInfo().username, os.hostname(), os.homedir()]) assert.ok(!info.includes(name));
+    assert.equal((await fetch(`${server.base}/api/system-info`)).status, 403);
 });
 
 test('the pages load nothing from the internet, and their files exist', async () => {
     for (const page of ['index.html', 'splash/splash.html']) {
-        const links = [...read(page).matchAll(/(?:src|href)="([^"]+)"/g)].map(m => m[1]);
+        const links = [...read(page).matchAll(/(?:src|href)="([^"]+)"/g)].map(m => m[1]).filter(link => !link.startsWith('https://github.com/')); // opened in the browser
         assert.ok(links.length > 3);
         for (const link of links) assert.ok(fs.existsSync(path.join(publicDir, path.dirname(page), link)), link);
     }
-    for (const css of ['styles.css', 'themes.css', 'splash/splash.css']) assert.doesNotMatch(read(css), /@import|url\(['"]?https?:/);
+    for (const css of ['styles.css', 'splash/splash.css']) assert.doesNotMatch(read(css), /@import|url\(['"]?https?:/);
     const res = await get('/fonts/HankenGrotesk.woff2');
     assert.equal(res.status, 200);
     const policy = (await get('/')).headers.get('content-security-policy');
@@ -100,4 +84,5 @@ test('the installer includes every file the app loads', () => {
         const source = fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
         for (const [, file] of source.matchAll(/require\('\.\/([\w-]+)'\)/g)) assert.ok(files.includes(`${file}.js`), file);
     }
+    assert.ok(files.includes('LICENSE'));
 });
