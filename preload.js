@@ -17,7 +17,18 @@ contextBridge.exposeInMainWorld('videoforge', {
     openExport: (id) => ipcRenderer.invoke('open-export', id),
     showExport: (id) => ipcRenderer.invoke('show-export', id),
 
-    /** History and recent files. Kept in a file, because localStorage depends on the port. */
+    /** Recent files, by a key. The page never gets to name a path. */
+    listRecent: () => ipcRenderer.invoke('list-recent'),
+    openRecent: (key) => ipcRenderer.invoke('open-recent', key),
+    clearRecent: () => ipcRenderer.invoke('clear-recent'),
+
+    /** ask(count) shows the question about running exports and resolves to true to quit. */
+    onQuitQuestion: (ask) => ipcRenderer.on('quit-question', async (event, count) => {
+        ipcRenderer.send('quit-shown');
+        ipcRenderer.send('quit-answer', await ask(count));
+    }),
+
+    /** The history. Kept in a file, because localStorage depends on the port. */
     loadLibrary: () => ipcRenderer.invoke('load-library'),
     saveLibrary: (library) => ipcRenderer.invoke('save-library', library),
 });

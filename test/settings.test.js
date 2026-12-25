@@ -7,6 +7,7 @@ const path = require('path');
 const { startServer, root } = require('./helpers');
 const paths = require('../paths');
 const settings = require('../settings');
+const { createRecent } = require('../recent');
 
 const token = 'test-token';
 const publicDir = path.join(__dirname, '..', 'public');
@@ -21,9 +22,9 @@ const get = (url) => fetch(server.base + url, { headers: { 'x-videoforge-token':
 const { version, releaseName } = require('../package.json');
 
 test('a damaged file or a theme from an older version does not matter', async () => {
-    for (const text of ['{"theme":', 'null', '[]', '{"theme":"ocean"}', '{"outputDir":5}', '{"outputDir":"relative"}']) {
+    for (const text of ['{"theme":', 'null', '[]', '{"theme":"ocean"}', '{"outputDir":5}', '{"outputDir":"relative"}', '{"encoder":"fast"}']) {
         fs.writeFileSync(paths.settingsFile, text);
-        assert.deepEqual(settings.load(), { outputDir: null }, text);
+        assert.deepEqual(settings.load(), { outputDir: null, encoder: 'gpu' }, text);
         assert.equal((await get('/')).status, 200);
     }
 });
@@ -33,13 +34,41 @@ test('the export folder is remembered, and a missing folder is not used', async 
     fs.mkdirSync(dir);
     assert.equal((await server.api('/api/set-output-path', { outputDir: dir })).path, dir);
     assert.equal((await server.api('/api/output-path')).path, dir);
-    assert.deepEqual(settings.load(), { outputDir: dir });
+    assert.equal(settings.load().outputDir, dir);
     await server.api('/api/clear-cache', {});
-    assert.deepEqual(settings.load(), { outputDir: dir });
+    assert.equal(settings.load().outputDir, dir);
     const file = path.join(dir, 'a file');
     fs.writeFileSync(file, '');
     await assert.rejects(server.api('/api/set-output-path', { outputDir: file }));
-    assert.deepEqual(settings.load(), { outputDir: dir });
+    assert.equal(settings.load().outputDir, dir);
+});
+
+test('the default encoder is remembered next to the export folder', async () => {
+    assert.deepEqual(await server.api('/api/settings'), { encoder: 'gpu' });
+    settings.save({ outputDir: root });
+    assert.deepEqual(await server.api('/api/settings', { encoder: 'cpu' }), { encoder: 'cpu' });
+    assert.deepEqual(settings.load(), { outputDir: root, encoder: 'cpu' });
+    await assert.rejects(server.api('/api/settings', { encoder: 'other' }));
+    assert.equal(settings.load().encoder, 'cpu');
+});
+
+test('recent files have keys, and the page never sees a path', async () => {
+    const recent = createRecent(path.join(root, 'recent.json'));
+    assert.deepEqual(await recent.list(), []);
+    const files = Array.from({ length: 22 }, (_, i) => path.join(root, `recent ${i}.mp4`));
+    for (const file of files) { fs.writeFileSync(file, ''); recent.add(file, 7); }
+    recent.add(files[10], 8); // opened again: moves to the top
+    fs.rmSync(files[21]);
+    const list = await recent.list();
+    assert.equal(list.length, 19);
+    assert.deepEqual([list[0].name, list[0].size, list[1].name], ['recent 10.mp4', 8, 'recent 20.mp4']);
+    assert.ok(!JSON.stringify(list).includes(path.basename(root)));
+    assert.equal(recent.pathOf(list[0].key), files[10]);
+    assert.equal(recent.pathOf('C:\\Windows\\win.ini'), null);
+    recent.clear();
+    assert.deepEqual(await recent.list(), []);
+    fs.writeFileSync(path.join(root, 'recent.json'), '{"a":');
+    assert.deepEqual(await recent.list(), []);
 });
 
 test('the version comes from package.json, and the lockfile agrees', async () => {

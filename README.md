@@ -26,7 +26,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 
 **Editor** — preview, timeline and queue, with the export settings on the right:
 
-<img width="1919" height="953" alt="image" src="https://github.com/user-attachments/assets/beb76d4f-30fd-4996-8301-af9e7cdfd5d4" />
+![The VideoForge editor with an old video, its timeline and the export settings](docs/editor.png)
 
 
 ---
@@ -35,14 +35,14 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 
 - **Format Conversion** — MP4, AVI, MKV, MOV, WebM, FLV, 3GP, MPEG, GIF, and audio extraction (MP3, WAV, AAC, FLAC), including legacy DAT (VCD) and VOB (DVD) sources
 - **AI Upscaling** — Neural super-resolution via Real-ESRGAN (2×, 4×, with three models)
-- **Enhancement Filters** — FFmpeg-powered noise reduction (`nlmeans`) and edge sharpening (`unsharp`)
+- **Enhancement Filters** — FFmpeg-powered noise reduction (`hqdn3d`) and edge sharpening (`unsharp`)
 - **Deinterlacing** — YADIF filter for fixing interlacing artifacts on old DAT/VOB/VHS-sourced video
 - **Honest AI Status** — AI options are disabled when Real-ESRGAN or a compatible GPU is missing, never replaced by a plain resize
-- **Damaged Sources** — AI exports go on past damaged frames, stay in sync and list the damaged times in the report
+- **Damaged Sources** — Exports go on past damaged frames and keep picture and sound in sync. AI exports also list the damaged times
 - **Full-length Preview** — Every file plays from the timeline. Old formats are converted while you watch, never as a whole file first
 - **Upscale Preview** — Compare one frame before and after AI upscaling, before a long export
 - **Native-style File Browser** — Pick output directories without leaving the app
-- **Encode Queue** — FIFO job queue with real-time progress via Server-Sent Events
+- **Encode Queue** — FIFO job queue with live progress, speed and time left
 - **One-click Presets** — Web (720p), High Quality (1080p), 4K Master, GIF, Archive, and Audio-only
 - **Works Offline** — The font and all images are part of the app
 - **Keyboard Shortcuts** — `Ctrl+O` Import, `Ctrl+E` Export, `Ctrl+N` Clear workspace
@@ -133,7 +133,8 @@ VideoForge/
 ├── ai-upscaler.js         # Real-ESRGAN integration — GPU check, chunked upscaling, time estimate
 ├── paths.js               # Where exports, uploads and temp files are stored
 ├── storage.js             # Safe cleanup and export naming
-├── settings.js            # The saved export folder
+├── settings.js            # The saved export folder and default encoder
+├── recent.js              # Recent files of the desktop app
 ├── about.js               # Licenses and system info for the About popup
 ├── job-control.js         # Tracks and stops running processes
 ├── encoders.js            # NVENC test and encoder choice
@@ -151,6 +152,7 @@ VideoForge/
 │   ├── ui.js              # Menus, dialogs and messages
 │   ├── fonts/             # Hanken Grotesk and its license
 │   └── splash/            # Startup screen of the desktop app
+├── docs/                  # Pictures for this page
 ├── models/                # The Recommended AI model and the Real-ESRGAN licenses
 ├── tools/                 # Real-ESRGAN binary + its own models (auto-installed)
 ├── uploads/                # Copies of imported files in browser mode (auto-cleaned)
@@ -185,14 +187,14 @@ VideoForge/
 VideoForge integrates **Real-ESRGAN NCNN Vulkan** for GPU-accelerated upscaling:
 
 1. Run `node setup-tools.js` to download the portable binary and its models. The Recommended model is already in `models/`
-2. Enable **Neural Super-Resolution** in Export Settings
+2. In the export settings, set **AI upscale** to 2× or 4×
 3. Choose a mode:
    - **2× Scale** — Real-ESRGAN, double resolution
    - **4× Scale** — Real-ESRGAN, quadruple resolution
    - **AI Model** — Recommended, Animation or Best quality (see below)
    - **Light denoise** — optional, runs before the AI
-   - VideoForge times a few frames first and asks before exports over 30 minutes
-   - **Denoise** — `nlmeans` noise reduction
+   - VideoForge times a few frames first and asks before exports over 30 minutes, with a faster model as another choice
+   - **Denoise** — `hqdn3d` noise reduction
    - **Sharpen** — `unsharp` mask filter
 
 Requires a Vulkan-compatible GPU. If Real-ESRGAN or the GPU is missing, the AI options are disabled. A model whose files are missing cannot be chosen.
@@ -209,7 +211,7 @@ These are source frames per second for 2× on an RTX 4060 Laptop GPU (8 GB) with
 
 VideoForge uses the fastest tile and thread settings from these tests. It saves fewer frames at once when free RAM is low, and switches to smaller settings for the rest of the export if the GPU fails.
 
-**Damaged sources** — Old discs often have unreadable spots. The export goes on: FFmpeg repairs what it can, and where nothing can be read the last good frame is held, so the length and the sound stay in sync. The export report lists the damaged times.
+**Damaged sources** — Old discs often have unreadable spots. The export goes on: FFmpeg repairs what it can, and where nothing can be read the last good frame is held, so the length and the sound stay in sync. AI exports list the damaged times when they are done. Normal exports keep the right length and stay in sync too, also when the disc has wrong time stamps.
 
 ---
 
@@ -235,6 +237,9 @@ VideoForge uses the fastest tile and thread settings from these tests. It saves 
 | `POST` | `/api/ai-estimate` | Time a few frames and estimate an AI export |
 | `GET` | `/api/output-path` | Get the current output directory |
 | `POST` | `/api/set-output-path` | Set a custom output directory |
+| `GET`, `POST` | `/api/settings` | The default encoder |
+| `GET` | `/api/cache` | Size of the copies and temporary files |
+| `POST` | `/api/clear-cache` | Delete them. Exports always stay |
 | `GET` | `/api/browse-dirs` | Browse folders (browser mode only) |
 
 The server only accepts connections from this computer. In the desktop app, every request also needs a token that is created at each start.

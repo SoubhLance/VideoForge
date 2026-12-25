@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const paths = require('./paths');
 const { TOKEN_HEADER } = require('./security');
+const { createRecent } = require('./recent');
 
 // Exports go to the user's Videos folder. Uploads and temp files stay in app data.
 // This must run before the server is loaded.
@@ -27,6 +28,7 @@ app.commandLine.appendSwitch('host-resolver-rules', 'MAP localhost 127.0.0.1');
 
 const token = crypto.randomBytes(32).toString('hex');
 const libraryFile = path.join(app.getPath('userData'), 'library.json');
+const recent = createRecent(path.join(app.getPath('userData'), 'recent.json'));
 
 let serverModule = null;
 let appUrl = null;       // set when the server is ready
@@ -143,13 +145,19 @@ function registerIpc() {
         return canceled ? null : filePaths[0];
     });
 
-    handle('import-file', (filePath) => {
+    const importFile = (filePath) => {
         try {
-            return serverModule.importFile(filePath);
+            const imported = serverModule.importFile(filePath);
+            recent.add(filePath, imported.size);
+            return imported;
         } catch (err) {
             return { error: err.message };
         }
-    });
+    };
+    handle('import-file', importFile);
+    handle('list-recent', () => recent.list());
+    handle('open-recent', (key) => importFile(recent.pathOf(key)));
+    handle('clear-recent', () => recent.clear());
 
     // The page names an export by its id, never by a path
     const exportPath = (id) => {
@@ -227,6 +235,43 @@ function createWindow() {
     });
 }
 
+/** Ask in the app itself. Resolves to true or false, or to null if the page does not react. */
+function askInPage(count) {
+    if (!mainWindow?.isVisible()) return null;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+    const page = mainWindow.webContents;
+    return new Promise((resolve) => {
+        const end = (answer) => {
+            clearTimeout(timer);
+            page.ipc.removeAllListeners('quit-shown');
+            page.ipc.removeAllListeners('quit-answer');
+            page.off('render-process-gone', gone);
+            resolve(answer);
+        };
+        const gone = () => end(null);
+        const timer = setTimeout(gone, 2000);
+        page.ipc.once('quit-shown', () => clearTimeout(timer));
+        page.ipc.once('quit-answer', (event, answer) => end(answer === true));
+        page.on('render-process-gone', gone);
+        page.send('quit-question', count);
+    });
+}
+
+function askInSystemDialog(count) {
+    const options = {
+        type: 'warning',
+        buttons: ['Quit and cancel', 'Keep working'],
+        defaultId: 1,
+        cancelId: 1,
+        title: 'VideoForge',
+        message: count === 1 ? 'An export is still running.' : `${count} exports are still running or waiting.`,
+        detail: 'If you quit now, they are cancelled and their unfinished files are deleted.'
+    };
+    const choice = mainWindow ? dialog.showMessageBox(mainWindow, options) : dialog.showMessageBox(options);
+    return choice.then(({ response }) => response === 0);
+}
+
 /** Ask first if jobs are running, then stop them and remove their partial files. */
 async function quitApp() {
     if (quitting) return;
@@ -234,17 +279,8 @@ async function quitApp() {
 
     const count = serverModule ? serverModule.activeJobs().length : 0;
     if (count > 0) {
-        const options = {
-            type: 'warning',
-            buttons: ['Quit and cancel', 'Keep working'],
-            defaultId: 1,
-            cancelId: 1,
-            title: 'VideoForge',
-            message: count === 1 ? 'An export is still running.' : `${count} exports are still running or queued.`,
-            detail: 'If you quit now, they are cancelled and their unfinished files are deleted.'
-        };
-        const { response } = await (mainWindow ? dialog.showMessageBox(mainWindow, options) : dialog.showMessageBox(options));
-        if (response !== 0) {
+        const quit = await askInPage(count) ?? await askInSystemDialog(count);
+        if (!quit) {
             quitting = false;
             return;
         }

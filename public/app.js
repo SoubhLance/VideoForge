@@ -13,6 +13,7 @@ const DEFAULTS = {
 
 let file = null;             // the open file: { id, name, size, ext, info }
 let options = { ...DEFAULTS };
+let page = 'editor';         // editor, queue, presets, history or settings
 let ai = { checking: true, available: false, models: {} };
 
 // ─── GPU status ─────────────────────────────────────────────────────
@@ -39,6 +40,7 @@ function showStatus() {
         : ai.installed ? ['No GPU, using CPU', 'bad'] : ['AI not installed', 'bad'];
     $('gpuText').textContent = text;
     $('gpuStatus').querySelector('.dot').className = `dot ${state}`;
+    refreshSettings();
 }
 
 const statusFacts = () => factList({
@@ -80,17 +82,21 @@ async function sendToServer(chosen) {
 
 let importing = 0;
 
-async function importFile(chosen) {
+const importFile = (chosen) => openFile(chosen.name, () => sendToServer(chosen));
+
+/** getFile makes the server ready for the file and returns { id, originalName, size, ext }. */
+async function openFile(title, getFile) {
     const turn = ++importing; // a newer import wins
+    showPage('editor');
     clearWorkspace();
     $('emptyView').hidden = true;
-    showPreviewMessage(`Opening ${chosen.name}`);
+    showPreviewMessage(`Opening ${title}`);
     try {
-        const { id, originalName, size, ext } = await sendToServer(chosen);
+        const { id, originalName, size, ext } = await getFile();
         const info = await getJson(`/api/probe/${id}`);
         if (turn !== importing) return;
         file = { id, name: originalName, size, ext, info };
-        saveToRecent(file);
+        if (!window.videoforge) saveToRecent(file);
         player.open(id, info);
         showFile();
         settingsChanged();
@@ -119,6 +125,7 @@ function clearWorkspace() {
     $('fileFacts').textContent = '';
     $('outputName').value = '';
     $('fileInput').value = '';
+    showRecent();
     settingsChanged();
 }
 
@@ -281,7 +288,7 @@ function stopEstimates() {
     estimating.abort();
 }
 
-/** Time a few frames with each model, the chosen one first. Waits until the settings are quiet. */
+/** Time a few frames with each model: the chosen one first, the slowest one last. Waits until the settings are quiet. */
 function planEstimates() {
     stopEstimates();
     if (!file || !usesAI() || compare.running) return;
@@ -301,11 +308,15 @@ function planEstimates() {
     }, 600);
 }
 
+let measuring = null; // { key, result } of the measurement that runs now
+
 /** Seconds, or null if the GPU is busy with an export. */
 async function estimate(model, signal) {
     const key = estimateKey(model);
     if (!estimates.has(key)) {
-        const data = await getJson('/api/ai-estimate', { id: file.id, ...aiRequest(), aiModel: model }, signal);
+        const result = getJson('/api/ai-estimate', { id: file.id, ...aiRequest(), aiModel: model }, signal);
+        measuring = { key, result };
+        const data = await result;
         if (data.busy) return null;
         estimates.set(key, data.seconds);
     }
@@ -358,8 +369,9 @@ async function startExport() {
         what: [usesAI() ? upscaleName() : 'Convert only', FORMAT_NAMES[options.format], hasVideoOptions() && encoder].filter(Boolean).join(', '),
     };
     try {
-        if (usesAI() && !await confirmTime()) return;
+        if (usesAI() && !await confirmTime(job)) return;
         await sendExport(job);
+        if (!['editor', 'queue'].includes(page)) showToast('Added to the queue');
     } catch (err) {
         showError(err.message);
     } finally {
@@ -374,16 +386,56 @@ async function sendExport(job) {
     addJobRow(id, { ...job, name: outputFileName });
 }
 
-/** Ask before a long export. Returns false if the user says no. */
-async function confirmTime() {
-    stopEstimates();
+/** Ask before a long export. Returns false if the user says no. Can change the model of the job. */
+async function confirmTime(job) {
     $('exportBtn').textContent = 'Estimating the time';
+    // Do not start again if the chosen model is being measured right now
+    if (measuring?.key === estimateKey(options.model)) await measuring.result.catch(() => {});
+    stopEstimates();
     const seconds = await estimate(options.model, AbortSignal.timeout(120000));
     if (seconds === null) {
         return ask('Add to the queue', 'Another AI export is running, so the time cannot be measured now. Add this one to the queue anyway?', 'Add to queue');
     }
     if (seconds <= LONG_EXPORT_SECONDS) return true;
-    return ask('Long export', `This export takes about ${formatEstimate(seconds)}. Start it anyway?`, 'Start export');
+    const model = await askLongExport(seconds);
+    if (model && model !== options.model) {
+        setOption('model', model);
+        job.body.aiModel = model;
+        job.what = [upscaleName(), ...job.what.split(', ').slice(1)].join(', ');
+    }
+    return Boolean(model);
+}
+
+/** Show the time of the chosen model and of the next faster one. Resolves to a model, or to null. */
+function askLongExport(seconds) {
+    const chosen = options.model;
+    const faster = { best: 'recommended', recommended: 'animation' }[chosen];
+    let model = chosen;
+    return new Promise((resolve) => {
+        const list = el('div', { className: 'rows' });
+        const add = (name, time) => {
+            const about = $('models').querySelector(`[data-model="${name}"] small`).textContent;
+            const button = el('button', { type: 'button', className: 'choice' },
+                el('span', {}, el('b', { textContent: MODEL_NAMES[name] }), el('small', { textContent: about })),
+                el('b', { className: 'num model-time', textContent: `about ${formatEstimate(time)}` }));
+            button.setAttribute('aria-pressed', name === model);
+            button.addEventListener('click', () => {
+                model = name;
+                for (const other of list.children) other.setAttribute('aria-pressed', other === button);
+            });
+            list.append(button);
+        };
+        add(chosen, seconds);
+        const search = new AbortController();
+        const note = el('p', { textContent: 'Measuring a faster model' });
+        if (faster && ai.models[faster]) {
+            estimate(faster, search.signal).then((time) => { if (time !== null && time < seconds) add(faster, time); }, () => {}).finally(() => note.remove());
+        } else note.remove();
+        openDialog('This export takes long', el('div', {}, el('p', { textContent: 'You can keep using VideoForge while it runs, and cancel it at any time.' }), list, note), {
+            buttons: [{ label: 'Cancel' }, { label: 'Start export', main: true, action: () => resolve(model) }],
+            onClose: () => { search.abort(); resolve(null); },
+        });
+    });
 }
 
 $('exportBtn').addEventListener('click', startExport);
@@ -475,6 +527,7 @@ function endExport(id, entry, data) {
     status.title = '';
 
     if (data.status === 'done') {
+        endedNow.add(id);
         saveToHistory(id, data, job.body.format);
         row.querySelector('.job-title').textContent = row.querySelector('.job-title').title = data.outputFileName;
         const video = data.outputInfo?.video;
@@ -492,6 +545,7 @@ function endExport(id, entry, data) {
     } else {
         row.classList.add('failed');
         status.textContent = data.error || 'The export failed.';
+        status.title = data.errorDetail || '';
         setButtons(row, [['Try again', async (button) => {
             button.disabled = true;
             try {
@@ -532,7 +586,10 @@ function readStored(key) {
 let library = { history: readStored('vf_history'), recent: readStored('vf_recent') };
 
 // The desktop app keeps the lists in a file. localStorage is lost when the port changes.
-window.videoforge?.loadLibrary().then((saved) => { if (saved) library = saved; });
+window.videoforge?.loadLibrary().then((saved) => {
+    if (saved) library = saved;
+    if (page === 'history') showPage('history');
+});
 
 function saveLibrary() {
     localStorage.setItem('vf_history', JSON.stringify(library.history));
@@ -557,6 +614,36 @@ function saveToRecent({ id, name, size, ext }) {
     saveLibrary();
 }
 
+/** [{ name, size, open }]. The desktop app knows where the files are, a browser only has its copies. */
+async function recentFiles() {
+    if (!window.videoforge) {
+        return library.recent.map(({ id, name, size, ext }) => ({ name, size, open: () => openFile(name, () => ({ id, originalName: name, size, ext })) }));
+    }
+    return (await window.videoforge.listRecent()).map(({ key, name, size }) => ({
+        name, size,
+        open: () => openFile(name, async () => {
+            const opened = await window.videoforge.openRecent(key);
+            if (opened.error) throw new Error(opened.error);
+            return opened;
+        }),
+    }));
+}
+
+function recentButtons(files, onOpen = () => {}) {
+    return files.map(({ name, size, open }) => {
+        const button = el('button', { type: 'button', className: 'recent-file', title: name }, el('span', { textContent: name }), el('small', { className: 'num', textContent: formatBytes(size) }));
+        button.addEventListener('click', () => { onOpen(); open(); });
+        return button;
+    });
+}
+
+/** Up to five files under the drop area. */
+async function showRecent() {
+    const files = (await recentFiles()).slice(0, 5);
+    $('recentList').replaceChildren(...recentButtons(files));
+    $('recent').hidden = files.length === 0;
+}
+
 function table(titles, lines, empty) {
     if (!lines.length) return el('p', { textContent: empty });
     return el('table', { className: 'table' },
@@ -564,26 +651,32 @@ function table(titles, lines, empty) {
         el('tbody', {}, ...lines.map(cells => el('tr', {}, ...cells.map(cell => el('td', {}, cell))))));
 }
 
-function openHistory() {
+const endedNow = new Set(); // ids that the server still knows
+
+function historyPage() {
     const lines = library.history.map((item) => {
         const button = el('button', { type: 'button', className: 'btn', textContent: window.videoforge ? 'Show in folder' : 'Download' });
+        button.hidden = !endedNow.has(item.id);
         button.addEventListener('click', async () => {
             if (!window.videoforge) location.href = `/api/download/${encodeURIComponent(item.id)}`;
-            else if (!await window.videoforge.showExport(item.id)) showError('This export is from an earlier start. Look for it in your export folder.');
+            else if (!await window.videoforge.showExport(item.id)) showError('The file was moved or deleted.');
         });
         return [item.name, item.format, formatBytes(item.outputSize), formatClock(Number(item.conversionTime)), `${item.date} ${item.timestamp}`, button];
     });
-    openDialog('History', table(['Name', 'Format', 'Size', 'Time taken', 'Finished', ''], lines, 'No exports yet.'), {
-        width: 760,
-        buttons: lines.length ? [{ label: 'Clear history', action: () => { library.history = []; saveLibrary(); } }] : [],
-    });
+    const clear = el('button', { type: 'button', className: 'btn', textContent: 'Clear history', hidden: !lines.length });
+    clear.addEventListener('click', () => { library.history = []; saveLibrary(); showPage('history'); });
+    return [pageHead('History', clear), table(['Name', 'Format', 'Size', 'Time taken', 'Finished', ''], lines, 'No exports yet')];
 }
 
-function openRecent() {
-    const lines = library.recent.map(item => [item.name, formatBytes(item.size), item.timestamp]);
-    openDialog('Recent files', table(['Name', 'Size', 'Opened'], lines, 'No files yet.'), {
-        width: 560,
-        buttons: lines.length ? [{ label: 'Clear list', action: () => { library.recent = []; saveLibrary(); } }] : [],
+async function openRecent() {
+    const files = await recentFiles();
+    const dialog = openDialog('Recent files', files.length ? el('div', {}, ...recentButtons(files, () => dialog.close())) : el('p', { textContent: 'No files yet' }), {
+        buttons: files.length ? [{ label: 'Clear list', action: async () => {
+            library.recent = [];
+            saveLibrary();
+            await window.videoforge?.clearRecent();
+            showRecent();
+        } }] : [],
     });
 }
 
@@ -605,31 +698,77 @@ function applyPreset([name, , values]) {
     showToast(`Preset: ${name}`);
 }
 
-function openPresets() {
-    const list = el('div', { className: 'rows' });
-    const dialog = openDialog('Presets', list);
+function presetsPage() {
+    const list = el('div', { className: 'cards' });
     for (const preset of PRESETS) {
         const button = el('button', { type: 'button', className: 'choice' }, el('span', {}, el('b', { textContent: preset[0] }), el('small', { textContent: preset[1] })));
-        button.addEventListener('click', () => { applyPreset(preset); dialog.close(); });
+        button.addEventListener('click', () => applyPreset(preset));
         list.append(button);
     }
+    return [pageHead('Presets'), el('p', { className: 'mute', textContent: 'A preset fills in the export settings on the right.' }), list];
 }
 
 function resetSettings() {
-    options = { ...DEFAULTS, encoder: ai.encoders?.length === 0 ? 'cpu' : 'gpu' };
+    options = { ...DEFAULTS, encoder: ai.encoders?.length === 0 ? 'cpu' : defaultEncoder };
     settingsChanged();
 }
 
 // ─── Settings ───────────────────────────────────────────────────────
-function openSettings() {
-    const folder = el('dd', { textContent: outputDir });
-    openDialog('Settings', el('div', {}, el('dl', { className: 'facts' }, el('dt', { textContent: 'Export folder' }), folder), statusFacts()), {
-        width: 520,
-        buttons: [
-            { label: 'Change folder', action: async () => { await changeFolder(); folder.textContent = outputDir; return false; } },
-            { label: 'Check GPU again', action: checkAgain },
-        ],
+let defaultEncoder = 'gpu';
+getJson('/api/settings').then((saved) => {
+    defaultEncoder = saved.encoder;
+    if (ai.encoders?.length !== 0) setOption('encoder', defaultEncoder);
+}).catch(() => {});
+
+/** One line of the Settings page. */
+const settingRow = (title, text, ...controls) => el('div', { className: 'setting' },
+    el('div', {}, el('b', { textContent: title }), typeof text === 'string' ? el('div', { className: 'small', textContent: text }) : text),
+    el('div', { className: 'setting-controls' }, ...controls));
+
+function settingsPage() {
+    const button = (textContent, action, props = {}) => {
+        const node = el('button', { type: 'button', className: 'btn', textContent, ...props });
+        node.addEventListener('click', action);
+        return node;
+    };
+    const encoder = el('select', { disabled: ai.encoders?.length === 0 },
+        el('option', { value: 'gpu', textContent: 'Fast, uses the GPU' }), el('option', { value: 'cpu', textContent: 'Smaller file, uses the CPU' }));
+    encoder.setAttribute('aria-label', 'Default encoder');
+    encoder.value = ai.encoders?.length === 0 ? 'cpu' : defaultEncoder;
+    encoder.addEventListener('change', async () => {
+        try {
+            defaultEncoder = (await getJson('/api/settings', { encoder: encoder.value })).encoder;
+            setOption('encoder', defaultEncoder);
+        } catch (err) {
+            encoder.value = defaultEncoder;
+            showError(err.message);
+        }
     });
+
+    const cache = el('div', { className: 'small num', textContent: 'Copies and temporary files' });
+    getJson(`/api/cache?keep=${file?.id || ''}`).then(({ bytes }) => {
+        cache.textContent = bytes ? `Frees ${formatBytes(bytes)} of copies and temporary files. Exports stay.` : 'Nothing to clear';
+        clear.disabled = !bytes;
+    }).catch(() => {});
+    const clear = button('Clear cache', async () => { await clearCache(); refreshSettings(); });
+
+    return [
+        pageHead('Settings'),
+        settingRow('Export folder', outputDir, button('Change', changeFolder)),
+        settingRow('Default encoder', ai.encoders?.length === 0 ? 'This PC has no GPU encoder.' : 'Used for new exports', encoder),
+        settingRow('AI upscale', statusFacts(), button('Check again', checkAgain, { disabled: ai.checking })),
+        settingRow('Cache', cache, clear),
+        settingRow('About VideoForge', 'Version, licenses and system info', button('About', () => $('about').showModal())),
+    ];
+}
+
+/** Show new values, and keep the keyboard where it was. */
+function refreshSettings() {
+    if (page !== 'settings') return;
+    const controls = () => [...$('page').querySelectorAll('button, select')];
+    const at = controls().indexOf(document.activeElement);
+    showPage('settings');
+    controls()[at]?.focus();
 }
 
 async function clearCache() {
@@ -659,6 +798,7 @@ async function changeFolder() {
     if (!dir) return;
     try {
         showFolder((await getJson('/api/set-output-path', { outputDir: dir })).path);
+        refreshSettings();
         showToast('Export folder changed');
     } catch (err) {
         showError(err.message);
@@ -761,14 +901,31 @@ for (const button of document.querySelectorAll('[data-menu]')) {
 
 function newWorkspace() {
     importing++; // forget an import that is still opening
+    showPage('editor');
     clearWorkspace();
     removeEndedRows(); // running exports go on
 }
 
-const PAGES = { editor: () => $('preview').scrollIntoView(), queue: () => $('queue').focus(), presets: openPresets, history: openHistory, settings: openSettings };
+// ─── Pages ──────────────────────────────────────────────────────────
+// The editor and the queue are always in the page, and CSS shows the parts that belong to $('center').dataset.page
+const PAGES = { history: historyPage, presets: presetsPage, settings: settingsPage };
+
+const pageHead = (title, ...buttons) => el('div', { className: 'page-head' }, el('h2', { textContent: title }), ...buttons);
+
+function showPage(name) {
+    if (name !== 'editor') video.pause();
+    page = $('center').dataset.page = name;
+    for (const button of document.querySelectorAll('.rail button')) {
+        if (button.dataset.page === name) button.setAttribute('aria-current', 'page');
+        else button.removeAttribute('aria-current');
+    }
+    $('page').hidden = !PAGES[name];
+    $('page').setAttribute('aria-label', name);
+    $('page').replaceChildren(...(PAGES[name]?.() || []));
+}
 document.querySelector('.rail').addEventListener('click', (e) => {
     const button = e.target.closest('[data-page]');
-    if (button) PAGES[button.dataset.page]();
+    if (button) showPage(button.dataset.page);
 });
 
 document.addEventListener('keydown', (e) => {
@@ -777,11 +934,12 @@ document.addEventListener('keydown', (e) => {
     if (action) {
         e.preventDefault();
         action();
-    } else if (e.key === ' ' && !e.target.closest('button, select, summary, input:not([type="range"])')) {
+    } else if (e.key === ' ' && page === 'editor' && !e.target.closest('button, select, summary, input:not([type="range"])')) {
         e.preventDefault();
         player.toggle();
     }
 });
 
 settingsChanged();
+showRecent();
 checkStatus();

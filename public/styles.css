@@ -72,6 +72,7 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
   white-space: nowrap;
 }
 .btn:hover:enabled { background: var(--raised); }
+.btn.main { background: var(--selected); border-color: var(--selected); color: var(--on-selected); font-weight: 600; }
 
 /* Top bar */
 .topbar {
@@ -140,6 +141,12 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
 }
 .empty-title { font-size: 19px; font-weight: 650; }
 .empty .btn { background: var(--raised); padding: 0 20px; font-weight: 600; }
+.recent { width: min(420px, 100%); }
+.recent h2 { margin-bottom: 4px; font-size: 12px; font-weight: 400; color: var(--mute); }
+.recent-file { display: flex; align-items: center; justify-content: space-between; gap: 16px; width: 100%; height: 28px; padding: 0 10px; border-radius: 7px; text-align: left; }
+.recent-file span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-file small { flex: none; }
+.recent-file:hover { background: var(--raised); }
 .preview.dragging .empty { border-color: var(--mute); background: var(--raised); }
 .preview-message {
   position: absolute;
@@ -235,6 +242,22 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
 .job.ended .job-bar { display: none; }
 .job.ended .job-status { flex: 3 1 0; min-width: 0; user-select: text; }
 .job.failed .job-status { color: var(--bad); }
+
+/* Pages: the queue page is the queue of the editor, only larger */
+.center:not([data-page="editor"]) :is(.preview, .timeline), .center:not([data-page="editor"], [data-page="queue"]) .queue { display: none; }
+.center[data-page="queue"] .queue { flex: 1; }
+.center[data-page="queue"] .job { padding: 9px 0; }
+.page { flex: 1; min-height: 0; overflow-y: auto; padding: 3px 14px 14px; }
+.page-head { display: flex; align-items: center; justify-content: space-between; min-height: 36px; margin-bottom: 4px; }
+.page .table .btn { height: 32px; }
+.page .table td:last-child { width: 1px; padding-right: 0; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; margin-top: 12px; }
+.setting { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 14px 0; border-top: 1px solid var(--line); }
+.setting > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+.setting .small { margin-top: 2px; user-select: text; }
+.setting .facts { margin-top: 8px; }
+.setting-controls { flex: none; }
+.setting select { height: 36px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); }
 
 /* Settings panel: only the middle scrolls, so Export is always visible */
 .settings { flex: 0 0 312px; display: flex; flex-direction: column; overflow: hidden; }
@@ -333,6 +356,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .6); }
 .table th { color: var(--mute); font-size: 12px; font-weight: 400; text-align: left; }
 .table th, .table td { padding: 7px 10px 7px 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 .table td:first-child { overflow-wrap: anywhere; font-weight: 600; }
+.dialog-body .rows { margin: 12px 0; }
 .rows { display: flex; flex-direction: column; gap: 6px; }
 .rows .choice { width: 100%; }
 .row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }

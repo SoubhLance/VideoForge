@@ -320,12 +320,17 @@ app.get('/api/frame/:id/:index', async (req, res) => {
     }
 });
 
-// ─── POST /api/clear-cache (Free uploads and temp files, never exports) ───
+// ─── Cache (uploads and temp files, never exports) ──────────────────
+/** Files of running jobs and of the file that is open in the app stay. */
+const filesInUse = (openId) => workFilesOf([...jobs].filter(([id, job]) => storage.isRunningOrQueued(job) || id === openId));
+
+app.get('/api/cache', (req, res) => {
+    res.json({ bytes: storage.cleanableSize(WORK_DIRS, filesInUse(req.query.keep)) });
+});
+
 app.post('/api/clear-cache', (req, res) => {
-    // The file that is open in the app stays usable
-    const active = [...jobs].filter(([id, job]) => storage.isRunningOrQueued(job) || id === req.body?.keep);
     comparison = null;
-    const { freedBytes, fileCount } = storage.cleanWorkDirs(WORK_DIRS, workFilesOf(active));
+    const { freedBytes, fileCount } = storage.cleanWorkDirs(WORK_DIRS, filesInUse(req.body?.keep));
 
     // Keep active jobs, and finished ones so their export can still be downloaded
     for (const [id, job] of jobs) {
@@ -565,6 +570,16 @@ app.get('/api/output-path', (req, res) => {
     res.json({ path: customOutputDir || OUTPUT_DIR });
 });
 
+// ─── Settings ───────────────────────────────────────────────────────
+app.get('/api/settings', (req, res) => res.json({ encoder: settings.load().encoder }));
+
+app.post('/api/settings', (req, res) => {
+    const { encoder } = req.body;
+    if (!settings.ENCODERS.includes(encoder)) return res.status(400).json({ error: 'Invalid encoder' });
+    settings.save({ encoder });
+    res.json({ encoder });
+});
+
 // ─── About ──────────────────────────────────────────────────────────
 app.get('/api/licenses', async (req, res) => {
     res.type('text').send(await about.licenses(ffmpegBinary));
@@ -666,6 +681,7 @@ app.get('/api/browse-dirs', (req, res) => {
 let customOutputDir = null;
 
 const VALID_FORMATS = ['mp4', 'avi', 'mkv', 'mov', 'webm', 'flv', '3gp', 'mpeg', 'gif', 'mp3', 'wav', 'aac', 'flac'];
+const AUDIO_FORMATS = ['mp3', 'wav', 'aac', 'flac'];
 const VALID_QUALITIES = ['high', 'medium', 'low'];
 const VALID_RESOLUTIONS = ['source', '3840x2160', '2560x1440', '1920x1080', '1280x720', '854x480'];
 const AI_SCALES = { '2x': 2, '4x': 4 };
@@ -761,7 +777,7 @@ app.post('/api/convert', (req, res) => {
     job.status = 'queued';
     job.progress = 0;
     job.stage = 'Queued';
-    job.warning = job.error = job.speed = job.eta = null;
+    job.warning = job.error = job.errorDetail = job.speed = job.eta = null;
     job.startedAt = job.endTime = job.encoder = job.damaged = null;
     job.cancelRequested = false;
     job.outputPath = outputPath;
@@ -798,7 +814,9 @@ async function runJob(job, partPath, encode) {
         storage.discardPart(partPath);
         if (job.cancelRequested) return markCancelled(job);
         console.error('[Convert] Job failed:', err.message);
-        return endJob(job, 'error', 'Error', err.message || 'Video processing failed during encoding.');
+        const lastLines = (err.output || '').trim().split(/\r?\n/).slice(-6);
+        job.errorDetail = [err.message, ...lastLines].join('\n');
+        return endJob(job, 'error', 'Error', plainReason(err.message, job, lastLines.join('\n')));
     }
 
     try {
@@ -815,6 +833,20 @@ async function runJob(job, partPath, encode) {
     job.outputInfo = await probeOutput(job.outputPath, job.outputFormat);
     job.progress = 100;
     endJob(job, 'done', 'Complete!');
+}
+
+/** What went wrong, in words for the user. FFmpeg's own message stays in errorDetail. */
+function plainReason(message = '', { inputPath, outputFormat }, lastLines) {
+    const text = `${message}\n${lastLines}`;
+    if (/no space left|not enough space|ENOSPC/i.test(text)) return 'The disk is full. Free some space or choose another export folder.';
+    if (/permission denied|access is denied|EACCES|EPERM/i.test(text)) return 'Windows does not let VideoForge read the source file or write to the export folder.';
+    if (!fs.existsSync(inputPath)) return 'The source file was moved or deleted.';
+    if (/does not contain any stream|matches no streams/i.test(text)) {
+        return AUDIO_FORMATS.includes(outputFormat) ? 'This file has no sound to export.' : 'This file has no video to export.';
+    }
+    if (/invalid data found|moov atom not found|could not read the video|unknown format/i.test(text)) return 'The source file is damaged and cannot be read.';
+    if (/^(ffmpeg|encoding|error)\b/i.test(message)) return 'FFmpeg could not finish this export. Try another format or the other encoder.';
+    return message || 'The export failed.'; // already written for the user
 }
 
 function endJob(job, status, stage, error = null) {
@@ -875,11 +907,14 @@ async function runFFmpegPipeline(job, options) {
         encoders = chooseEncoders(format, maxSide, options.gpuEncoders);
     }
 
+    job.stage = 'Reading the file';
+    const clock = await aiUpscaler.clockFix(job, ffmpegBinary);
+
     for (const [i, encoder] of encoders.entries()) {
         control.throwIfCancelled(job);
         job.encoder = LABELS[encoder] || null;
         try {
-            return await runFFmpeg(job, options, encoder);
+            return await runFFmpeg(job, { ...options, clock }, encoder);
         } catch (err) {
             if (job.cancelRequested || i === encoders.length - 1) throw err;
             console.warn(`[Convert] ${encoder} failed, trying ${encoders[i + 1]}: ${err.message}`);
@@ -903,7 +938,7 @@ function longestSide(inputPath, resolution) {
 
 function runFFmpeg(job, options, encoder) {
     return new Promise((resolve, reject) => {
-        const { format, resolution, upscale, upscaleMode, settings, partPath } = options;
+        const { format, resolution, upscale, upscaleMode, settings, partPath, clock } = options;
 
         // Build FFmpeg command
         let cmd = ffmpeg(job.inputPath).outputOptions('-y');
@@ -913,10 +948,15 @@ function runFFmpeg(job, options, encoder) {
             cmd = cmd.inputFormat('mpeg');
         }
 
+        // Only for discs with a damaged clock
+        if (clock) cmd = cmd.inputOptions(clock.input);
+        if (clock?.audio && format !== 'gif') cmd = cmd.outputOptions(['-af', clock.audio]);
+        const clockFilters = clock ? clock.video : [];
+
         // Handle Audio Extraction or GIF separately
         if (format === 'gif') {
             cmd = cmd
-                .outputOptions(['-vf', "fps=10,scale=480:'trunc(480/dar)':flags=lanczos,setsar=1", '-loop', '0'])
+                .outputOptions(['-vf', [...clockFilters, "fps=10,scale=480:'trunc(480/dar)':flags=lanczos,setsar=1"].join(','), '-loop', '0'])
                 .toFormat('gif');
         } else if (settings.vcodec === null) {
             // Audio extraction mode
@@ -936,7 +976,7 @@ function runFFmpeg(job, options, encoder) {
             cmd = cmd.outputOptions(encoderOptions(encoder, format, settings));
 
             // Build video filter chain
-            const vfFilters = [];
+            const vfFilters = [...clockFilters];
 
             // Deinterlacing filter for old VCD/DVD/VHS rips
             if (options.deinterlace) {
@@ -988,7 +1028,7 @@ function runFFmpeg(job, options, encoder) {
             }
         });
         cmd.on('end', () => resolve());
-        cmd.on('error', reject);
+        cmd.on('error', (err, stdout, stderr) => reject(Object.assign(err, { output: stderr })));
         cmd.save(partPath);
     });
 }
@@ -1007,6 +1047,7 @@ function describeJob(job) {
         encoder: job.encoder || null,
         warning: job.warning || null,
         error: job.error || null,
+        errorDetail: job.errorDetail || null,
     };
     if (job.status === 'done') {
         info.conversionTime = job.conversionTime;

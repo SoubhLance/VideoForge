@@ -41,32 +41,38 @@ function sizeOf(target) {
     }
 }
 
+/** Everything directly inside the work folders, without the protected paths. */
+function cleanable(workDirs, protectedPaths) {
+    const keep = new Set(protectedPaths.map(pathKey));
+    return workDirs.flatMap((dir) => {
+        try {
+            return fs.readdirSync(dir).map(name => path.join(dir, name)).filter(file => !keep.has(pathKey(file)));
+        } catch (e) {
+            return [];
+        }
+    });
+}
+
 /**
  * Delete entries directly inside the given work folders.
  * protectedPaths: files or folders to keep. maxAgeMs: 0 deletes any age.
  */
 function cleanWorkDirs(workDirs, protectedPaths, maxAgeMs = 0) {
-    const keep = new Set(protectedPaths.map(pathKey));
     const result = { freedBytes: 0, fileCount: 0 };
-
-    for (const dir of workDirs) {
-        let entries = [];
-        try { entries = fs.readdirSync(dir); } catch (e) { continue; }
-
-        for (const entry of entries) {
-            const fullPath = path.join(dir, entry);
-            if (keep.has(pathKey(fullPath))) continue;
-            try {
-                if (maxAgeMs > 0 && Date.now() - fs.lstatSync(fullPath).mtimeMs <= maxAgeMs) continue;
-                const size = sizeOf(fullPath);
-                fs.rmSync(fullPath, { recursive: true, force: true });
-                result.freedBytes += size;
-                result.fileCount++;
-            } catch (e) { /* locked file, try again next time */ }
-        }
+    for (const fullPath of cleanable(workDirs, protectedPaths)) {
+        try {
+            if (maxAgeMs > 0 && Date.now() - fs.lstatSync(fullPath).mtimeMs <= maxAgeMs) continue;
+            const size = sizeOf(fullPath);
+            fs.rmSync(fullPath, { recursive: true, force: true });
+            result.freedBytes += size;
+            result.fileCount++;
+        } catch (e) { /* locked file, try again next time */ }
     }
     return result;
 }
+
+/** Bytes that cleanWorkDirs would free. */
+const cleanableSize = (workDirs, protectedPaths) => cleanable(workDirs, protectedPaths).reduce((sum, file) => sum + sizeOf(file), 0);
 
 // ─── Export names ───────────────────────────────────────────────────
 function nameAt(dir, baseName, ext, n) {
@@ -128,6 +134,6 @@ function discardPart(partPath) {
 }
 
 module.exports = {
-    isRunningOrQueued, isInside, cleanWorkDirs,
+    isRunningOrQueued, isInside, cleanWorkDirs, cleanableSize,
     pickOutputPath, partPathFor, commitOutput, discardPart,
 };

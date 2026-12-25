@@ -223,6 +223,48 @@ function hasSteadyClock(inputPath, source) {
     });
 }
 
+/** Does the clock of a disc jump? Good files never go back or far ahead between two packets. */
+async function hasWrongTimes(job, source) {
+    if (!source.isMpeg) return false;
+    const ffprobe = await new Promise(resolve => ffmpeg()._getFfprobePath((err, file) => resolve(file || 'ffprobe')));
+    const last = {}; // stream → time of its last packet
+    let found = false;
+    let rest = '';
+    const reader = run(job, ffprobe, ['-v', 'error', ...(job.inputExt === '.dat' ? ['-f', 'mpeg'] : []),
+        '-show_entries', 'packet=stream_index,dts_time', '-of', 'csv=p=0', job.inputPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+    reader.proc.stdout.on('data', (data) => {
+        const lines = (rest + data).split(/\r?\n/);
+        rest = lines.pop();
+        for (const line of lines) {
+            const [stream, text] = line.split(',');
+            const time = parseFloat(text);
+            if (Number.isNaN(time)) continue;
+            const step = time - (last[stream] ?? time);
+            last[stream] = time;
+            if (step < -0.5 || step > 10) found = true;
+        }
+        if (found) reader.kill();
+    });
+    await reader.done;
+    return found;
+}
+
+/**
+ * What a normal export needs to keep a damaged disc in sync: { input, video, audio }.
+ * Null for every other file, which FFmpeg handles well by itself.
+ */
+async function clockFix(job, ffmpegPath) {
+    let source;
+    try { source = await probeSource(job.inputPath); } catch (e) { return null; } // no video, or not readable
+    if (!await hasWrongTimes(job, source) || !await hasSteadyClock(job.inputPath, source)) return null;
+    source.steadyClock = true;
+    return {
+        input: ['-max_error_rate', '1', ...clockArgs(source), ...(source.hasAudio ? await dropOtherSound(job, ffmpegPath) : [])],
+        video: [skipWrongTimes('select', 0), `fps=${source.fps}:start_time=0`],
+        audio: source.hasAudio ? soundFilter(source) : null,
+    };
+}
+
 const even = (n) => Math.max(2, Math.round(n / 2) * 2);
 
 /** Size of the picture and of the whole frame, always with square pixels. */
@@ -304,6 +346,11 @@ const clockArgs = (source) => (source.steadyClock ? ['-copyts', '-start_at_zero'
 function skipWrongTimes(filter, start) {
     return `${filter}='if(isnan(prev_selected_t),lt(t,${start}+10+n),gte(t,prev_selected_t)*lt(t,prev_selected_t+1+n-prev_selected_n))'`;
 }
+
+/** Keeps a late start and gaps in the sound. After damage on a disc, small gaps count too. */
+const soundFilter = ({ steadyClock }) => (steadyClock
+    ? `a${skipWrongTimes('select', 0)},aresample=async=1:first_pts=0:min_hard_comp=0.03`
+    : 'aresample=async=1:first_pts=0');
 
 function startReader(job, ffmpegPath, source, { deinterlace, denoise }, damage, { seek = 0, frames = 0 } = {}) {
     const start = source.steadyClock ? seek.toFixed(3) : 0; // time of the first frame
@@ -468,7 +515,7 @@ function startWriter(job, options, source, encoder, { picture, frame }) {
     ];
     const audio = source.hasAudio ? [
         '-map', '1:a:0', '-c:a', settings.acodec, ...(format === '3gp' ? [] : ['-b:a', settings.audioBitrate]),
-        '-af', `${source.steadyClock ? `a${skipWrongTimes('select', 0)},` : ''}aresample=async=1:first_pts=0`, // keeps a late start and gaps in the sound
+        '-af', soundFilter(source),
     ] : [];
     const writer = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-progress', 'pipe:1', ...clockArgs(source),
         '-f', 'image2pipe', '-c:v', 'png', '-framerate', source.fps, '-i', 'pipe:0', ...source.dropOtherSound, ...sourceArgs(job),
@@ -741,6 +788,6 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
 
 module.exports = {
     checkAIAvailability, processVideoWithAI, estimateTime, upscaleFrame,
-    sourceArgs, clockArgs, skipWrongTimes, hasSteadyClock, toNumber,
+    sourceArgs, clockArgs, skipWrongTimes, hasSteadyClock, clockFix, toNumber,
     parseGpus, gpuRank, pickFrameRate, describeSource, outputSize, upscalerSettings, measureSpeed, MODELS, limits, TEMP_DIR,
 };

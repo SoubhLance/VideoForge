@@ -123,7 +123,7 @@ function openDialog(title, body, { width = 460, buttons = [], onClose = () => {}
     dialog.style.setProperty('--width', `${width}px`);
     dialog.setAttribute('aria-label', title);
     for (const { label, action, main } of [...buttons, ...(buttons.some(b => b.main) ? [] : [{ label: 'Close' }])]) {
-        const button = el('button', { type: 'button', className: 'btn', textContent: label, autofocus: Boolean(main) });
+        const button = el('button', { type: 'button', className: `btn${main ? ' main' : ''}`, textContent: label, autofocus: Boolean(main) });
         button.addEventListener('click', async () => { if (await action?.() !== false) dialog.close(); });
         foot.append(button);
     }
@@ -143,6 +143,20 @@ function ask(title, text, yes) {
         });
     });
 }
+
+/** Asked by the desktop app when it is closed during an export. Resolves to true to quit. */
+function askToQuit(count) {
+    const text = count === 1
+        ? 'An export is still running. If you quit now, it is cancelled and its unfinished file is deleted.'
+        : `${count} exports are still running or waiting. If you quit now, they are cancelled and their unfinished files are deleted.`;
+    return new Promise((resolve) => {
+        openDialog('Quit VideoForge?', el('p', { textContent: text }), {
+            buttons: [{ label: 'Quit and cancel', action: () => resolve(true) }, { label: 'Keep working', main: true }],
+            onClose: () => resolve(false),
+        });
+    });
+}
+window.videoforge?.onQuitQuestion(askToQuit);
 
 // ─── Messages ───────────────────────────────────────────────────────
 let toastTimer = null;

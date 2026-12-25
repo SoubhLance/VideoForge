@@ -8,7 +8,7 @@ const { execFileSync, spawnSync } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { startServer, probe, isRunning, root, breakEncoder } = require('./helpers');
+const { startServer, probe, isRunning, root, breakEncoder, breakPacketTime } = require('./helpers');
 const { chooseEncoders } = require('../encoders');
 
 let server, encoders;
@@ -205,6 +205,42 @@ test('one file can be exported several times at once', async () => {
     assert.equal(new Set(names).size, 3);
     await server.api('/api/clear-cache', { keep: id });
     assert.equal((await server.api(`/api/probe/${id}`)).preview, 'stream'); // the open file still works
+});
+
+// ─── Discs with a damaged clock ─────────────────────────────────────
+/** 12 seconds. The picture turns white and a beep starts at 2, 6 and 10 seconds, for one second. */
+const flashes = (name) => make(name, '-f', 'lavfi', '-i', "color=black:s=352x288:r=25:d=12,drawbox=color=white:t=fill:enable='eq(mod(floor(t),4),2)'",
+    '-f', 'lavfi', '-i', "sine=f=1000:r=44100:d=12,volume='eq(mod(floor(t),4),2)':eval=frame", '-c:v', 'mpeg1video', '-b:v', '1150k', '-g', '12', '-c:a', 'mp2', '-f', 'vcd');
+const EXPORTS = [['mp4', 'cpu'], ['mp4', 'gpu'], ['mkv', 'cpu'], ['mkv', 'gpu'], ['mp3', 'cpu']];
+const argsOf = (format) => server.spawned.findLast(p => p.spawnargs.at(-1).endsWith(`.part.${format}`)).spawnargs;
+
+test('a disc with wrong times keeps its length and stays in sync', async () => {
+    const file = flashes('jumps.dat');
+    const data = fs.readFileSync(file);
+    for (const [stream, from, time] of [[0xE0, 0.3, 4200], [0xE0, 0.55, 31], [0xC0, 0.35, 20000], [0xC0, 0.6, 26]]) breakPacketTime(data, stream, from, time);
+    fs.writeFileSync(file, data);
+
+    for (const [format, encoder] of EXPORTS) {
+        const { job } = await exportFile(file, { format, encoder, outputName: `jumps-${encoder}` });
+        const label = `${format} ${encoder}`;
+        assert.ok(Math.abs(probe(job.outputPath).format.duration - 12) < 0.2, `${label} lasts ${probe(job.outputPath).format.duration}`);
+        const { stderr } = spawnSync('ffmpeg', ['-i', job.outputPath, '-vf', 'blackdetect=d=0.1:pix_th=0.5', '-af', 'silencedetect=n=-30dB:d=0.1', '-f', 'null', '-'], { encoding: 'utf8' });
+        const beeps = [...stderr.matchAll(/silence_end: ([\d.]+)/g)].map(m => Number(m[1]));
+        const white = [...stderr.matchAll(/black_end:([\d.]+)/g)].map(m => Number(m[1]));
+        for (const [i, at] of [2, 6, 10].entries()) {
+            assert.ok(Math.abs(beeps[i] - at) < 0.1, `${label}: beeps at ${beeps}`);
+            if (format !== 'mp3') assert.ok(Math.abs(white[i] - at) < 0.1, `${label}: white at ${white}`);
+        }
+    }
+});
+
+test('a good disc gets no extra options', async () => {
+    const file = flashes('good.dat');
+    for (const [format, encoder] of EXPORTS) {
+        await exportFile(file, { format, encoder, outputName: 'good' });
+        const args = argsOf(format);
+        for (const option of ['-copyts', '-af', '-vf', '-filter:v', '-max_error_rate', '-drop_changed:a']) assert.ok(!args.includes(option), args.join(' '));
+    }
 });
 
 // ─── Encoder choice ─────────────────────────────────────────────────

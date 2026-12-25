@@ -4,6 +4,7 @@
  */
 const { test, before, after, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
+const { spawnSync } = require('child_process');
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
@@ -191,6 +192,33 @@ test('an AI failure is an error, not a plain resize', async () => {
     assert.deepEqual([...partFiles(), ...tempFiles()], []);
 });
 
+test('a failed export gives a plain reason and keeps the details', async () => {
+    const clip = path.join(server.workDir, 'silent.mp4');
+    spawnSync('ffmpeg', ['-y', '-i', shortClip, '-an', '-c', 'copy', clip]);
+    const { id: silent } = server.app.importFile(clip);
+    await server.convert(silent, { format: 'mp3', outputName: 'no sound' });
+    const job = await server.waitFor(silent, ['done', 'error']);
+    assert.equal(job.error, 'This file has no sound to export.');
+    assert.match((await state(silent)).errorDetail, /ffmpeg|stream/i);
+
+    const broken = path.join(server.workDir, 'broken.mp4');
+    fs.writeFileSync(broken, 'not a video');
+    const { id } = server.app.importFile(broken);
+    await server.convert(id, { format: 'mp4', outputName: 'broken' });
+    assert.equal((await server.waitFor(id, ['done', 'error'])).error, 'The source file is damaged and cannot be read.');
+    assert.deepEqual(partFiles(), []);
+});
+
+test('the shown cache size is what clearing frees', async () => {
+    const open = await server.upload(shortClip);
+    await server.upload(longClip);
+    const { bytes } = await server.api(`/api/cache?keep=${open}`);
+    assert.ok(bytes >= fs.statSync(longClip).size);
+    assert.equal((await server.api('/api/clear-cache', { keep: open })).freedBytes, bytes);
+    assert.equal((await server.api(`/api/cache?keep=${open}`)).bytes, 0);
+    assert.ok((await server.api('/api/cache')).bytes >= fs.statSync(shortClip).size); // the open file
+});
+
 test('without AI models, AI exports are refused and Denoise still works', async () => {
     const { modelDirs } = paths;
     paths.modelDirs = () => []; // the bundled model
@@ -228,6 +256,8 @@ test('shutdown stops every process and leaves no partial files', async () => {
 
     assert.equal(server.app.activeJobs().length, 0);
     assert.deepEqual([...ids, ai].map(id => server.app.jobs.get(id).status), Array(4).fill('cancelled'));
-    assert.deepEqual(server.spawned.filter(p => isRunning(p.pid)), []);
+    // Windows can give the number of an ended process to another program at once
+    const alive = server.spawned.filter(p => p.exitCode === null && p.signalCode === null && isRunning(p.pid));
+    assert.deepEqual(alive.map(p => p.spawnargs.join(' ')), []);
     assert.deepEqual([...partFiles(), ...tempFiles()], []);
 });

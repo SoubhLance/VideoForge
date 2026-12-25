@@ -32,7 +32,7 @@
             <button type="button" data-page="settings"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"></path></svg>Settings</button>
         </nav>
 
-        <div class="center">
+        <div class="center" id="center" data-page="editor">
             <section class="preview" id="preview" aria-label="Preview">
                 <input type="file" id="fileInput" hidden accept=".dat,.mp4,.avi,.mkv,.mov,.flv,.webm,.mpeg,.mpg,.3gp,.vob,.mp3,.wav,.aac,.flac">
 
@@ -40,6 +40,10 @@
                     <div class="empty-title">Drop a video here</div>
                     <button type="button" class="btn" id="importBtn">Import</button>
                     <div class="small">MP4, MKV, MOV, WebM, AVI, FLV, 3GP, MPEG, DAT, VOB, MP3, WAV, AAC, FLAC</div>
+                    <div class="recent" id="recent" hidden>
+                        <h2>Recent files</h2>
+                        <div id="recentList"></div>
+                    </div>
                 </div>
 
                 <video id="video" playsinline hidden></video>
@@ -90,6 +94,8 @@
                     </div>
                 </template>
             </section>
+
+            <section class="panel page" id="page" tabindex="-1" hidden></section>
         </div>
 
         <aside class="panel settings" aria-label="Export settings">

@@ -99,4 +99,20 @@ async function startServer({ token = null, ai = false } = {}) {
     };
 }
 
-module.exports = { startServer, probe, isRunning, root, breakEncoder };
+/** Change the time of one packet. It is stored as 33 bits of a 90 kHz clock in 5 bytes. */
+function breakPacketTime(data, streamId, from, seconds) {
+    for (let pos = Math.floor(data.length * from); ; pos++) {
+        if (data.readUInt32BE(pos) !== 0x100 + streamId) continue;
+        let at = pos + 6;
+        while (data[at] === 0xFF) at++;                 // filling
+        if ((data[at] & 0xC0) === 0x40) at += 2;        // buffer size
+        if (![2, 3].includes(data[at] >> 4)) continue;  // no time in this one
+        const time = seconds * 90000;
+        data[at] = (data[at] & 0xF0) | (Math.floor(time / 2 ** 30) << 1) | 1;
+        data.writeUInt16BE((((time >>> 15) & 0x7FFF) << 1) | 1, at + 1);
+        data.writeUInt16BE(((time & 0x7FFF) << 1) | 1, at + 3);
+        return;
+    }
+}
+
+module.exports = { breakPacketTime, startServer, probe, isRunning, root, breakEncoder };

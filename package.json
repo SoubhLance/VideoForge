@@ -47,6 +47,7 @@
       "encoders.js",
       "preview.js",
       "about.js",
+      "recent.js",
       "LICENSE",
       "ai-tools.js",
       "public/**/*",
