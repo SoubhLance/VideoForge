@@ -13,6 +13,9 @@ const control = require('./job-control');
 const { createGuard } = require('./security');
 const { LABELS, findWorkingEncoders, chooseEncoders, encoderOptions } = require('./encoders');
 const { TIMELINE_FRAMES, directPlayType, sendPreview, timelineFrame } = require('./preview');
+const previewCopy = require('./preview-copy');
+const cutExport = require('./cut-export');
+const projects = require('./public/project');
 const about = require('./about');
 
 // Prevent server crashes from unhandled errors
@@ -31,6 +34,8 @@ const PORT = process.env.PORT || 3000;
 const UPLOAD_DIR = paths.uploadDir;
 const OUTPUT_DIR = paths.exportDir;
 const WORK_DIRS = [UPLOAD_DIR, aiUpscaler.TEMP_DIR];
+const PREVIEW_DIR = paths.previewDir; // has its own cleaning, see preview-copy.js
+const APP_DIRS = [...WORK_DIRS, PREVIEW_DIR];
 
 // Automatically detect and set bundled FFmpeg/FFprobe binaries if available
 let ffmpegBinary = process.env.FFMPEG_PATH || 'ffmpeg';
@@ -68,7 +73,7 @@ let encoderCheck = Promise.resolve([]); // NVENC encoders that work on this PC
 // Middleware
 const access = { port: null, token: null }; // set in start()
 app.use(createGuard(access));
-app.use(express.json());
+app.use(express.json({ limit: '5mb' })); // a project can have thousands of clips
 
 // The version is only written in package.json
 app.get(['/', '/index.html'], (req, res) => {
@@ -121,6 +126,7 @@ function workFilesOf(jobEntries) {
     return jobEntries.flatMap(([id, job]) => [
         job.inputPath,
         path.join(aiUpscaler.TEMP_DIR, id), // AI frames
+        ...(job.cutDir ? [job.cutDir] : []), // sound of a cut
     ]);
 }
 
@@ -197,6 +203,7 @@ class JobQueue {
 // Standard conversions are CPU-bound, limit to 2.
 const aiQueue = new JobQueue(1);
 const standardQueue = new JobQueue(2);
+const editQueue = new JobQueue(1); // reads files for editing, next to the exports
 
 
 // ─── Check FFmpeg availability ──────────────────────────────────────
@@ -232,7 +239,7 @@ function importFile(filePath) {
     if (!ALLOWED_EXTS.includes(ext)) throw new Error(`Unsupported format: ${ext || 'none'}`);
     const stat = fs.statSync(filePath, { throwIfNoEntry: false });
     if (!stat || !stat.isFile()) throw new Error('File not found');
-    if (WORK_DIRS.some(dir => storage.isInside(filePath, dir))) {
+    if (APP_DIRS.some(dir => storage.isInside(filePath, dir))) {
         throw new Error('This file is in a temporary folder that VideoForge cleans. Move it to another folder first.');
     }
 
@@ -323,17 +330,125 @@ app.get('/api/frame/:id/:index', async (req, res) => {
     }
 });
 
+// ─── Editing ────────────────────────────────────────────────────────
+// Before a file can be edited, its pictures are counted and some files get a small copy for the
+// player. Playing and plain converting do not wait for that.
+
+/** { state: 'none', 'waiting', 'running', 'ready', 'error' or 'cancelled', progress, ... } */
+function describeEdit({ edit }) {
+    if (!edit) return { state: 'none' };
+    const { state, progress, error, map } = edit;
+    if (state !== 'ready') return { state, progress, error };
+    const { frames, numbering, damaged, source, direct } = map;
+    return {
+        state, frames, numbering, damaged, direct, fps: source.fps, width: source.width, height: source.height, hasSound: source.hasAudio,
+        duration: projects.toMicroseconds(frames, source.fps),
+    };
+}
+
+function startEdit(job, forceCopy) {
+    const task = { inputPath: job.inputPath, inputExt: job.inputExt }; // cancelled on its own, not with an export
+    const edit = { state: 'waiting', progress: 0, error: null, map: null, task };
+    job.edit = edit;
+    edit.finished = editQueue.add(task, async () => {
+        const watch = control.watchStall(task, { what: 'preview copy' });
+        try {
+            control.throwIfCancelled(task);
+            edit.state = 'running';
+            edit.map = await previewCopy.prepare(task, {
+                ffmpegPath: ffmpegBinary, dir: PREVIEW_DIR, keepKeys: editKeysInUse(), forceCopy, watch,
+                onProgress: (progress) => { edit.progress = progress; },
+            });
+            edit.state = 'ready';
+        } catch (err) {
+            edit.state = task.cancelRequested ? 'cancelled' : 'error';
+            edit.error = task.cancelRequested ? null : plainReason((task.stalled || err).message, job, '');
+            if (edit.error) console.error('[Edit]', (task.stalled || err).message);
+        } finally {
+            watch.end();
+        }
+    });
+}
+
+const editKeysInUse = (jobList = jobs.values()) => [...jobList].map(job => job.edit?.map?.key).filter(Boolean);
+
+function cancelEdit(job) {
+    const { edit } = job;
+    if (!edit || !['waiting', 'running'].includes(edit.state)) return edit?.finished;
+    if (editQueue.remove(edit.task)) edit.state = 'cancelled';
+    else control.cancel(edit.task);
+    return edit.finished;
+}
+
+app.post('/api/edit/:id', (req, res) => {
+    if (shuttingDown) return res.status(503).json({ error: 'VideoForge is closing' });
+    const job = getOrCreateJob(req.params.id);
+    if (!job || !fs.existsSync(job.inputPath)) return res.status(404).json({ error: 'File not found' });
+    const forceCopy = Boolean(req.body?.forceCopy); // the player could not show the original
+    const state = job.edit?.state;
+    const hasFile = state === 'ready' && (job.edit.map.direct || fs.existsSync(previewCopy.copyPath(PREVIEW_DIR, job.edit.map)));
+    if (!['waiting', 'running'].includes(state) && (!hasFile || (forceCopy && job.edit.map.direct))) startEdit(job, forceCopy);
+    res.json(describeEdit(job));
+});
+
+app.get('/api/edit/:id', (req, res) => {
+    const job = getOrCreateJob(req.params.id);
+    if (!job) return res.status(404).json({ error: 'File not found' });
+    res.json(describeEdit(job));
+});
+
+app.post('/api/edit/:id/cancel', async (req, res) => {
+    const job = getOrCreateJob(req.params.id);
+    if (!job) return res.status(404).json({ error: 'File not found' });
+    await cancelEdit(job);
+    res.json(describeEdit(job));
+});
+
+/** What the player shows while editing: every picture in it has the number that the export uses. */
+app.get('/api/edit/:id/video', (req, res) => {
+    const job = getOrCreateJob(req.params.id);
+    const map = job?.edit?.map;
+    if (!map) return res.status(404).json({ error: 'File not found' });
+    if (map.direct) return sendMedia(res, job.inputPath, job.playType);
+    sendMedia(res, previewCopy.copyPath(PREVIEW_DIR, map), 'video/mp4');
+});
+
+/**
+ * The cut of a project from the page: { clips, map }, { clips: null } if nothing was cut, or
+ * { status, error }. The result does not change when the user goes on editing.
+ */
+function readProject(project, job) {
+    if (project === undefined || project === null) return { clips: null };
+    const problem = projects.validate(project) || projects.exportProblem(project);
+    if (problem) return { status: 400, error: problem };
+    const clips = projects.keptParts(project);
+    const media = project.media.find(({ id }) => id === clips[0].mediaId);
+    const map = job.edit?.map;
+    if (!map) return { status: 409, error: 'This video is not ready for editing yet.' };
+    if (media.frames !== map.frames || media.numbering !== map.numbering || media.fps !== map.source.fps) {
+        return { status: 409, error: 'The frames of this video were counted in another way when it was edited, so the cuts could move. Please import it again and check them.' };
+    }
+    return { map, frames: cutExport.lengthOf(clips), clips: projects.isUnedited(project) ? null : clips.map(clip => ({ in: clip.in, out: clip.out })) };
+}
+
 // ─── Cache (uploads and temp files, never exports) ──────────────────
 /** Files of running jobs and of the file that is open in the app stay. */
-const filesInUse = (openId) => workFilesOf([...jobs].filter(([id, job]) => storage.isRunningOrQueued(job) || id === openId));
+const jobsInUse = (openId) => [...jobs].filter(([id, job]) => storage.isRunningOrQueued(job) || id === openId);
+const filesInUse = (openId) => workFilesOf(jobsInUse(openId));
+/** Preview copies of these jobs stay. */
+const copiesInUse = (openId) => editKeysInUse(jobsInUse(openId).map(([, job]) => job));
 
 app.get('/api/cache', (req, res) => {
-    res.json({ bytes: storage.cleanableSize(WORK_DIRS, filesInUse(req.query.keep)) });
+    res.json({ bytes: storage.cleanableSize(WORK_DIRS, filesInUse(req.query.keep)) + previewCopy.copiesSize(PREVIEW_DIR, copiesInUse(req.query.keep)) });
 });
 
 app.post('/api/clear-cache', (req, res) => {
     comparison = null;
-    const { freedBytes, fileCount } = storage.cleanWorkDirs(WORK_DIRS, filesInUse(req.body?.keep));
+    const keep = req.body?.keep;
+    const work = storage.cleanWorkDirs(WORK_DIRS, filesInUse(keep));
+    const copies = previewCopy.removeCopies(PREVIEW_DIR, copiesInUse(keep));
+    const freedBytes = work.freedBytes + copies.freedBytes;
+    const fileCount = work.fileCount + copies.fileCount;
 
     // Keep active jobs, and finished ones so their export can still be downloaded
     for (const [id, job] of jobs) {
@@ -430,17 +545,20 @@ async function checkAI() {
 
 // ─── POST /api/ai-estimate (Time a few frames before a long export) ─
 app.post('/api/ai-estimate', async (req, res) => {
-    const { id, upscaleMode, aiModel, deinterlace, denoise } = req.body;
+    const { id, upscaleMode, aiModel, deinterlace, denoise, project } = req.body;
     const job = getOrCreateJob(id);
     if (!job) return res.status(404).json({ error: 'File not found' });
     const problem = aiProblem(upscaleMode, aiModel);
     if (problem) return res.status(problem.status).json({ error: problem.error });
+    const cut = readProject(project, job);
+    if (cut.error) return res.status(cut.status).json({ error: cut.error });
 
     // Timing next to a running AI export would be wrong and slow both down
     if ([...jobs.values()].some(other => other.useAI && storage.isRunningOrQueued(other))) return res.json({ busy: true });
     try {
         res.json(await onGpu(res, task => aiUpscaler.estimateTime(job, {
-            ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, scale: AI_SCALES[upscaleMode], deinterlace, denoise, task
+            ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, scale: AI_SCALES[upscaleMode], deinterlace, denoise, task,
+            frames: cut.frames || job.edit?.map?.frames, // counted. Without them, FFprobe's length decides
         })));
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -549,7 +667,7 @@ function getCodecSettings(format, quality) {
 
 // Work folders are cleaned automatically, so exports must not be saved there
 const WORK_FOLDER_ERROR = 'This folder is used for temporary files. Please choose another folder.';
-const isWorkFolder = (dir) => WORK_DIRS.some(workDir => storage.isInside(dir, workDir));
+const isWorkFolder = (dir) => APP_DIRS.some(workDir => storage.isInside(dir, workDir));
 
 // Check that exports can be saved in a folder. Returns the full path or throws.
 function prepareOutputDir(dir) {
@@ -729,7 +847,8 @@ app.post('/api/convert', (req, res) => {
         encoder = 'gpu',
         deinterlace = false,
         sharpen = false, // together with 'denoise'
-        outputDir = null
+        outputDir = null,
+        project = null // what the user cut, see public/project.js
     } = req.body;
 
     // Validate parameters
@@ -768,6 +887,9 @@ app.post('/api/convert', (req, res) => {
         if (problem) return res.status(problem.status).json({ error: problem.error });
     }
 
+    const cut = readProject(project, job);
+    if (cut.error) return res.status(cut.status).json({ error: cut.error });
+
     const defaultBaseName = path.basename(job.originalName, path.extname(job.originalName));
     const finalBaseName = sanitizeFilename(outputName, defaultBaseName);
 
@@ -779,10 +901,11 @@ app.post('/api/convert', (req, res) => {
     }
 
     if (newJob) {
-        const { originalName, inputPath } = job;
+        const { originalName, inputPath, edit } = job;
         id = randomUUID();
         addJob(id, originalName, inputPath);
         job = jobs.get(id);
+        if (edit?.map) job.edit = edit;
     }
 
     // Never reuse a name that is on disk or reserved by another job
@@ -796,6 +919,7 @@ app.post('/api/convert', (req, res) => {
     job.warning = job.error = job.errorDetail = job.speed = job.eta = null;
     job.startedAt = job.endTime = job.encoder = job.damaged = null;
     job.cancelRequested = false;
+    job.stalled = null;
     job.outputPath = outputPath;
     job.outputFileName = outputFileName;
     job.outputBaseName = finalBaseName;
@@ -808,6 +932,11 @@ app.post('/api/convert', (req, res) => {
     const ai = aiStatus; // a new GPU check must not change a waiting job
     job.finished = queue.add(job, () => runJob(job, partPath, async () => {
         const gpuEncoders = encoder === 'gpu' ? await encoderCheck : [];
+        if (cut.clips) {
+            return runCut(job, cut, {
+                useAI, ai, gpuEncoders, format, settings, resolution, upscale, upscaleMode, aiModel, deinterlace, denoise, sharpen, partPath
+            });
+        }
         if (!useAI) return runFFmpegPipeline(job, { format, resolution, upscale, upscaleMode, deinterlace, sharpen, settings, partPath, gpuEncoders });
         return aiUpscaler.processVideoWithAI(job, {
             ai, ffmpegPath: ffmpegBinary, gpuEncoders, format, settings, resolution,
@@ -826,7 +955,8 @@ async function runJob(job, partPath, encode) {
     try {
         await encode();
         control.throwIfCancelled(job);
-    } catch (err) {
+    } catch (error) {
+        const err = job.stalled || error;
         storage.discardPart(partPath);
         if (job.cancelRequested) return markCancelled(job);
         console.error('[Convert] Job failed:', err.message);
@@ -914,6 +1044,53 @@ app.post('/api/cancel/:id', async (req, res) => {
     res.json({ status: job.status });
 });
 
+// ─── Export of an edited video ──────────────────────────────────────
+async function runCut(job, { clips, map }, options) {
+    const { useAI, ai, gpuEncoders, format, settings, resolution, partPath } = options;
+    if (await previewCopy.keyOf(job.inputPath, ffmpegBinary) !== map.key) throw new Error('The video was changed after it was edited. Please import it again.');
+    job.cutDir = path.join(aiUpscaler.TEMP_DIR, `cut-${storage.ownerTag()}`);
+    const watch = control.watchStall(job, {
+        what: 'export', limitMs: useAI ? control.limits.aiStallMs : control.limits.stallMs,
+        size: () => fs.statSync(partPath, { throwIfNoEntry: false })?.size || 0,
+    });
+    try {
+        fs.mkdirSync(job.cutDir, { recursive: true });
+        job.stage = 'Reading the sound';
+        const common = { ffmpegPath: ffmpegBinary, dir: job.cutDir, watch };
+        if (useAI) {
+            const cut = await cutExport.aiCut(job, map, clips, { ...common, deinterlace: options.deinterlace, denoise: options.denoise });
+            watch.end(); // the AI export has its own
+            return await aiUpscaler.processVideoWithAI(job, {
+                ai, ffmpegPath: ffmpegBinary, gpuEncoders, format, settings, resolution,
+                scale: AI_SCALES[options.upscaleMode], model: options.aiModel, partPath, cut
+            });
+        }
+        const encoders = settings.vcodec === 'libx264'
+            ? chooseEncoders(format, await longestSide(job.inputPath, resolution), gpuEncoders) : [settings.vcodec];
+        await cutExport.exportCut(job, map, clips, {
+            ...common, format, settings, encoders, filters: splitFilters(videoFilters(options)), partPath,
+            onEncoder(encoder) {
+                job.stage = 'Encoding';
+                job.encoder = LABELS[encoder] || null;
+                job.progress = 0;
+                job.speed = job.eta = null;
+            },
+            onProgress: (done, all) => showProgress(job, done, 100 * done / all),
+        });
+    } finally {
+        watch.end();
+        storage.discardPart(job.cutDir);
+        job.cutDir = null;
+    }
+}
+
+const NEIGHBOUR_FILTERS = /^(yadif|hqdn3d)/;
+/** Filters that look at neighbouring frames run in every part on its own, with all in front of them. */
+function splitFilters(filters) {
+    const count = filters.findLastIndex(filter => NEIGHBOUR_FILTERS.test(filter)) + 1;
+    return { perClip: filters.slice(0, count), after: filters.slice(count) };
+}
+
 // ─── Standard FFmpeg Pipeline ───────────────────────────────────────
 async function runFFmpegPipeline(job, options) {
     const { format, resolution, settings, partPath } = options;
@@ -924,15 +1101,27 @@ async function runFFmpegPipeline(job, options) {
     }
 
     job.stage = 'Reading the file';
-    const clock = await aiUpscaler.clockFix(job, ffmpegBinary);
+    const watch = control.watchStall(job, { what: 'export', size: () => fs.statSync(partPath, { throwIfNoEntry: false })?.size || 0 });
+    try {
+        watch.allow(fs.statSync(job.inputPath, { throwIfNoEntry: false })?.size || 0); // a disc is read once from start to end
+        const clock = await aiUpscaler.clockFix(job, ffmpegBinary);
+        watch.allow(0);
+        await encodeWithFallback(job, { ...options, clock, watch }, encoders);
+    } finally {
+        watch.end();
+    }
+}
+
+async function encodeWithFallback(job, options, encoders) {
+    const { partPath } = options;
 
     for (const [i, encoder] of encoders.entries()) {
         control.throwIfCancelled(job);
         job.encoder = LABELS[encoder] || null;
         try {
-            return await runFFmpeg(job, { ...options, clock }, encoder);
+            return await runFFmpeg(job, options, encoder);
         } catch (err) {
-            if (job.cancelRequested || i === encoders.length - 1) throw err;
+            if (job.cancelRequested || job.stalled || i === encoders.length - 1) throw err;
             console.warn(`[Convert] ${encoder} failed, trying ${encoders[i + 1]}: ${err.message}`);
             storage.discardPart(partPath);
             job.progress = 0;
@@ -952,9 +1141,54 @@ function longestSide(inputPath, resolution) {
     });
 }
 
+/** Pictures of a GIF, or the filters of a video. Cut and uncut exports use the same ones. */
+function videoFilters(options) {
+    const { format, resolution, upscale, upscaleMode } = options;
+    if (format === 'gif') return ["fps=10,scale=480:'trunc(480/dar)':flags=lanczos,setsar=1"];
+    const filters = [];
+
+    // Deinterlacing filter for old VCD/DVD/VHS rips
+    if (options.deinterlace) {
+        filters.push('yadif=0:-1:0');
+    }
+
+    // Resolution scaling
+    if (resolution !== 'source') {
+        // 'dar' is the shape the video is shown in. DVD and VCD pixels are not
+        // square, so using the stored width and height would distort them.
+        const [w, h] = resolution.split('x');
+        filters.push(`scale='trunc(min(${w},${h}*dar)/2)*2':'trunc(min(${h},${w}/dar)/2)*2',setsar=1,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2`);
+    }
+
+    // FFmpeg filters. 2x and 4x always use the AI pipeline.
+    if (upscale) {
+        if (upscaleMode === 'denoise') {
+            filters.push('hqdn3d=4:3:6:4.5');
+        }
+        if (upscaleMode === 'sharpen' || options.sharpen) {
+            filters.push('unsharp=5:5:1.5:5:5:0.5');
+        }
+    }
+    return filters;
+}
+
+/** encoded: seconds of the result that are done. percent can be missing. */
+function showProgress(job, encoded, percent) {
+    const elapsed = (Date.now() - job.startedAt) / 1000;
+    if (encoded > 0) {
+        const speed = encoded / elapsed;
+        job.speed = `${speed.toFixed(speed < 10 ? 2 : 0)}x`;
+    }
+    if (percent > 0) {
+        const pct = Math.min(percent, 99);
+        job.progress = Math.round(pct);
+        job.eta = Math.round(elapsed * (100 - pct) / pct);
+    }
+}
+
 function runFFmpeg(job, options, encoder) {
     return new Promise((resolve, reject) => {
-        const { format, resolution, upscale, upscaleMode, settings, partPath, clock } = options;
+        const { format, settings, partPath, clock, watch } = options;
 
         // Build FFmpeg command
         let cmd = ffmpeg(job.inputPath).outputOptions('-y');
@@ -972,7 +1206,7 @@ function runFFmpeg(job, options, encoder) {
         // Handle Audio Extraction or GIF separately
         if (format === 'gif') {
             cmd = cmd
-                .outputOptions(['-vf', [...clockFilters, "fps=10,scale=480:'trunc(480/dar)':flags=lanczos,setsar=1"].join(','), '-loop', '0'])
+                .outputOptions(['-vf', [...clockFilters, ...videoFilters(options)].join(','), '-loop', '0'])
                 .toFormat('gif');
         } else if (settings.vcodec === null) {
             // Audio extraction mode
@@ -992,31 +1226,7 @@ function runFFmpeg(job, options, encoder) {
             cmd = cmd.outputOptions(encoderOptions(encoder, format, settings));
 
             // Build video filter chain
-            const vfFilters = [...clockFilters];
-
-            // Deinterlacing filter for old VCD/DVD/VHS rips
-            if (options.deinterlace) {
-                vfFilters.push('yadif=0:-1:0');
-            }
-
-            // Resolution scaling
-            if (resolution !== 'source') {
-                // 'dar' is the shape the video is shown in. DVD and VCD pixels are not
-                // square, so using the stored width and height would distort them.
-                const [w, h] = resolution.split('x');
-                vfFilters.push(`scale='trunc(min(${w},${h}*dar)/2)*2':'trunc(min(${h},${w}/dar)/2)*2',setsar=1,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2`);
-            }
-
-            // FFmpeg filters. 2x and 4x always use the AI pipeline.
-            if (upscale) {
-                if (upscaleMode === 'denoise') {
-                    vfFilters.push('hqdn3d=4:3:6:4.5');
-                }
-                if (upscaleMode === 'sharpen' || options.sharpen) {
-                    vfFilters.push('unsharp=5:5:1.5:5:5:0.5');
-                }
-            }
-
+            const vfFilters = [...clockFilters, ...videoFilters(options)];
             if (vfFilters.length > 0) {
                 cmd = cmd.outputOptions(['-vf', vfFilters.join(',')]);
             }
@@ -1030,18 +1240,10 @@ function runFFmpeg(job, options, encoder) {
         job.stage = 'Encoding';
         control.trackCommand(job, cmd);
 
-        cmd.on('progress', ({ percent, timemark }) => {
-            const elapsed = (Date.now() - job.startedAt) / 1000;
+        cmd.on('progress', ({ percent, timemark, frames, targetSize }) => {
+            watch.progress('encoded', `${frames} ${timemark} ${targetSize}`);
             const encoded = String(timemark).split(':').reduce((sum, part) => sum * 60 + Number(part), 0);
-            if (encoded > 0) {
-                const speed = encoded / elapsed;
-                job.speed = `${speed.toFixed(speed < 10 ? 2 : 0)}x`;
-            }
-            if (percent > 0) {
-                const pct = Math.min(percent, 99);
-                job.progress = Math.round(pct);
-                job.eta = Math.round(elapsed * (100 - pct) / pct);
-            }
+            showProgress(job, encoded, percent);
         });
         cmd.on('end', () => resolve());
         cmd.on('error', (err, stdout, stderr) => reject(Object.assign(err, { output: stderr })));
@@ -1186,6 +1388,7 @@ function listen(port, token) {
             access.port = server.address().port;
             access.token = token;
             httpServer = server;
+            storage.removeLeftovers([aiUpscaler.TEMP_DIR, PREVIEW_DIR]); // of a crash
             // Only the instance that owns the port may clean the shared work folders
             setInterval(cleanupOldFiles, 30 * 60 * 1000).unref();
             const actualPort = server.address().port;
@@ -1206,7 +1409,7 @@ let shuttingDown = false;
 
 async function shutdown() {
     shuttingDown = true;
-    const stopped = activeJobs().map(cancelJob);
+    const stopped = [...activeJobs().map(cancelJob), ...[...jobs.values()].map(cancelEdit)];
     control.cancelAll(); // previews
     await Promise.all(stopped);
     if (httpServer) {

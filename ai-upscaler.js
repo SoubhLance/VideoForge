@@ -58,6 +58,7 @@ function upscalerSettings(model, level, outputPixels, freeRam = os.freemem(), co
 
 // ─── Processes ──────────────────────────────────────────────────────
 /** Start a program that is stopped by cancel and quit. done never rejects. */
+/** Start a program of a job. watch: see job-control.js, for programs that write to us all the time. */
 function run(job, command, args, options = {}) {
     const proc = spawn(command, args, { windowsHide: true, ...options });
     const kill = () => proc.kill('SIGKILL');
@@ -79,6 +80,8 @@ function stop({ proc, kill, done }) {
 }
 
 const lastLine = (text) => text.trim().split(/\r?\n/).pop().trim();
+/** The same for an FFmpeg that also writes information. Empty if it gave no reason. */
+const lastError = (text) => lastLine(text.split(/\r?\n/).filter(line => /\[(error|fatal)\]/.test(line)).join('\n'));
 
 // ─── GPU check ──────────────────────────────────────────────────────
 // 64x64 gray PNG. NVIDIA cards hang for over 20 seconds on images below 32x32.
@@ -524,7 +527,7 @@ async function pickEncoder({ ffmpegPath, format, settings, gpuEncoders }, { widt
 }
 
 function startWriter(job, options, source, encoder, { picture, frame }) {
-    const { ffmpegPath, format, settings, partPath } = options;
+    const { ffmpegPath, format, settings, partPath, cut } = options;
     const filters = [
         `scale=${picture.width}:${picture.height}:flags=lanczos+accurate_rnd:out_color_matrix=bt709:out_range=tv`,
         'format=yuv420p', 'setsar=1',
@@ -533,10 +536,11 @@ function startWriter(job, options, source, encoder, { picture, frame }) {
     ];
     const audio = source.hasAudio ? [
         '-map', '1:a:0', '-c:a', settings.acodec, ...(format === '3gp' ? [] : ['-b:a', settings.audioBitrate]),
-        '-af', soundFilter(source),
+        ...(cut ? [] : ['-af', soundFilter(source)]),
     ] : [];
-    const writer = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-progress', 'pipe:1', ...clockArgs(source),
-        '-f', 'image2pipe', '-c:v', 'png', '-framerate', source.fps, '-i', 'pipe:0', ...source.dropOtherSound, ...sourceArgs(job),
+    const writer = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-progress', 'pipe:1', ...(cut ? [] : clockArgs(source)),
+        '-f', 'image2pipe', '-c:v', 'png', '-framerate', source.fps, '-i', 'pipe:0',
+        ...(cut ? cut.sound || [] : [...source.dropOtherSound, ...sourceArgs(job)]),
         '-map', '0:v:0', '-vf', filters.join(','), '-c:v', encoder, ...encoderOptions(encoder, format, settings),
         ...audio, ...settings.extraArgs, partPath], { stdio: ['pipe', 'pipe', 'pipe'] });
 
@@ -585,6 +589,32 @@ function removeFolder(dir) {
     }
 }
 
+/** Tell the safety stop about every frame that was read. */
+async function* watched(frames, watch) {
+    let count = 0;
+    for await (const frame of frames) {
+        watch.progress('read', ++count);
+        yield frame;
+    }
+}
+
+/** Only the kept frames of a cut, see cut-export.js. A missing one would move everything after it. */
+async function* readKeptFrames(job, { total, startReader: start }, session, watch) {
+    const reader = start();
+    session.processes.push(reader);
+    reader.proc.stderr.on('data', () => watch.progress('skipping', {})); // it names every frame, also the removed ones
+    let count = 0;
+    for await (const png of readPngs(reader.proc.stdout)) {
+        count++;
+        yield { png, repeat: 1 };
+    }
+    const code = await reader.done;
+    if (session.closed) return;
+    control.throwIfCancelled(job);
+    if (code !== 0) throw new Error(`Reading the video failed: ${reader.startError?.message || lastError(reader.output) || `exit code ${code}`}`);
+    if (count !== total) throw new Error(`Reading the video failed: ${count} of ${total} frames were found.`);
+}
+
 function chunkFrames(source, modelScale) {
     const pixels = source.width * source.height * modelScale * modelScale;
     return Math.min(MAX_CHUNK_FRAMES, Math.max(4, Math.floor(CHUNK_PIXELS / pixels)));
@@ -616,7 +646,9 @@ function watchProgress(job, state, total) {
     const timer = setInterval(async () => {
         const current = state.chunk ? await fs.promises.readdir(state.chunk.outDir).catch(() => []) : [];
         const done = state.finished + (state.chunk ? Math.min(current.length, state.chunk.names.length) : 0);
-        if (done === 0 || state.stopped) return;
+        if (state.stopped) return;
+        state.onFrames?.(done);
+        if (done === 0) return;
         // Loading the model is slow, so measure from the first finished frame
         state.first ??= { done, at: Date.now() };
         if (done === state.first.done) return;
@@ -641,14 +673,18 @@ async function processVideoWithAI(job, options) {
     const dir = path.join(TEMP_DIR, job.id); // not the file name: two sources may share one
     const session = { closed: false, processes: [] };
     const damage = new DamageLog();
+    const watch = control.watchStall(job, { what: 'export', limitMs: control.limits.aiStallMs, size: () => fs.statSync(options.partPath, { throwIfNoEntry: false })?.size || 0 });
     let stopWatching = () => {};
     let next = null;
 
     try {
         job.stage = 'Reading the video';
-        const source = await probeSource(job.inputPath);
-        source.steadyClock = await hasSteadyClock(job.inputPath, source);
-        source.dropOtherSound = source.hasAudio ? await dropOtherSound(job, options.ffmpegPath) : [];
+        const { cut } = options; // see aiCut() in cut-export.js, for an edited video
+        const source = cut ? { ...cut.source, frames: cut.total, hasAudio: Boolean(cut.sound) } : await probeSource(job.inputPath);
+        watch.allow(fs.statSync(job.inputPath, { throwIfNoEntry: false })?.size || 0); // a disc is read once from start to end
+        source.steadyClock = !cut && await hasSteadyClock(job.inputPath, source);
+        source.dropOtherSound = !cut && source.hasAudio ? await dropOtherSound(job, options.ffmpegPath) : [];
+        watch.allow(0);
         const size = outputSize(source, options.scale, options.resolution);
         const encoder = await pickEncoder(options, size.frame);
         control.throwIfCancelled(job);
@@ -656,9 +692,10 @@ async function processVideoWithAI(job, options) {
 
         const writer = startWriter(job, options, source, encoder, size);
         session.processes.push(writer);
+        writer.proc.stdout.on('data', () => watch.progress('written', writer.written));
 
         const perChunk = chunkFrames(source, model.modelScale(options.scale));
-        const frames = readFrames(job, options, source, damage, session);
+        const frames = watched(cut ? readKeptFrames(job, cut, session, watch) : readFrames(job, options, source, damage, session), watch);
         const read = (index) => {
             const chunk = readChunk(frames, path.join(dir, `${index}`), index * perChunk + 1, perChunk);
             chunk.catch(() => {}); // handled when awaited below
@@ -666,7 +703,7 @@ async function processVideoWithAI(job, options) {
         };
 
         // While the GPU works on one chunk, the next is read and the previous is encoded
-        const state = { finished: 0, chunk: null, level: 0 };
+        const state = { finished: 0, chunk: null, level: 0, onOutput: () => watch.progress('enhancing', {}), onFrames: done => watch.progress('enhanced', done) };
         stopWatching = watchProgress(job, state, source.frames);
         next = read(0);
         let writing = Promise.resolve();
@@ -689,10 +726,11 @@ async function processVideoWithAI(job, options) {
         job.speed = job.eta = null;
         await writing;
         await finishWriter(writer, state.finished, encoder);
-        job.damaged = damage.ranges;
+        job.damaged = cut ? cut.damaged : damage.ranges;
     } catch (err) {
         throw job.cancelRequested ? new control.CancelledError() : err;
     } finally {
+        watch.end();
         stopWatching();
         session.closed = true;
         await Promise.all(session.processes.map(stop));
@@ -722,6 +760,7 @@ async function estimateTime(target, options) {
     const dir = path.join(TEMP_DIR, `estimate_${target.id}`);
     try {
         const source = await probeSource(job.inputPath);
+        const total = options.frames || source.frames; // counted, or only the kept ones
         const seek = Math.floor(source.duration / 3); // the start is often black
         const reader = startReader(job, options.ffmpegPath, source, options, new DamageLog(), { seek, frames: SAMPLE_FRAMES });
         const frames = (async function* () {
@@ -743,9 +782,9 @@ async function estimateTime(target, options) {
         const done = times();
         if (done.length === 0) throw new Error(`Real-ESRGAN could not upscale a test frame: ${lastLine(upscaler.output)}`);
         const { first, perFrame } = measureSpeed(done.map(time => (time - started) / 1000));
-        const chunks = Math.ceil(source.frames / chunkFrames(source, model.modelScale(options.scale)));
-        const seconds = Math.round(source.frames * perFrame + chunks * Math.max(0, first - perFrame));
-        return { seconds, frames: source.frames, secondsPerFrame: Number(perFrame.toFixed(3)) };
+        const chunks = Math.ceil(total / chunkFrames(source, model.modelScale(options.scale)));
+        const seconds = Math.round(total * perFrame + chunks * Math.max(0, first - perFrame));
+        return { seconds, frames: total, secondsPerFrame: Number(perFrame.toFixed(3)) };
     } finally {
         removeFolder(dir);
     }
@@ -806,6 +845,6 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
 
 module.exports = {
     checkAIAvailability, findUpscaler, processVideoWithAI, estimateTime, upscaleFrame,
-    sourceArgs, clockArgs, skipWrongTimes, hasSteadyClock, clockFix, toNumber,
+    sourceArgs, clockArgs, skipWrongTimes, hasSteadyClock, clockFix, toNumber, probeSource, run, stop, lastLine, lastError, HARMLESS, DamageLog,
     parseGpus, gpuRank, pickFrameRate, describeSource, outputSize, upscalerSettings, measureSpeed, MODELS, limits, TEMP_DIR,
 };

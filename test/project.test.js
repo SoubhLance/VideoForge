@@ -1,0 +1,198 @@
+/** The project model: every edit, undo and redo, random edits, and checks of a project from outside. */
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const P = require('../public/project');
+
+const media = (more) => ({
+    path: 'C:\\videos\\a.mpg', name: 'a.mpg', width: 352, height: 288, fps: '25/1', frames: 1000, numbering: '1/test', hasSound: true, size: 5, modified: 6, ...more,
+});
+const items = (project) => P.mainLayer(project).items;
+const ranges = (project) => items(project).map(({ inFrame, outFrame }) => [inFrame, outFrame]);
+/** An edit that must work. */
+function edit(name, project, ...args) {
+    const before = JSON.stringify(project);
+    const { project: next, problem } = P[name](project, ...args);
+    assert.equal(problem, null);
+    assert.equal(JSON.stringify(project), before, 'the old project must not change');
+    assertValid(next);
+    return next;
+}
+function assertValid(project) {
+    assert.equal(P.validate(project), null);
+    const { fps } = project.output;
+    let frames = 0;
+    for (const item of items(project)) { // end to end, and every time comes from the frames
+        assert.equal(item.start, P.toMicroseconds(frames, fps));
+        assert.equal(item.in, P.toMicroseconds(item.inFrame, fps));
+        assert.equal(item.out, P.toMicroseconds(item.outFrame, fps));
+        frames += item.outFrame - item.inFrame;
+    }
+    assert.equal(P.totalFrames(project), frames);
+    assert.equal(P.duration(project), P.toMicroseconds(frames, fps));
+}
+
+test('a new project keeps the whole video', () => {
+    const project = P.create(media());
+    assertValid(project);
+    assert.deepEqual(ranges(project), [[0, 1000]]);
+    assert.equal(P.isUnedited(project), true);
+    assert.equal(P.exportProblem(project), null);
+    assert.equal(project.media[0].duration, 40e6);
+});
+
+test('trim moves one end, stays inside the video and can go back out', () => {
+    let project = P.create(media());
+    project = edit('trim', project, 'i3', 'in', 100);
+    project = edit('trim', project, 'i3', 'out', 300);
+    assert.deepEqual(ranges(project), [[100, 300]]);
+    assert.deepEqual(ranges(edit('trim', project, 'i3', 'in', -50)), [[0, 300]]);
+    assert.deepEqual(ranges(edit('trim', project, 'i3', 'out', 5000)), [[100, 1000]]);
+    assert.deepEqual(ranges(edit('trim', project, 'i3', 'in', 900)), [[299, 300]]); // one frame always stays
+    assert.deepEqual(ranges(edit('trim', project, 'i3', 'out', 7)), [[100, 101]]);
+    assert.equal(P.trim(project, 'i3', 'in', 100).project, project); // nothing changed
+    assert.ok(P.trim(project, 'i3', 'in', NaN).problem);
+    assert.ok(P.trim(project, 'nothing', 'in', 5).problem);
+});
+
+test('split makes two clips and says why it cannot', () => {
+    const whole = P.create(media());
+    const project = edit('split', whole, 'i3', 400);
+    assert.deepEqual(ranges(project), [[0, 400], [400, 1000]]);
+    assert.equal(new Set(items(project).map(({ id }) => id)).size, 2);
+    for (const frame of [0, 1000, 1200, -1, 3.5]) {
+        const result = P.split(whole, 'i3', frame);
+        assert.ok(result.problem, `frame ${frame}`);
+        assert.equal(result.project, whole);
+    }
+});
+
+test('delete closes the gap, and the last clip can be deleted', () => {
+    let project = edit('split', edit('split', P.create(media()), 'i3', 400), 'i4', 600);
+    project = edit('remove', project, 'i4');
+    assert.deepEqual(ranges(project), [[0, 400], [600, 1000]]);
+    assert.equal(items(project)[1].start, 16e6);
+    project = edit('remove', edit('remove', project, 'i3'), 'i5');
+    assert.deepEqual(ranges(project), []);
+    assert.match(P.exportProblem(project), /empty/);
+});
+
+test('a locked layer refuses every edit', () => {
+    const project = P.create(media());
+    const locked = { ...project, layers: [{ ...project.layers[0], locked: true }] };
+    for (const result of [P.trim(locked, 'i3', 'in', 5), P.split(locked, 'i3', 5), P.remove(locked, 'i3')]) {
+        assert.match(result.problem, /locked/);
+        assert.equal(result.project, locked);
+    }
+});
+
+test('frameAt finds the source frame at every place of the timeline', () => {
+    const project = edit('remove', edit('split', edit('split', P.create(media({ frames: 30 })), 'i3', 10), 'i4', 20), 'i4');
+    const shown = Array.from({ length: 21 }, (_, i) => P.frameAt(project, i)?.frame ?? null);
+    assert.deepEqual(shown, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, null]);
+});
+
+test('undo and redo cover every edit, and one drag is one step', () => {
+    let history = P.createHistory(P.create(media()));
+    const states = [history.present];
+    const step = (result) => { history = P.commit(history, result.project); states.push(history.present); };
+    step(P.split(history.present, 'i3', 400));
+    step(P.trim(history.present, 'i4', 'in', 450));
+    for (const frame of [390, 350, 300]) history = P.drag(history, P.trim(history.present, 'i3', 'out', frame).project);
+    history = P.commit(history);
+    states.push(history.present);
+    step(P.remove(history.present, 'i3'));
+    assert.equal(history.past.length, 4);
+
+    for (const state of states.slice(0, -1).reverse()) { history = P.undo(history); assert.deepEqual(history.present, state); }
+    assert.equal(P.undo(history).present, history.present); // nothing left to undo
+    for (const state of states.slice(1)) { history = P.redo(history); assert.deepEqual(history.present, state); }
+    assert.equal(P.redo(history).present, history.present);
+
+    const undone = P.undo(history);
+    assert.equal(P.commit(undone, P.trim(undone.present, 'i4', 'out', 700).project).future.length, 0); // a new edit ends redo
+    const dragging = P.drag(history, P.trim(history.present, 'i4', 'out', 800).project);
+    assert.equal(P.cancelDrag(dragging).present, history.present);
+    assert.equal(P.commit(P.drag(dragging, history.present)).past.length, history.past.length); // dragged back: no step
+});
+
+test('long random edits always leave a valid timeline, and undo goes all the way back', () => {
+    let seed = 12345;
+    const random = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 2147483648 * n); };
+    for (const fps of ['25/1', '30000/1001', '50/1', '15']) {
+        const first = P.create(media({ fps, frames: 5000 }));
+        let history = P.createHistory(first);
+        for (let i = 0; i < 1500; i++) {
+            const list = items(history.present);
+            const item = list[random(list.length)];
+            const frame = random(5200) - 100;
+            const action = random(10);
+            if (!item || action === 0) history = P.undo(history);
+            else if (action === 1) history = P.redo(history);
+            else if (action === 2) history = P.commit(history, P.remove(history.present, item.id).project);
+            else if (action < 6) history = P.commit(history, P.split(history.present, item.id, item.inFrame + random(item.outFrame - item.inFrame)).project);
+            else history = P.commit(history, P.trim(history.present, item.id, random(2) ? 'in' : 'out', frame).project);
+            assertValid(history.present);
+            const parts = P.keptParts(history.present);
+            assert.equal(parts.reduce((sum, part) => sum + part.out - part.in, 0), P.totalFrames(history.present));
+            assert.ok(parts.every((part, n) => !n || parts[n - 1].out !== part.in));
+        }
+        while (history.past.length) history = P.undo(history);
+        assert.deepEqual(history.present, first);
+    }
+});
+
+test('parts that touch in the source are exported as one', () => {
+    let project = edit('split', edit('split', P.create(media()), 'i3', 400), 'i4', 600);
+    assert.deepEqual(P.keptParts(project), [{ mediaId: 'm1', in: 0, out: 1000 }]);
+    assert.equal(P.isUnedited(project), true); // only split
+    project = edit('trim', project, 'i5', 'in', 601);
+    assert.deepEqual(P.keptParts(project), [{ mediaId: 'm1', in: 0, out: 600 }, { mediaId: 'm1', in: 601, out: 1000 }]);
+    assert.equal(P.isUnedited(project), false);
+});
+
+test('times are calculated from the frame, also after many hours', () => {
+    for (const fps of ['24000/1001', '25/1', '30000/1001', '50/1', '60000/1001', '120']) {
+        for (let frame = 0; frame < 4000000; frame += 9973) assert.equal(P.toFrame(P.toMicroseconds(frame, fps), fps), frame);
+    }
+});
+
+test('what this version cannot render is refused, never left out', () => {
+    const project = P.create(media());
+    const [layer] = project.layers;
+    const withLayer = (more) => ({ ...project, layers: [{ ...layer, ...more }] });
+    assert.match(P.exportProblem(withLayer({ hidden: true })), /hidden/);
+    assert.match(P.exportProblem(withLayer({ muted: true })), /muted/);
+    assert.match(P.exportProblem(withLayer({ items: [{ ...layer.items[0], crop: {} }] })), /crop/);
+    assert.match(P.exportProblem({ ...project, layers: [{ ...layer, id: 't', type: 'text', main: false, name: 'Title', items: [{ id: 'x' }] }, layer] }), /Title/);
+    assert.match(P.exportProblem({ ...project, output: { ...project.output, width: 100 } }), /size/);
+    const second = { ...project.media[0], id: 'm2' };
+    assert.match(P.exportProblem({ ...project, media: [project.media[0], second], layers: [{ ...layer, items: [layer.items[0], { ...layer.items[0], id: 'b', mediaId: 'm2' }] }] }), /join/);
+});
+
+test('a project from outside is checked, and its times are calculated again', () => {
+    const good = P.create(media());
+    const change = (edit) => { const copy = structuredClone(good); edit(copy); return P.validate(copy); };
+    for (const bad of [null, 5, 'x', [], {}]) assert.ok(P.validate(bad));
+    assert.match(change((p) => { p.version = 2; }), /newer/);
+    const wrong = [
+        p => { delete p.version; }, p => { p.nextId = -1; }, p => { p.output = null; }, p => { p.output.fps = '25;rm'; }, p => { p.output.fps = '25/0'; },
+        p => { p.media = []; }, p => { p.media[0].frames = 1.5; }, p => { p.media[0].numbering = ''; }, p => { p.media.push(p.media[0]); },
+        p => { p.layers = {}; }, p => { p.layers = []; }, p => { p.layers[0].type = 'other'; }, p => { p.layers[0].locked = 'no'; }, p => { p.layers[0].items = null; },
+        p => { p.layers[0].items[0].inFrame = -1; }, p => { p.layers[0].items[0].outFrame = 1001; }, p => { p.layers[0].items[0].outFrame = 0; },
+        p => { p.layers[0].items[0].inFrame = '0'; }, p => { p.layers[0].items[0].mediaId = 'other'; }, p => { delete p.layers[0].items[0].mediaId; },
+        p => { p.layers[0].items.push(p.layers[0].items[0]); }, p => { p.layers[0].items = [null]; },
+    ];
+    for (const edit of wrong) assert.ok(change(edit), String(edit));
+    const moved = structuredClone(good);
+    Object.assign(moved.layers[0].items[0], { start: 99, in: -5, out: 1 });
+    assert.deepEqual(P.normalize(moved), good);
+});
+
+test('the same file works in the page', () => {
+    const context = vm.createContext({});
+    vm.runInContext(`${fs.readFileSync(path.join(__dirname, '../public/project.js'), 'utf8')}\nthis.result = VideoForgeProject.VERSION;`, context);
+    assert.equal(context.result, P.VERSION);
+});

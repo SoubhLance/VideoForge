@@ -16,6 +16,9 @@ settings.json
 temp/
 !temp/.gitkeep
 
+# Small copies for editing in browser mode
+previews/
+
 # Real-ESRGAN binaries and models (large, download via setup-tools.js)
 tools/realesrgan-ncnn-vulkan.exe
 tools/realesrgan-ncnn-vulkan

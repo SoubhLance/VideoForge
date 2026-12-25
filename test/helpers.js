@@ -1,4 +1,5 @@
 /** Starts the real server in a temp folder and talks to it over HTTP. */
+require('./guard'); // first, before anything of the app is loaded
 const childProcess = require('child_process');
 const { execFileSync } = childProcess;
 const fs = require('fs');
@@ -6,6 +7,10 @@ const os = require('os');
 const path = require('path');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videoforge-real-'));
+const exportDir = path.join(root, 'exports');
+const workDir = path.join(root, 'work');
+// Before any other file is loaded: some keep these folders in a constant, and tests clean them
+require('../paths').configure({ exportDir, workDir });
 
 // The bundled FFmpeg comes first, so the tests also run on a PC without FFmpeg
 process.env.PATH = path.join(__dirname, '..', 'tools') + path.delimiter + process.env.PATH;
@@ -17,10 +22,13 @@ const realSpawn = childProcess.spawn;
 let brokenEncoders = [];
 let previewStart = null; // stands in for the FFmpeg of the preview
 const breakPreview = (start) => { previewStart = start; };
+let hangs = () => false; // programs that start, but never do anything
+const hangWhen = (check = () => false) => { hangs = check; };
 const breakEncoder = (...names) => { brokenEncoders = names; };
 childProcess.spawn = (command, args, options) => {
     if (previewStart && args.at(-1) === 'pipe:1') return previewStart(realSpawn, options);
-    const child = path.basename(command).startsWith('realesrgan')
+    const child = hangs(path.basename(command), args) ? realSpawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], options)
+        : path.basename(command).startsWith('realesrgan')
         ? realSpawn(process.execPath, [path.join(__dirname, 'fake-realesrgan.js'), ...args], options)
         : realSpawn(command, args.some(arg => brokenEncoders.includes(arg)) ? ['-broken'] : args, options);
     spawned.push(child);
@@ -48,9 +56,6 @@ async function startServer({ token = null, ai = false } = {}) {
     process.env.PORTABLE_EXECUTABLE_DIR = root; // searched first for tools/
     const toolsDir = path.join(root, 'tools');
     if (ai) installFakeAI(toolsDir);
-    const exportDir = path.join(root, 'exports');
-    const workDir = path.join(root, 'work');
-    require('../paths').configure({ exportDir, workDir });
     const app = require('../server');
     const instance = await app.start(0, { token });
     instance.keepAliveTimeout = 0; // making a clip can block longer than the 5 seconds a connection may rest
@@ -122,4 +127,4 @@ function breakPacketTime(data, streamId, from, seconds) {
     }
 }
 
-module.exports = { breakPacketTime, startServer, probe, isRunning, root, breakEncoder, breakPreview };
+module.exports = { breakPacketTime, startServer, probe, isRunning, root, breakEncoder, breakPreview, hangWhen };

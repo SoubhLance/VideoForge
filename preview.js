@@ -166,4 +166,4 @@ function timelineFrame(job, source, index, ffmpegPath, onStart) {
     });
 }
 
-module.exports = { TIMELINE_FRAMES, directPlayType, sendPreview, timelineFrame, streamArgs };
+module.exports = { TIMELINE_FRAMES, directPlayType, sendPreview, timelineFrame, streamArgs, previewSize };
