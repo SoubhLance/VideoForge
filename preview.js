@@ -124,7 +124,8 @@ function timelineFrame(job, source, index, ffmpegPath, onStart) {
     const at = source.duration * (index + 0.5) / TIMELINE_FRAMES;
     const { proc, kill } = runInBackground(ffmpegPath, [
         '-threads', '1', '-skip_frame', 'nokey', '-noaccurate_seek', '-ss', at.toFixed(3), ...sourceArgs(job),
-        '-map', '0:V:0', '-frames:v', '1', '-vf', `scale=${Math.round(54 * source.shape) * 2}:108,setsar=1`,
+        // passthrough: the nearest key frame can be seconds earlier, and FFmpeg would drop it as too old
+        '-map', '0:V:0', '-frames:v', '1', '-fps_mode', 'passthrough', '-vf', `scale=${Math.round(54 * source.shape) * 2}:108,setsar=1`,
         '-c:v', 'mjpeg', '-q:v', '4', '-f', 'image2pipe', 'pipe:1']);
     onStart(kill);
     return new Promise((resolve) => {

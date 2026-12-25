@@ -128,7 +128,8 @@ async function readPreview(id, from, name) {
     const { streams } = probe(file);
     return { file, video: streams.find(s => s.codec_type === 'video'), audio: streams.find(s => s.codec_type === 'audio') };
 }
-const previewProcesses = () => server.spawned.filter(p => p.spawnargs.includes('pipe:1') && isRunning(p.pid));
+// Windows gives the number of an ended process to a new one, so the number alone is not enough
+const previewProcesses = () => server.spawned.filter(p => p.spawnargs.includes('pipe:1') && p.exitCode === null && p.signalCode === null && isRunning(p.pid));
 async function until(check) {
     for (const end = Date.now() + 10000; !check();) {
         assert.ok(Date.now() < end, `still waiting for ${check}`);
@@ -176,11 +177,16 @@ test('a new seek or a closed player stops the old FFmpeg', async () => {
 });
 
 test('timeline frames are small pictures', async () => {
-    const { id } = server.app.importFile(server.makeClip({ seconds: 20 }));
-    for (const index of [0, 11]) {
-        const res = await fetch(`${server.base}/api/frame/${id}/${index}`);
-        assert.equal(res.headers.get('content-type'), 'image/jpeg');
-        assert.deepEqual([...new Uint8Array(await res.arrayBuffer())].slice(0, 2), [0xff, 0xd8]);
+    // Many MP4 files have a key frame only every 10 seconds
+    const oneKeyFrame = make('one key frame.mp4', '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=10', '-c:v', 'libx264', '-g', '250', '-sc_threshold', '0', '-pix_fmt', 'yuv420p');
+    let id;
+    for (const file of [oneKeyFrame, server.makeClip({ seconds: 20 })]) {
+        ({ id } = server.app.importFile(file));
+        for (const index of [0, 6, 11]) {
+            const res = await fetch(`${server.base}/api/frame/${id}/${index}`);
+            assert.equal(res.headers.get('content-type'), 'image/jpeg', `${file} ${index}`);
+            assert.deepEqual([...new Uint8Array(await res.arrayBuffer())].slice(0, 2), [0xff, 0xd8]);
+        }
     }
     for (const index of [-1, 12, 'x']) assert.equal((await fetch(`${server.base}/api/frame/${id}/${index}`)).status, 404);
 });

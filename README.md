@@ -279,7 +279,9 @@ DAT and VOB files (VCD/DVD) are auto-detected and decoded as raw video/audio str
 | `AI upscaler unavailable` | Run `node setup-tools.js`, or install Real-ESRGAN manually into `tools/` |
 | `Port already in use` | Run on a different port: `PORT=3001 npm run dev` |
 | `Lost connection to server` | Check the terminal for errors; the server recovers from most crashes automatically |
-| Windows blocks the installer, or `npm run dist:installer` stops with `spawn UNKNOWN` | The installer is not code signed, and Smart App Control in Windows 11 blocks unsigned installers. Use a PC without Smart App Control, or a signed build |
+| Windows blocks the installer or the app, or `npm run dist:installer` stops with `spawn UNKNOWN` | They are not code signed, and Smart App Control in Windows 11 can block unsigned programs. Use a PC without Smart App Control, or a signed build |
+| The first start takes long | Windows checks new programs that are not code signed. The next starts are fast |
+| No notification when an export ends | Only the installed app shows them, not `npm run electron` or the portable app. Check that notifications are on in Windows |
 | `Conversion fails` | Check the encode queue error message; try a different format or quality preset |
 
 ---

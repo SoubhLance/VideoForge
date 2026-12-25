@@ -107,6 +107,15 @@ test('the pages load nothing from the internet, and their files exist', async ()
     assert.doesNotMatch(policy, /https?:/);
 });
 
+test('the app has the name and ID of the installer, and no GPU name is written in the code', () => {
+    const { build } = require('../package.json');
+    const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+    assert.ok(main.includes(`const APP_ID = '${build.appId}'`));
+    assert.ok(main.includes(`app.setName('${build.productName}')`));
+    assert.ok(main.indexOf('app.setName(') < main.indexOf('app.getPath('), 'the name comes before the data folder');
+    for (const name of ['app.js', 'index.html']) assert.doesNotMatch(read(name).replace(/\/\*\*.*?\*\//gs, ''), /RTX|GTX|Radeon|Arc A\d/);
+});
+
 test('the installer includes every file the app loads', () => {
     const { files } = require('../package.json').build;
     for (const name of ['main.js', 'server.js']) {

@@ -6,6 +6,21 @@ const paths = require('./paths');
 const { TOKEN_HEADER } = require('./security');
 const { createRecent } = require('./recent');
 
+// Who we are, before anything uses it. The ID must be the appId in package.json, because
+// Windows matches the window, the shortcuts and the notifications by it.
+const APP_ID = 'com.videoforge.app';
+app.setName('VideoForge');
+app.setAppUserModelId(APP_ID);
+
+// On the first notification Electron writes a Start menu shortcut to the running program.
+// That is right for the installed app. A development run would add "Electron", and the
+// portable app a shortcut to a temporary folder, so those two show no notifications.
+const canNotify = process.platform !== 'win32' || (app.isPackaged && !process.env.PORTABLE_EXECUTABLE_DIR);
+// Without a fixed value, Electron writes the shortcut again on every start
+if (process.platform === 'win32') app.setToastActivatorCLSID('{B8C9B0B1-6B7E-4F0C-9C57-2D1E5A7F4E26}');
+
+const ICON = path.join(__dirname, 'build', 'icon.ico');
+
 // Exports go to the user's Videos folder. Uploads and temp files stay in app data.
 // This must run before the server is loaded.
 function getVideosDir() {
@@ -19,9 +34,6 @@ paths.configure({
     exportDir: path.join(getVideosDir(), 'VideoForge'),
     workDir: path.join(app.getPath('userData'), 'work')
 });
-
-// Set Windows App User Model ID so Task Manager / Taskbar shows "VideoForge"
-app.setAppUserModelId('com.videoforge.app');
 
 // Another program may own the same port on ::1, so always reach our own server
 app.commandLine.appendSwitch('host-resolver-rules', 'MAP localhost 127.0.0.1');
@@ -86,13 +98,14 @@ function showSplash() {
         fullscreenable: false,
         show: false,
         title: 'VideoForge',
-        icon: path.join(__dirname, 'build', 'icon.ico'),
+        icon: ICON,
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),
             nodeIntegration: false,
             contextIsolation: true
         }
     });
+    nameWindow(splashWindow);
     splashWindow.on('close', (event) => {
         if (readyToQuit) return;
         event.preventDefault();
@@ -190,6 +203,7 @@ const notices = []; // a notification that is not kept here loses its click
 
 /** Tell Windows that an export ended, if the user is in another program. */
 function notifyEnd(id) {
+    if (!canNotify) return;
     const job = serverModule.jobs.get(id);
     if (!['done', 'error'].includes(job?.status) || mainWindow?.isFocused() || !Notification.isSupported()) return;
     const done = job.status === 'done';
@@ -200,6 +214,17 @@ function notifyEnd(id) {
     notice.on('click', () => focusWindow(mainWindow));
     notices.push(notice);
     notice.show();
+}
+
+/** The program of a development run is Electron. Give its taskbar button our name and logo. */
+function nameWindow(window) {
+    if (process.platform !== 'win32' || app.isPackaged) return;
+    window.setAppDetails({
+        appId: APP_ID,
+        appIconPath: ICON,
+        relaunchCommand: `"${process.execPath}" "${__dirname}"`,
+        relaunchDisplayName: 'VideoForge'
+    });
 }
 
 function focusWindow(window) {
@@ -218,7 +243,7 @@ function createWindow() {
         minWidth: 960,
         minHeight: 620,
         title: 'VideoForge',
-        icon: path.join(__dirname, 'build', 'icon.ico'),
+        icon: ICON,
         autoHideMenuBar: true,
         backgroundColor: '#0b0c0e',
         show: false,
@@ -229,6 +254,8 @@ function createWindow() {
             backgroundThrottling: false // progress and "done" stay on time while the window is hidden
         }
     });
+
+    nameWindow(mainWindow);
 
     // Remove the extra native Electron top navbar (VideoForge has its own HTML UI navbar)
     mainWindow.setMenu(null);

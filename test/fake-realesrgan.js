@@ -22,7 +22,11 @@ if (process.argv.includes('-v')) {
     }
     if (mode('silent-hang')) setInterval(() => {}, 1000);
     else {
-        console.error('[0 Intel(R) UHD Graphics 770]  queueC=0[1]\n[1 NVIDIA GeForce Test]  queueC=2[8]\n0.00%');
+        // "gpus" lists other cards. A name that starts with "!" fails its test.
+        const names = mode('gpus') ? fs.readFileSync('gpus', 'utf8').split('\n') : ['Intel(R) UHD Graphics 770', 'NVIDIA GeForce Test'];
+        names.forEach((name, id) => console.error(`[${id} ${name.replace('!', '')}]  queueC=2[8]`));
+        const id = process.argv.includes('-g') ? Number(arg('-g')) : 0;
+        console.error(names[id].startsWith('!') ? 'vkCreateDevice failed -3' : '0.00%');
         if (mode('slow-gpu')) setInterval(() => {}, 1000);
     }
 } else if (mode('fail')) {

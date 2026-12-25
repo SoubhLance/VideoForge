@@ -26,19 +26,28 @@ async function checkStatus() {
         ai = { checking: false, available: false, models: {}, warning: 'Could not check the GPU.' };
     }
     if (!ai.checking && !ai.available) options.scale = 'off';
-    if (ai.encoders?.length === 0) options.encoder = 'cpu';
     if (ai.available && !ai.models[options.model]) options.model = Object.keys(MODEL_NAMES).find(name => ai.models[name]);
     showStatus();
     settingsChanged();
 }
 
+/** "NVIDIA GeForce RTX 3050 Laptop GPU" is too long for the top bar. The status popup has the full name. */
+const shortGpuName = (name) => name.replace(/NVIDIA |GeForce |\((R|TM)\)| Laptop GPU| Graphics/g, '').trim() || name;
+
+/** Why "Fast" cannot be used, or an empty text. */
+function noFastReason() {
+    if (ai.encoders?.length !== 0) return '';
+    if (!ai.gpus?.length) return 'No GPU encoder found';
+    return ai.gpus.some(({ name }) => /nvidia/i.test(name)) ? 'Not working, try a new GPU driver' : 'Needs an NVIDIA GPU';
+}
+
 function showStatus() {
-    const short = ai.gpu?.name.replace(/NVIDIA|GeForce|AMD|Intel\(R\)|\((R|TM)\)|Laptop GPU|Graphics/g, '').replace(/\s+/g, ' ').trim();
     const [text, state] = ai.ffmpegFound === false ? ['FFmpeg not found', 'bad']
         : ai.checking ? ['Checking GPU', '']
-        : ai.available ? [`${short || ai.gpu.name} ready`, 'ok']
-        : ai.installed ? ['No GPU, using CPU', 'bad'] : ['AI not installed', 'bad'];
+        : ai.available ? [`${shortGpuName(ai.gpu.name)} ready`, 'ok']
+        : ai.installed ? ['CPU ready, no GPU found', ''] : ['AI not installed', 'bad'];
     $('gpuText').textContent = text;
+    $('gpuStatus').title = ai.gpu?.name || '';
     $('gpuStatus').querySelector('.dot').className = `dot ${state}`;
     refreshSettings();
 }
@@ -46,7 +55,7 @@ function showStatus() {
 const statusFacts = () => factList({
     'AI upscale': ai.checking ? 'Checking' : ai.available ? 'Ready' : 'Not available',
     GPU: ai.gpu?.name || (ai.checking ? '' : 'None found'),
-    'GPU encoder': ai.encoders ? ai.encoders.join(', ') || 'None, using the CPU' : 'Checking',
+    'GPU encoder': ai.encoders ? ai.encoders.join(', ') || `None, using the CPU. ${noFastReason()}.` : 'Checking',
     FFmpeg: ai.ffmpegFound === null ? 'Checking' : ai.ffmpegFound ? 'Ready' : 'Not found',
     Note: ai.warning,
 });
@@ -172,6 +181,7 @@ async function copyText(text, message) {
 const isAudio = () => AUDIO_FORMATS.includes(options.format);
 /** Audio files have no picture, and GIFs are always 480 pixels wide. */
 const hasVideoOptions = () => !isAudio() && options.format !== 'gif' && file?.info.video !== null;
+const usesCpu = () => CPU_FORMATS.includes(options.format) || options.encoder === 'cpu' || ai.encoders?.length === 0;
 const usesAI = () => options.scale !== 'off' && ai.available && hasVideoOptions();
 
 function pressOne(group, attribute, value) {
@@ -206,12 +216,12 @@ function settingsChanged() {
     $('noise').checked = options.noise;
 
     const cpuOnly = CPU_FORMATS.includes(options.format);
+    const noFast = noFastReason();
     $('encoderGroup').disabled = !videoOn || cpuOnly;
     $('encoderGroup').title = cpuOnly ? `${FORMAT_NAMES[options.format]} is always made on the CPU.` : '';
-    pressOne('encoders', 'encoder', cpuOnly ? 'cpu' : options.encoder);
-    const noGpuEncoder = ai.encoders?.length === 0;
-    $('encoders').querySelector('[data-encoder="gpu"]').disabled = noGpuEncoder;
-    $('gpuEncoderNote').textContent = noGpuEncoder ? 'Not available' : 'Uses the GPU';
+    pressOne('encoders', 'encoder', usesCpu() ? 'cpu' : 'gpu');
+    $('encoders').querySelector('[data-encoder="gpu"]').disabled = Boolean(noFast);
+    $('gpuEncoderNote').textContent = noFast || 'Uses the GPU';
 
     for (const name of ['resolution', 'quality', 'sharpen']) $(name).disabled = !videoOn;
     $('resolution').value = options.resolution;
@@ -227,7 +237,10 @@ function settingsChanged() {
 
 function aiNote() {
     if (options.format === 'gif') return 'GIFs are always 480 pixels wide, so AI upscale has no use.';
-    if (!ai.checking && !ai.available) return `${ai.warning || ''} Normal exports still work.`.trim();
+    if (!ai.checking && !ai.available) {
+        const reason = ai.installed ? 'AI upscale needs a graphics card, and none that works was found.' : 'AI upscale is not installed.';
+        return `${reason} Normal exports still work.`; // the details are in the status popup
+    }
     if (!usesAI() || !file || options.resolution !== 'source') return '';
     // Limits of the GPU encoders, see encoders.js
     const side = Math.max(file.info.video.width, file.info.video.height) * parseInt(options.scale, 10);
@@ -363,7 +376,7 @@ function exportRequest() {
         outputName: $('outputName').value.trim() || file.name.replace(/\.[^.]+$/, ''),
         resolution: options.resolution,
         quality: options.quality,
-        encoder: options.encoder,
+        encoder: usesCpu() ? 'cpu' : 'gpu',
         deinterlace: options.deinterlace,
         ...(upscale
             ? { upscale: true, aiUpscale: true, ...aiRequest() }
@@ -376,7 +389,7 @@ async function startExport() {
     starting = true;
     $('exportBtn').disabled = true;
     const body = exportRequest();
-    const encoder = CPU_FORMATS.includes(options.format) || options.encoder === 'cpu' ? 'CPU' : 'GPU';
+    const encoder = usesCpu() ? 'CPU' : 'GPU';
     const job = {
         body, fileId: file.id, sourceSize: file.size,
         what: [usesAI() ? upscaleName() : 'Convert only', FORMAT_NAMES[options.format], hasVideoOptions() && encoder].filter(Boolean).join(', '),
@@ -723,7 +736,7 @@ function presetsPage() {
 }
 
 function resetSettings() {
-    options = { ...DEFAULTS, encoder: ai.encoders?.length === 0 ? 'cpu' : defaultEncoder };
+    options = { ...DEFAULTS, encoder: defaultEncoder };
     settingsChanged();
 }
 
@@ -731,7 +744,7 @@ function resetSettings() {
 let defaultEncoder = 'gpu';
 getJson('/api/settings').then((saved) => {
     defaultEncoder = saved.encoder;
-    if (ai.encoders?.length !== 0) setOption('encoder', defaultEncoder);
+    setOption('encoder', defaultEncoder);
 }).catch(() => {});
 
 /** One line of the Settings page. */
@@ -769,7 +782,7 @@ function settingsPage() {
     return [
         pageHead('Settings'),
         settingRow('Export folder', outputDir, button('Change', changeFolder)),
-        settingRow('Default encoder', ai.encoders?.length === 0 ? 'This PC has no GPU encoder.' : 'Used for new exports', encoder),
+        settingRow('Default encoder', noFastReason() || 'Used for new exports', encoder),
         settingRow('AI upscale', statusFacts(), button('Check again', checkAgain, { disabled: ai.checking })),
         settingRow('Cache', cache, clear),
         settingRow('About VideoForge', 'Version, licenses and system info', button('About', () => $('about').showModal())),

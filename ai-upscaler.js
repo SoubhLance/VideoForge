@@ -99,25 +99,41 @@ function parseGpus(output) {
     return [...gpus.values()];
 }
 
-async function detectGpu(exePath) {
+/** Enlarge a small picture on one GPU, or on the one that Real-ESRGAN picks itself. */
+async function testGpu(exePath, id) {
     const input = path.join(TEMP_DIR, '_gputest_in.png');
     const output = path.join(TEMP_DIR, '_gputest_out.png');
     fs.mkdirSync(TEMP_DIR, { recursive: true });
     fs.writeFileSync(input, TEST_IMAGE);
 
-    const test = run({}, exePath, ['-i', input, '-o', output, '-v'], { cwd: path.dirname(exePath) });
+    const test = run({}, exePath, ['-i', input, '-o', output, '-v', ...(id === undefined ? [] : ['-g', `${id}`])], { cwd: path.dirname(exePath) });
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; test.kill(); }, limits.gpuCheckMs);
     const code = await test.done;
     clearTimeout(timer);
     for (const file of [input, output]) fs.rmSync(file, { force: true });
 
-    const problem = checkProblem(test, code, timedOut);
     // The names are printed before the test, so they count even if it was slow or failed
-    const gpus = parseGpus(test.output);
-    const gpu = [...gpus].sort((a, b) => gpuRank(b.name) - gpuRank(a.name))[0] || null;
-    if (!gpu) return { gpu, gpus, warning: `No GPU for AI: ${problem || 'Real-ESRGAN ran, but listed no Vulkan GPU.'}` };
-    return { gpu, gpus, warning: problem && `${gpu.name} was found, but its test had a problem: ${problem}` };
+    return { gpus: parseGpus(test.output), problem: checkProblem(test, code, timedOut), timedOut };
+}
+
+/** The best GPU that passes the test. With several, each one is tested by itself. */
+async function detectGpu(exePath) {
+    const first = await testGpu(exePath);
+    const { gpus } = first;
+    const none = (problem) => ({ gpu: null, gpus, warning: `No GPU for AI: ${problem}` });
+    const usable = gpus.filter(({ name }) => gpuRank(name) > 0).sort((a, b) => gpuRank(b.name) - gpuRank(a.name));
+    if (!usable.length) return none(first.problem || 'Real-ESRGAN ran, but listed no graphics card.');
+
+    const problems = [];
+    for (const gpu of usable) {
+        const result = first.timedOut || gpus.length === 1 ? first : await testGpu(exePath, gpu.id);
+        // The first use of a slow GPU can take minutes. It still works.
+        if (result.timedOut) return { gpu, gpus, warning: `${gpu.name} was found, but ${result.problem}` };
+        if (!result.problem) return { gpu, gpus, warning: problems.join(' ') || null };
+        problems.push(`${gpu.name} did not work: ${result.problem}`);
+    }
+    return none(problems.join(' '));
 }
 
 function checkProblem(test, code, timedOut) {
@@ -142,8 +158,10 @@ function findExe(dir) {
     return null;
 }
 
+const findUpscaler = () => paths.toolDirs().map(findExe).find(Boolean) || null;
+
 async function checkAIAvailability() {
-    const exePath = paths.toolDirs().map(findExe).find(Boolean) || null;
+    const exePath = findUpscaler();
     const notInstalled = { available: false, installed: false, path: null, gpu: null, gpus: [], models: {} };
     if (!exePath) return { ...notInstalled, warning: 'AI not installed: Real-ESRGAN was not found.' };
 
@@ -787,7 +805,7 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
 }
 
 module.exports = {
-    checkAIAvailability, processVideoWithAI, estimateTime, upscaleFrame,
+    checkAIAvailability, findUpscaler, processVideoWithAI, estimateTime, upscaleFrame,
     sourceArgs, clockArgs, skipWrongTimes, hasSteadyClock, clockFix, toNumber,
     parseGpus, gpuRank, pickFrameRate, describeSource, outputSize, upscalerSettings, measureSpeed, MODELS, limits, TEMP_DIR,
 };

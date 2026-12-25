@@ -14,12 +14,12 @@ process.env.PATH = path.join(__dirname, '..', 'tools') + path.delimiter + proces
 // This must happen before the server is loaded.
 const spawned = [];
 const realSpawn = childProcess.spawn;
-let brokenEncoder = null;
-const breakEncoder = (name) => { brokenEncoder = name; };
+let brokenEncoders = [];
+const breakEncoder = (...names) => { brokenEncoders = names; };
 childProcess.spawn = (command, args, options) => {
     const child = path.basename(command).startsWith('realesrgan')
         ? realSpawn(process.execPath, [path.join(__dirname, 'fake-realesrgan.js'), ...args], options)
-        : realSpawn(command, args.includes(brokenEncoder) ? ['-broken'] : args, options);
+        : realSpawn(command, args.some(arg => brokenEncoders.includes(arg)) ? ['-broken'] : args, options);
     spawned.push(child);
     return child;
 };

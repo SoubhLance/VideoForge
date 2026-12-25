@@ -89,6 +89,48 @@ test('a failed check shows the reason, and checking again fixes it', async () =>
     assert.equal((await recheck()).available, true);
 });
 
+test('the GPU that is shown is a real one that works', async () => {
+    const check = async (...names) => {
+        fs.writeFileSync(path.join(server.toolsDir, 'gpus'), names.join('\n'));
+        const { gpu, available, installed, warning } = await recheck();
+        assert.equal(available, Boolean(gpu));
+        assert.equal(installed, true);
+        return [gpu?.name, gpu?.id, warning];
+    };
+    const [rtx, amd, intel] = ['NVIDIA GeForce RTX 3050 Laptop GPU', 'AMD Radeon RX 7600', 'Intel(R) UHD Graphics 770'];
+    try {
+        for (const name of [rtx, amd, intel]) assert.deepEqual(await check(name), [name, 0, null]);
+        assert.deepEqual(await check(intel, rtx), [rtx, 1, null]);
+        assert.deepEqual(await check(amd, intel), [amd, 0, null]);
+        // The better one does not work, so the other one is used
+        const [name, id, warning] = await check(intel, `!${rtx}`);
+        assert.deepEqual([name, id], [intel, 0]);
+        assert.match(warning, /RTX 3050 Laptop GPU did not work: .*vkCreateDevice failed -3/);
+        assert.match((await check(`!${amd}`))[2], /^No GPU for AI: AMD Radeon RX 7600 did not work/);
+        for (const software of ['llvmpipe (LLVM 17.0.6, 256 bits)', 'Microsoft Basic Render Driver']) assert.equal((await check(software))[0], undefined);
+    } finally {
+        off('gpus');
+        await recheck();
+    }
+});
+
+test('without a GPU, exports use the CPU', async () => {
+    breakEncoder('h264_nvenc', 'hevc_nvenc');
+    on('no-gpu');
+    try {
+        const status = await recheck();
+        assert.deepEqual([status.available, status.encoders], [false, []]);
+        const { id } = server.app.importFile(server.makeClip({ seconds: 1 }));
+        await server.convert(id, { format: 'mp4', encoder: 'gpu', outputName: 'no gpu' });
+        const job = await server.waitFor(id, ['done', 'error']);
+        assert.deepEqual([job.status, job.encoder], ['done', 'CPU H.264']);
+    } finally {
+        breakEncoder();
+        off('no-gpu');
+        await recheck();
+    }
+});
+
 // ─── No frame may be lost ───────────────────────────────────────────
 test('a skipped frame and a GPU error are retried', async () => {
     const clip = make('second.mkv', '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=1', ...X264);

@@ -2,6 +2,7 @@ const express = require('express');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const { Worker } = require('worker_threads');
 const { randomUUID } = require('crypto');
 const ffmpeg = require('fluent-ffmpeg');
 const aiUpscaler = require('./ai-upscaler');
@@ -33,6 +34,7 @@ const WORK_DIRS = [UPLOAD_DIR, aiUpscaler.TEMP_DIR];
 
 // Automatically detect and set bundled FFmpeg/FFprobe binaries if available
 let ffmpegBinary = process.env.FFMPEG_PATH || 'ffmpeg';
+let ffprobeBinary = null; // the bundled one
 
 function configureBundledFFmpeg() {
     const ffmpegExe = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
@@ -48,6 +50,7 @@ function configureBundledFFmpeg() {
             console.log(`[FFmpeg Setup] Using bundled FFmpeg binary: "${ffmpegPath}"`);
         }
         if (fs.existsSync(ffprobePath)) {
+            ffprobeBinary = ffprobePath;
             ffmpeg.setFfprobePath(ffprobePath);
             console.log(`[FFmpeg Setup] Using bundled FFprobe binary: "${ffprobePath}"`);
         }
@@ -411,7 +414,10 @@ app.get('/api/ai-status', (req, res) => {
 
 // Check again, for example after installing AI or a graphics driver
 app.post('/api/ai-check', (req, res) => {
-    if (!aiStatus.checking) checkAI();
+    if (!aiStatus.checking) {
+        checkAI();
+        checkEncoders();
+    }
     res.json({ checking: true });
 });
 
@@ -1145,10 +1151,30 @@ async function start(port = PORT, { token = null } = {}) {
     return server;
 }
 
+/**
+ * Windows scans a new program before it runs for the first time. That takes seconds, and
+ * spawn() stands still meanwhile, so do the first start in threads and not in the app.
+ */
+function startOnce(programs) {
+    if (process.platform !== 'win32') return null;
+    const code = "const { workerData } = require('worker_threads'); require('child_process').spawnSync(workerData, ['-h'], { stdio: 'ignore', windowsHide: true, timeout: 60000 });";
+    return Promise.all(programs.filter(Boolean).map(workerData => new Promise((resolve) => {
+        new Worker(code, { eval: true, workerData }).on('error', resolve).on('exit', resolve);
+    })));
+}
+
 async function runStartupChecks() {
-    encoderCheck = findWorkingEncoders(ffmpegBinary);
+    const started = startOnce([ffmpegBinary, ffprobeBinary, aiUpscaler.findUpscaler()]);
+    checkEncoders(started); // before the wait, so an export that starts now waits for the result
+    await started;
+    if (shuttingDown) return;
     checkAI();
     ffmpegFound = await checkFFmpeg();
+}
+
+async function checkEncoders(started) {
+    encoders = null;
+    encoderCheck = Promise.resolve(started).then(() => (shuttingDown ? [] : findWorkingEncoders(ffmpegBinary)));
     encoders = await encoderCheck;
     console.log(`[Startup] GPU encoders: ${encoders.join(', ') || 'none, using the CPU'}`);
 }
