@@ -93,7 +93,29 @@ Real-ESRGAN NCNN Vulkan requires a Vulkan-compatible GPU. Without one, the AI op
 
 ---
 
+## Install on Windows
+
+1. Download `VideoForge Setup 2.0.0.exe` from the [releases page](https://github.com/SoubhLance/VideoForge/releases).
+2. Optional: check the file. Run this in PowerShell in the download folder, and compare the result with the SHA-256 given with the download:
+
+   ```powershell
+   Get-FileHash "VideoForge Setup 2.0.0.exe"
+   ```
+3. Start the installer, choose a folder and finish. FFmpeg and the AI models are included, so nothing else is needed.
+4. Open **VideoForge** from the Start menu or the desktop. The first start can take up to a minute, because Windows checks new programs.
+
+To remove it, use **Settings > Apps > Installed apps**. Your exported videos stay in `Videos\VideoForge`. Do not install the app into that folder.
+
+> **⚠️ The app is not code signed yet.** Windows does not know who made it, so SmartScreen can show "Windows protected your PC" with an unknown publisher. Only continue if you downloaded it from the releases page above and the SHA-256 matches.
+>
+> **Smart App Control** in Windows 11 may block the installer or the app until it is signed. There is no "run anyway" for it. Please leave the protection on and wait for a signed version, or use VideoForge on another PC.
+
+---
+
 ## Prerequisites
+
+These are only needed to run VideoForge from the source code.
+
 
 | Tool | Required | Notes |
 |---|---|---|
@@ -122,7 +144,7 @@ npm run dev
 
 Open **http://localhost:3000** in your browser.
 
-To run the desktop app instead, use `npm run electron`. To build the Windows installer, use `npm run dist:installer`. It ends up in `dist/`.
+To run the desktop app instead, use `npm run electron`. To build the Windows installer, use `npm run dist:installer`. It ends up in `dist/`. GitHub also builds it, installs it and tests it on every push to `v1.1-upgrade`, and attaches it to the run.
 
 **Windows is supported. The macOS version is untested**, and its build only starts by hand.
 
@@ -279,7 +301,7 @@ DAT and VOB files (VCD/DVD) are auto-detected and decoded as raw video/audio str
 | `AI upscaler unavailable` | Run `node setup-tools.js`, or install Real-ESRGAN manually into `tools/` |
 | `Port already in use` | Run on a different port: `PORT=3001 npm run dev` |
 | `Lost connection to server` | Check the terminal for errors; the server recovers from most crashes automatically |
-| Windows blocks the installer or the app, or `npm run dist:installer` stops with `spawn UNKNOWN` | They are not code signed, and Smart App Control in Windows 11 can block unsigned programs. Use a PC without Smart App Control, or a signed build |
+| Windows blocks the installer or the app, or `npm run dist:installer` stops with `spawn UNKNOWN` | They are not code signed, and Smart App Control in Windows 11 can block unsigned programs. Leave the protection on. Wait for a signed version, or use another PC, see [Install on Windows](#install-on-windows) |
 | The first start takes long | Windows checks new programs that are not code signed. The next starts are fast |
 | No notification when an export ends | Only the installed app shows them, not `npm run electron` or the portable app. Check that notifications are on in Windows |
 | `Conversion fails` | Check the encode queue error message; try a different format or quality preset |

@@ -1,0 +1,92 @@
+name: Build Windows installer
+
+# Builds and tests the installer. It never publishes a release: the files are
+# only attached to the run.
+on:
+  workflow_dispatch:
+  push:
+    branches: [v1.1-upgrade]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Get FFmpeg, Real-ESRGAN and the models
+        run: node setup-tools.js
+
+      # The runner has no GPU. Tests that need NVENC skip themselves, and the
+      # run fails if the list of skipped tests is not exactly the one below.
+      - name: Run all tests
+        shell: bash
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee tests.log
+          cat > expected.txt <<'LIST'
+          a failing GPU encode falls back to the CPU
+          exports report the encoder that was used
+          the encoder choice works for AI and normal exports
+          LIST
+          grep '^﹣' tests.log | sed -E 's/^﹣ (.*) \([0-9.]+ms\).*/\1/' | LC_ALL=C sort > skipped.txt || true
+          { echo '### Skipped tests, they need an NVIDIA GPU'; sed 's/^/- /' skipped.txt; } | tee -a "$GITHUB_STEP_SUMMARY"
+          diff expected.txt skipped.txt
+
+      - name: Build the installer
+        run: npm run dist:installer -- --publish never
+
+      - name: Write the SHA-256 file
+        run: |
+          $file = Get-Item 'dist/VideoForge Setup *.exe'
+          $line = "$((Get-FileHash $file).Hash.ToLower()) *$($file.Name)"
+          Set-Content "$($file.FullName).sha256" $line -Encoding ascii
+          "``$line``" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Install, and check the names
+        run: .github/scripts/test-installer.ps1 install
+
+      - name: Use the installed app without FFmpeg on PATH
+        run: .github/scripts/test-installer.ps1 app
+
+      - name: Uninstall, and check that the export stays
+        run: .github/scripts/test-installer.ps1 uninstall
+
+      - name: Upload the screenshot
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: screenshot
+          path: test-results/app.png
+          if-no-files-found: warn
+
+      # Only an installer that passed every check
+      - name: Upload the installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: VideoForge-Windows-installer
+          path: |
+            dist/VideoForge Setup *.exe
+            dist/VideoForge Setup *.exe.sha256
+          if-no-files-found: error

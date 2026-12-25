@@ -41,6 +41,7 @@ Desktop.ini
 
 # Logs
 *.log
+test-results/
 npm-debug.log*
 
 # Environment

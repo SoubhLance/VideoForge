@@ -2,6 +2,7 @@
 
 const video = $('video');
 const TIMELINE_FRAMES = 12;
+const END_SECONDS = 0.5; // a stop this close to the end counts as finished
 
 // ─── Files the player cannot open ───────────────────────────────────
 /**
@@ -139,6 +140,7 @@ const player = {
     stream: null,
     duration: 0,
     dragging: false,
+    finished: false, // played to the end, so the next play starts from the beginning
 
     open(id, info) {
         this.close();
@@ -156,7 +158,7 @@ const player = {
 
     close() {
         this.stream?.close();
-        Object.assign(this, { id: null, info: null, stream: null, duration: 0, dragging: false });
+        Object.assign(this, { id: null, info: null, stream: null, duration: 0, dragging: false, finished: false });
         video.pause();
         video.removeAttribute('src');
         video.load(); // ends the requests of the old file
@@ -184,8 +186,21 @@ const player = {
 
     toggle() {
         if ($('playBtn').disabled) return;
+        if (video.paused && this.finished) video.currentTime = 0;
         if (video.paused) video.play().catch(() => {}); // interrupted by a seek or a new file
         else video.pause();
+    },
+
+    /** The browser sometimes stops a moment before the end, and then never says "ended". */
+    nearEnd() {
+        return video.currentTime > 0 && video.currentTime >= this.duration - END_SECONDS;
+    },
+
+    /** Playback stopped, whatever the reason. */
+    stopped() {
+        if (!this.nearEnd()) return;
+        this.finished = true;
+        showTime(this.duration);
     },
 
     seek(time) {
@@ -227,7 +242,14 @@ video.addEventListener('loadedmetadata', () => {
     showTime(video.currentTime);
     showTicks(player.damage || []);
 });
-video.addEventListener('timeupdate', () => { if (!player.dragging) showTime(video.currentTime); });
+video.addEventListener('timeupdate', () => { if (!player.dragging) showTime(player.finished ? player.duration : video.currentTime); });
+video.addEventListener('pause', () => player.stopped());
+video.addEventListener('seeking', () => { player.finished = false; });
+video.addEventListener('waiting', () => {
+    const at = video.currentTime;
+    // Nothing more comes this close to the end. pause() also changes the button.
+    if (player.nearEnd()) setTimeout(() => { if (!video.paused && !video.seeking && video.currentTime === at) video.pause(); }, 500);
+});
 for (const name of ['play', 'pause', 'ended', 'emptied']) {
     video.addEventListener(name, () => {
         const playing = !video.paused && !video.ended;
