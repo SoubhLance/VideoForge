@@ -623,23 +623,23 @@ let comparison = null; // the last result: { id, key, before, after, from, to }
 
 // The reply is one JSON object per line: { state: 'waiting' }, { progress }, then { key, from, to } or { error }
 app.post('/api/compare', async (req, res) => {
-    const { id, at, upscaleMode, aiModel, resolution = 'source', deinterlace, denoise } = req.body;
+    const { id, at, upscaleMode, aiModel, look = 'sharp', resolution = 'source', deinterlace, denoise } = req.body;
     const job = getOrCreateJob(id);
     if (!job) return res.status(404).json({ error: 'File not found' });
     if (!Number.isFinite(at) || at < 0) return res.status(400).json({ error: 'Invalid time' });
     if (!VALID_RESOLUTIONS.includes(resolution)) return res.status(400).json({ error: `Invalid resolution '${resolution}'` });
-    const problem = aiProblem(upscaleMode, aiModel);
+    const problem = aiProblem(upscaleMode, aiModel, look);
     if (problem) return res.status(problem.status).json({ error: problem.error });
 
     const send = (line) => { if (!res.closed) res.write(`${JSON.stringify(line)}\n`); };
-    const key = [at.toFixed(3), upscaleMode, aiModel, resolution, Boolean(deinterlace), Boolean(denoise)].join('_');
+    const key = [at.toFixed(3), upscaleMode, aiModel, look, resolution, Boolean(deinterlace), Boolean(denoise)].join('_');
     res.type('application/x-ndjson');
     try {
         if (comparison?.id !== id || comparison.key !== key) {
             const pictures = await onGpu(res, task => {
                 send({ progress: 0 });
                 return aiUpscaler.upscaleFrame(task, job, {
-                    ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, scale: AI_SCALES[upscaleMode], resolution, deinterlace, denoise, at
+                    ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, look, scale: AI_SCALES[upscaleMode], resolution, deinterlace, denoise, at
                 }, progress => send({ progress }));
             }, () => send({ state: 'waiting' }));
             comparison = { id, key, ...pictures };
@@ -662,9 +662,10 @@ app.get('/api/compare/:id/:side', (req, res) => {
 });
 
 /** Why an AI request cannot run, or null. */
-function aiProblem(upscaleMode, aiModel) {
+function aiProblem(upscaleMode, aiModel, look = 'sharp') {
     if (!AI_SCALES[upscaleMode]) return { status: 400, error: `Invalid AI scale '${upscaleMode}'` };
     if (!Object.hasOwn(aiUpscaler.MODELS, aiModel)) return { status: 400, error: `Invalid AI model '${aiModel}'` };
+    if (!Object.hasOwn(aiUpscaler.LOOKS, look)) return { status: 400, error: `Invalid look '${look}'` };
     if (aiStatus.checking) return { status: 409, error: 'Still checking the GPU. Try again in a moment.' };
     if (!aiStatus.available) return { status: 409, error: aiStatus.warning };
     if (!aiStatus.models[aiModel]) return { status: 409, error: 'The files of this AI model are missing. Choose another model, or run setup-tools.js.' };
@@ -878,6 +879,7 @@ app.post('/api/convert', (req, res) => {
         upscaleMode = '2x',
         aiUpscale = false,
         aiModel = 'recommended',
+        look = 'sharp', // how much of the picture comes from the AI, see LOOKS in ai-upscaler.js
         denoise = false, // light denoise before the AI
         encoder = 'gpu',
         deinterlace = false,
@@ -918,7 +920,7 @@ app.post('/api/convert', (req, res) => {
     const useAI = Boolean((upscale || aiUpscale) && AI_SCALES[upscaleMode] && !isAudioOnly);
     if (useAI) {
         if (format === 'gif') return res.status(400).json({ error: 'GIFs are always 480 pixels wide, so AI upscaling has no use. Choose a video format.' });
-        const problem = aiProblem(upscaleMode, aiModel);
+        const problem = aiProblem(upscaleMode, aiModel, look);
         if (problem) return res.status(problem.status).json({ error: problem.error });
     }
 
@@ -969,13 +971,13 @@ app.post('/api/convert', (req, res) => {
         const gpuEncoders = encoder === 'gpu' ? await encoderCheck : [];
         if (cut.clips) {
             return runCut(job, cut, {
-                useAI, ai, gpuEncoders, format, settings, resolution, upscale, upscaleMode, aiModel, deinterlace, denoise, sharpen, partPath
+                useAI, ai, gpuEncoders, format, settings, resolution, upscale, upscaleMode, aiModel, look, deinterlace, denoise, sharpen, partPath
             });
         }
         if (!useAI) return runFFmpegPipeline(job, { format, resolution, upscale, upscaleMode, deinterlace, sharpen, settings, partPath, gpuEncoders });
         return aiUpscaler.processVideoWithAI(job, {
             ai, ffmpegPath: ffmpegBinary, gpuEncoders, format, settings, resolution,
-            scale: AI_SCALES[upscaleMode], model: aiModel, deinterlace, denoise, partPath
+            scale: AI_SCALES[upscaleMode], model: aiModel, look, deinterlace, denoise, partPath
         });
     }));
 
@@ -1097,7 +1099,7 @@ async function runCut(job, { clips, map }, options) {
             watch.end(); // the AI export has its own
             return await aiUpscaler.processVideoWithAI(job, {
                 ai, ffmpegPath: ffmpegBinary, gpuEncoders, format, settings, resolution,
-                scale: AI_SCALES[options.upscaleMode], model: options.aiModel, partPath, cut
+                scale: AI_SCALES[options.upscaleMode], model: options.aiModel, look: options.look, partPath, cut
             });
         }
         const encoders = settings.vcodec === 'libx264'

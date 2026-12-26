@@ -5,6 +5,8 @@ const { execFileSync, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { startServer, probe, root, breakEncoder, breakPacketTime } = require('./helpers');
+const { makeClip, readFrames } = require('./counter-clips');
+const P = require('../public/project');
 
 let server, ai;
 before(async () => {
@@ -424,6 +426,83 @@ test('a recording that starts in the middle of a sound packet keeps its sound', 
     const { job } = await upscale(clip, { outputName: 'cut' });
     const { stderr } = spawnSync('ffmpeg', ['-i', job.outputPath, '-ss', '2', '-af', 'volumedetect', '-vn', '-f', 'null', '-'], { encoding: 'utf8' });
     assert.ok(Number(stderr.match(/mean_volume: (-?[\d.]+)/)?.[1]) > -40, stderr);
+});
+
+// ─── Look ───────────────────────────────────────────────────────────
+/** Brightness of the 24 blocks of every frame. In a counter clip they are dark or bright. */
+function blocksOf(file) {
+    const data = execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:v:0', '-vf', 'scale=8:8:flags=area,format=gray', '-f', 'rawvideo', '-'], { maxBuffer: 1e8 });
+    return Array.from({ length: data.length / 64 }, (_, n) => [...data.subarray(n * 64, n * 64 + 64)]);
+}
+const spread = (blocks) => Math.max(...blocks) - Math.min(...blocks);
+const numbers = (from, to) => Array.from({ length: to - from }, (_, i) => from + i);
+
+test('every frame is mixed with itself: plain, cut and moved, rotated', async () => {
+    const plain = await makeClip(path.join(root, 'look.mp4'), 0, 60, [25, 1], [...X264, '-crf', '12', '-c:a', 'aac']);
+    const rotated = path.join(root, 'look-rotated.mp4');
+    ffmpeg('-display_rotation', '90', '-i', plain, '-c', 'copy', rotated);
+
+    const { id } = server.app.importFile(plain);
+    await server.api(`/api/edit/${id}`, {});
+    let info;
+    do info = await server.api(`/api/edit/${id}`); while (['waiting', 'running'].includes(info.state));
+    const project = P.create({ ...info, name: 'x', path: 'x' });
+    const [item] = project.layers[0].items;
+    project.layers[0].items = [[40, 55], [5, 30]].map(([inFrame, outFrame], i) => ({ ...item, id: `i${3 + i}`, inFrame, outFrame }));
+    project.nextId = 5;
+
+    const make = async (file, look, more = {}) => {
+        const given = file === plain && more.project ? id : server.app.importFile(file).id;
+        const started = await server.convert(given, { newJob: true, encoder: 'cpu', quality: 'high', upscale: true, upscaleMode: '2x', aiModel: 'best', look, ...more });
+        const job = await server.waitFor(started.id, ['done', 'error'], 60000);
+        assert.equal(job.status, 'done', job.errorDetail);
+        return job.outputPath;
+    };
+    const cases = [[plain, {}, numbers(0, 60)], [plain, { project: P.normalize(project) }, [...numbers(40, 55), ...numbers(5, 30)]], [rotated, {}, numbers(0, 60)]];
+    for (const [file, more, expected] of cases) {
+        let output = await make(file, 'natural', more);
+        const { width, height } = probe(output).streams[0];
+        assert.deepEqual([width, height], file === rotated ? [576, 704] : [704, 576]);
+        if (file === rotated) {
+            const lying = path.join(root, 'look-lying.mkv');
+            ffmpeg('-i', output, '-vf', 'transpose=clock', '-c:v', 'ffv1', '-an', lying);
+            output = lying;
+        }
+        assert.deepEqual(readFrames(output), expected);
+    }
+
+    // With an AI that gives a negative, half and half is flat grey, but only if both are the same frame
+    on('negate');
+    try {
+        for (const [file, more, expected] of cases) {
+            const frames = blocksOf(await make(file, 'natural', more));
+            assert.equal(frames.length, expected.length);
+            const worst = Math.max(...frames.map(spread));
+            assert.ok(worst < 12, `not flat: ${worst}`);
+        }
+        const balanced = blocksOf(await make(plain, 'balanced')).map(spread);
+        assert.ok(balanced.every(value => value > 75 && value < 110), `${balanced}`);
+        assert.ok(blocksOf(await make(plain, 'sharp')).map(spread).every(value => value > 190));
+
+        const spreadOfPreview = async (look) => {
+            const { key, error } = (await linesOf(await compareFrame(id, { aiModel: 'best', look }))).at(-1);
+            assert.ok(key, error);
+            const file = path.join(root, 'look.jpg');
+            fs.writeFileSync(file, Buffer.from(await (await fetch(`${server.base}/api/compare/${id}/after?key=${encodeURIComponent(key)}`)).arrayBuffer()));
+            assert.equal(probe(file).streams[0].width, 704);
+            return spread(blocksOf(file)[0]);
+        };
+        assert.ok(await spreadOfPreview('natural') < 12);
+        assert.ok(await spreadOfPreview('sharp') > 190);
+    } finally {
+        off('negate');
+    }
+
+    // Animation has no look, and a request without one is as before there were looks
+    const pictures = (file) => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:v:0', '-f', 'md5', '-']).toString();
+    const [first, ...others] = [await make(plain, 'natural', { aiModel: 'animation' }), await make(plain, 'sharp', { aiModel: 'animation' }), await make(plain, undefined, { aiModel: 'animation' })].map(pictures);
+    for (const other of others) assert.equal(other, first);
+    await assert.rejects(server.convert(id, { newJob: true, upscale: true, look: 'x' }), /Invalid look/);
 });
 
 // ─── One frame, before and after ────────────────────────────────────

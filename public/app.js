@@ -5,9 +5,10 @@ const MORE_FORMATS = ['flv', '3gp', 'mpeg', 'wav', 'aac', 'flac'];
 const AUDIO_FORMATS = ['mp3', 'wav', 'aac', 'flac'];
 const CPU_FORMATS = ['webm', 'mpeg']; // no GPU encoder for these
 const MODEL_NAMES = { recommended: 'Recommended', animation: 'Animation', best: 'Best quality' };
+const LOOK_NAMES = { natural: 'Natural', balanced: 'Balanced', sharp: 'Sharp' };
 const LONG_EXPORT_SECONDS = 30 * 60;
 const DEFAULTS = {
-    format: 'mp4', scale: 'off', model: 'recommended', deinterlace: false, noise: false,
+    format: 'mp4', scale: 'off', model: 'recommended', look: 'natural', deinterlace: false, noise: false,
     encoder: 'gpu', resolution: 'source', quality: 'medium', sharpen: false,
 };
 
@@ -209,6 +210,8 @@ function settingsChanged() {
         button.disabled = !ai.available || missing;
         button.title = missing ? 'The files of this model are not installed.' : '';
     }
+    $('lookRow').hidden = !upscale || options.model === 'animation';
+    pressOne('looks', 'look', options.look);
     const note = aiNote();
     $('aiNote').textContent = note;
     $('aiNote').hidden = !note;
@@ -256,7 +259,7 @@ function setOption(name, value) {
     settingsChanged();
 }
 
-for (const [group, name, key] of [['formats', 'format', 'format'], ['scales', 'scale', 'scale'], ['encoders', 'encoder', 'encoder']]) {
+for (const [group, name, key] of [['formats', 'format', 'format'], ['scales', 'scale', 'scale'], ['looks', 'look', 'look'], ['encoders', 'encoder', 'encoder']]) {
     $(group).addEventListener('click', (e) => {
         const button = e.target.closest(`[data-${name}]`);
         if (button) setOption(key, button.dataset[name]);
@@ -276,10 +279,12 @@ for (const name of ['resolution', 'quality']) $(name).addEventListener('change',
 // In a small window the options open below the visible part
 $('moreOptions').addEventListener('toggle', () => { if ($('moreOptions').open) $('moreOptions').scrollIntoView({ block: 'end' }); });
 
+/** Animation is always sharp. */
+const chosenLook = () => (options.model === 'animation' ? 'sharp' : options.look);
 const aiRequest = () => ({
-    upscaleMode: options.scale, aiModel: options.model, deinterlace: options.deinterlace, denoise: options.noise, resolution: options.resolution,
+    upscaleMode: options.scale, aiModel: options.model, look: chosenLook(), deinterlace: options.deinterlace, denoise: options.noise, resolution: options.resolution,
 });
-const upscaleName = () => `${MODEL_NAMES[options.model]} ${options.scale.replace('x', '×')}`;
+const upscaleName = () => `${MODEL_NAMES[options.model]} ${options.scale.replace('x', '×')}${options.model === 'animation' ? '' : ` ${LOOK_NAMES[options.look]}`}`;
 
 $('compareBtn').addEventListener('click', () => {
     if (compare.running) {
@@ -752,7 +757,7 @@ const PRESETS = [
 ];
 
 function applyPreset([name, , values]) {
-    Object.assign(options, { deinterlace: false }, values);
+    Object.assign(options, { deinterlace: false, look: 'sharp' }, values); // sharp: a preset without a look is from before there were looks
     settingsChanged();
     showToast(`Preset: ${name}`);
 }

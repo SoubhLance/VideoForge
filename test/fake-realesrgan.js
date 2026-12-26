@@ -37,7 +37,7 @@ if (process.argv.includes('-v')) {
     const gpuFailed = once('gpu-fails-once');
     if (gpuFailed) console.error('vkWaitForFences failed -4');
     const skipOnce = once('skip-once');
-    const filter = gpuFailed ? 'negate,' : '';
+    const filter = gpuFailed || mode('negate') ? 'negate,' : '';
     const frames = fs.readdirSync(arg('-i'))
         .filter((frame, i) => !(skipOnce && i === 3) && !(mode('skip-frame-5') && frame === '00000005.png'));
     const next = () => {

@@ -45,6 +45,15 @@ const MODELS = {
 };
 // These two models only exist for 4x, so 2x is made by shrinking the 4x result.
 
+// How much of the picture comes from the AI, in percent. The rest is a plain resize of the same frame.
+const LOOKS = {
+    natural: { ai: 50, grain: true },
+    balanced: { ai: 70 },
+    sharp: { ai: 100 },
+};
+const GRAIN = 'noise=c0s=4:c0f=t'; // light, only in the brightness, and the same in every export
+const lookOf = ({ model, look = 'sharp' }) => LOOKS[model === 'animation' ? 'sharp' : look];
+
 // Used one after the other when the GPU runs out of memory or fails
 const LOWER_SETTINGS = [{ tile: 0, threads: [1, 2, 2] }, { tile: 100, threads: [1, 1, 1] }];
 
@@ -539,7 +548,11 @@ async function upscaleChunk(job, ai, model, scale, chunk, state) {
         const gpuFailed = /^vk\w+ failed.*$/m.test(upscaler.output);
         const bad = todo.filter(name => gpuFailed
             || !isGoodFrame(path.join(chunk.outDir, name), chunk.width * modelScale, chunk.height * modelScale));
-        for (const name of todo) fs.rmSync(path.join(bad.includes(name) ? chunk.outDir : chunk.inDir, name), { force: true });
+        for (const name of todo) {
+            if (bad.includes(name)) fs.rmSync(path.join(chunk.outDir, name), { force: true });
+            else if (chunk.plainDir) fs.renameSync(path.join(chunk.inDir, name), path.join(chunk.plainDir, name)); // for mixChunk
+            else fs.rmSync(path.join(chunk.inDir, name), { force: true });
+        }
         if (bad.length === 0) return;
 
         todo = bad;
@@ -548,6 +561,36 @@ async function upscaleChunk(job, ai, model, scale, chunk, state) {
         console.warn(`[AI] ${bad.length} frame(s) failed, attempt ${attempt} of ${ATTEMPTS}: ${reason}`);
     }
     throw new Error(`Real-ESRGAN failed on frame ${Number.parseInt(todo[0], 10)} after ${ATTEMPTS} attempts: ${reason}`);
+}
+
+// ─── Look ───────────────────────────────────────────────────────────
+/** Before the AI: keep the source frames, if the look needs them. */
+function keepPlain(chunk, look) {
+    if (look.ai === 100) return;
+    chunk.plainDir = path.join(chunk.dir, 'plain');
+    fs.mkdirSync(chunk.plainDir, { recursive: true });
+}
+
+/** Mix every AI frame with its own source frame. Both have the same file name, so they always belong together. */
+async function mixChunk(job, ffmpegPath, look, chunk, { width, height }, session) {
+    if (!chunk.plainDir) return;
+    const mixedDir = path.join(chunk.dir, 'mixed');
+    fs.mkdirSync(mixedDir, { recursive: true });
+    const first = `${Number.parseInt(chunk.names[0], 10)}`;
+    const resize = `scale=${width}:${height}:flags=lanczos+accurate_rnd,format=gbrp`;
+    // Paths inside the folder of the chunk: a % in the full path would be read as a part of the pattern
+    const mixer = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostdin', ...['out', 'plain'].flatMap(dir => ['-start_number', first, '-i', `${dir}/%08d.png`]),
+        '-filter_complex', `[0:v]${resize}[ai];[1:v]${resize}[plain];[ai][plain]mix=inputs=2:weights='${look.ai} ${100 - look.ai}':scale=0.01,format=rgb24`,
+        '-fps_mode', 'passthrough', '-c:v', 'png', '-compression_level', '1', '-start_number', first, 'mixed/%08d.png'],
+    { cwd: chunk.dir, stdio: ['ignore', 'ignore', 'pipe'] });
+    session.processes.push(mixer);
+    const code = await mixer.done;
+    control.throwIfCancelled(job);
+    if (code !== 0 || chunk.names.some(name => !isGoodFrame(path.join(mixedDir, name), width, height))) {
+        throw new Error(`Mixing the look failed: ${mixer.startError?.message || lastLine(mixer.output) || `exit code ${code}`}`);
+    }
+    for (const dir of [chunk.outDir, chunk.plainDir]) removeFolder(dir);
+    chunk.outDir = mixedDir;
 }
 
 // ─── Encode ─────────────────────────────────────────────────────────
@@ -563,7 +606,7 @@ function startWriter(job, options, source, encoder, { picture, frame }) {
     const { ffmpegPath, format, settings, partPath, cut } = options;
     const filters = [
         `scale=${picture.width}:${picture.height}:flags=lanczos+accurate_rnd:out_color_matrix=bt709:out_range=tv`,
-        'format=yuv420p', 'setsar=1',
+        'format=yuv420p', ...(lookOf(options).grain ? [GRAIN] : []), 'setsar=1',
         `pad=${frame.width}:${frame.height}:(ow-iw)/2:(oh-ih)/2`,
         'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709',
     ];
@@ -714,10 +757,11 @@ function watchProgress(job, state, total, session) {
 // ─── The whole job ──────────────────────────────────────────────────
 /**
  * options: { ai, ffmpegPath, gpuEncoders, format, settings, resolution, scale (2 or 4),
- *            model (a key of MODELS), deinterlace, denoise, partPath }
+ *            model (a key of MODELS), look (a key of LOOKS), deinterlace, denoise, partPath }
  * Sets job.damaged to the damaged times of the source.
  */
 async function processVideoWithAI(job, options) {
+    const look = lookOf(options);
     const model = { ...MODELS[options.model], dir: options.ai.models[options.model] };
     const dir = path.join(TEMP_DIR, job.id); // not the file name: two sources may share one
     const session = { closed: false, processes: [] };
@@ -761,12 +805,13 @@ async function processVideoWithAI(job, options) {
             control.throwIfCancelled(job);
             if (!chunk) break;
             next = read(index);
+            keepPlain(chunk, look);
             state.chunk = chunk;
             await upscaleChunk(job, options.ai, model, options.scale, chunk, state);
             state.chunk = null;
             state.finished += chunk.total;
             await writing;
-            writing = writeChunk(writer, chunk);
+            writing = mixChunk(job, options.ffmpegPath, look, chunk, size.picture, session).then(() => writeChunk(writer, chunk));
             writing.catch(() => {}); // handled by the next await
         }
 
@@ -841,9 +886,9 @@ async function estimateTime(target, options) {
 
 // ─── One frame, to compare before and after ─────────────────────────
 /** Save a PNG as a JPEG of the given size. */
-async function toJpeg(job, ffmpegPath, input, output, { width, height }) {
+async function toJpeg(job, ffmpegPath, input, output, { width, height }, grain = false) {
     const convert = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostdin', '-i', input,
-        '-vf', `scale=${width}:${height}:flags=lanczos+accurate_rnd,setsar=1`, '-pix_fmt', 'yuvj444p', '-q:v', '2', output],
+        '-vf', `scale=${width}:${height}:flags=lanczos+accurate_rnd,${grain ? `format=yuv444p,${GRAIN},` : ''}setsar=1`, '-pix_fmt', 'yuvj444p', '-q:v', '2', output],
     { stdio: ['ignore', 'ignore', 'pipe'] });
     if (await convert.done !== 0) throw new Error(`Could not save the picture: ${lastLine(convert.output)}`);
     return fs.promises.readFile(output);
@@ -851,10 +896,11 @@ async function toJpeg(job, ffmpegPath, input, output, { width, height }) {
 
 /**
  * The frame at options.at, before and after, made like an export makes it.
- * task is cancelled like a job. options: { ai, ffmpegPath, model, scale, resolution, deinterlace, denoise, at }
+ * task is cancelled like a job. options: { ai, ffmpegPath, model, look, scale, resolution, deinterlace, denoise, at }
  * Returns JPEGs: { before, after, from: { width, height }, to: { width, height } }
  */
 async function upscaleFrame(task, target, options, onProgress = () => {}) {
+    const look = lookOf(options);
     const job = Object.assign(task, { inputPath: target.inputPath, inputExt: target.inputExt });
     const model = { ...MODELS[options.model], dir: options.ai.models[options.model] };
     const dir = path.join(TEMP_DIR, `compare_${target.id}`);
@@ -878,6 +924,7 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
         const before = await toJpeg(job, options.ffmpegPath, fileOf(original, 'inDir'), path.join(dir, 'before.jpg'), from);
 
         const chunk = await readFrame(source, options, 'cleaned');
+        keepPlain(chunk, look);
         await upscaleChunk(job, options.ai, model, options.scale, chunk, {
             level: 0,
             onOutput: (data) => {
@@ -885,7 +932,8 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
                 if (percent) onProgress(Math.round(Number(percent[1])));
             },
         });
-        const after = await toJpeg(job, options.ffmpegPath, fileOf(chunk, 'outDir'), path.join(dir, 'after.jpg'), to);
+        await mixChunk(job, options.ffmpegPath, look, chunk, to, { processes: [] });
+        const after = await toJpeg(job, options.ffmpegPath, fileOf(chunk, 'outDir'), path.join(dir, 'after.jpg'), to, look.grain);
         return { before, after, from: { width: source.width, height: source.height }, to };
     } finally {
         removeFolder(dir);
@@ -895,5 +943,5 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
 module.exports = {
     checkAIAvailability, findUpscaler, processVideoWithAI, estimateTime, upscaleFrame,
     sourceArgs, clockArgs, skipWrongTimes, hasSteadyClock, clockFix, toNumber, probeSource, probeColours, run, stop, lastLine, lastError, HARMLESS, DamageLog,
-    parseGpus, gpuRank, pickFrameRate, isOnItsSide, describeSource, outputSize, upscalerSettings, measureSpeed, MODELS, limits, TEMP_DIR,
+    parseGpus, gpuRank, pickFrameRate, isOnItsSide, describeSource, outputSize, upscalerSettings, measureSpeed, MODELS, LOOKS, limits, TEMP_DIR,
 };
