@@ -528,6 +528,7 @@ app.get('/api/probe/:id', (req, res) => {
         const videoStream = metadata.streams.find(s => s.codec_type === 'video');
         const audioStream = metadata.streams.find(s => s.codec_type === 'audio');
 
+        const turned = videoStream && aiUpscaler.isOnItsSide(videoStream); // the size as it is shown
         const info = {
             preview: job.playType ? 'direct' : 'stream',
             container: metadata.format.format_long_name || metadata.format.format_name || 'Unknown',
@@ -537,8 +538,8 @@ app.get('/api/probe/:id', (req, res) => {
             video: videoStream ? {
                 codec: videoStream.codec_long_name || videoStream.codec_name || 'Unknown',
                 codecShort: videoStream.codec_name || 'Unknown',
-                width: videoStream.width || 0,
-                height: videoStream.height || 0,
+                width: (turned ? videoStream.height : videoStream.width) || 0,
+                height: (turned ? videoStream.width : videoStream.height) || 0,
                 fps: fpsLabel(videoStream),
                 pixelFormat: videoStream.pix_fmt || 'Unknown'
             } : null,

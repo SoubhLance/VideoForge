@@ -1,10 +1,10 @@
 /** Safety stop for programs that hang, and temporary files after success, failure, cancel and a crash. */
 const { test, before, after, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
-const { execFileSync, spawnSync } = require('child_process');
+const { spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const { startServer, isRunning, root, hangWhen } = require('./helpers');
+const { startServer, isRunning, root, hangWhen, readSlowly } = require('./helpers');
 const { VCD, makeClip } = require('./counter-clips');
 const control = require('../job-control');
 const storage = require('../storage');
@@ -35,7 +35,7 @@ before(async () => {
     await server.ready();
     clip = await makeClip(path.join(root, 'disc.mpg'), 0, 750, [25, 1], VCD);
 });
-afterEach(() => { hangWhen(); Object.assign(control.limits, limits); });
+afterEach(() => { hangWhen(); readSlowly(); Object.assign(control.limits, limits); });
 after(() => server.close());
 
 const cutFolders = () => fs.readdirSync(path.join(work, 'temp')).filter(name => name.startsWith('cut-') && path.join(work, 'temp', name) !== others.running);
@@ -44,8 +44,8 @@ function assertClean() {
     assert.deepEqual([...cutFolders(), ...parts(server.exportDir), ...parts(path.join(work, 'previews'))], []);
     assert.deepEqual(server.spawned.filter(({ pid, exitCode, signalCode }) => pid && exitCode === null && signalCode === null && isRunning(pid)).map(({ spawnargs }) => spawnargs.join(' ')), []);
 }
-async function until(check, timeoutMs = 20000) {
-    for (const end = Date.now() + timeoutMs; Date.now() < end;) {
+async function until(check) {
+    for (const end = Date.now() + 20000; Date.now() < end;) {
         const value = await check();
         if (value) return value;
         await new Promise(resolve => setTimeout(resolve, 10));
@@ -166,12 +166,9 @@ for (const [what, { plain, moved, ai, when }] of Object.entries(HANGS)) {
 }
 
 test('a long way to a moved clip is progress, not a hang', async () => {
-    const long = path.join(root, 'long.mpg'); // a disc is read from its start again, here for longer than the limit
-    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=25:d=120', '-c:v', 'mpeg2video', '-b:v', '12M', '-f', 'vob', long]);
-    const { id } = server.app.importFile(long);
-    await server.api(`/api/edit/${id}`, {});
-    const info = await until(async () => { const state = await server.api(`/api/edit/${id}`); return state.state === 'ready' && state; }, 60000);
-    const project = movedOf(info, [[2950, 2960], [2900, 2910]]);
+    const { id, info } = await open();
+    const project = movedOf(info, [[690, 700], [600, 610]]); // a disc is read from its start again
+    readSlowly(10); // 2.4 seconds to the nearer one, longer than the limit
     for (const options of [{}, { upscale: true, upscaleMode: '2x', aiModel: 'animation' }]) {
         Object.assign(control.limits, { stallMs: 1300, aiStallMs: 1300 });
         const seen = new Set();

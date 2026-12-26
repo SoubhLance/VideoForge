@@ -195,13 +195,22 @@ function pickFrameRate({ r_frame_rate: base, avg_frame_rate: average }) {
     return a && a <= 60.5 ? average : '60';
 }
 
+/**
+ * Phones store an upright video lying on its side, with a note to turn it. FFmpeg does that while
+ * reading, so every size after that is the turned one. True if width and height change places.
+ * The library that runs FFprobe puts the note on the stream itself, FFprobe's own JSON has a list.
+ */
+function isOnItsSide({ side_data_list: list, rotation }) {
+    const degrees = Number(list?.find(d => d.rotation !== undefined)?.rotation ?? rotation) || 0;
+    return Math.abs(degrees) % 180 === 90;
+}
+
 function describeSource(metadata) {
     const video = metadata.streams.find(s => s.codec_type === 'video' && !s.disposition?.attached_pic);
     if (!video) throw new Error('This file has no video to upscale.');
     let { width, height } = video;
     let shape = (width / height) * (toNumber(video.sample_aspect_ratio) || 1);
-    const rotation = Number(video.side_data_list?.find(d => d.rotation !== undefined)?.rotation || 0);
-    if (Math.abs(rotation) % 180 === 90) { // FFmpeg turns the picture while reading
+    if (isOnItsSide(video)) {
         [width, height] = [height, width];
         shape = 1 / shape;
     }
@@ -228,9 +237,8 @@ function probeColours(inputPath) {
             if (!video) return reject(new Error(`Could not read the video: ${err?.message || 'no picture'}`));
             const known = value => (value && !['unknown', 'unspecified', 'reserved'].includes(value) ? value : null);
             const [wide, high] = (video.sample_aspect_ratio || '0:1').split(':').map(Number);
-            const rotation = Number(video.side_data_list?.find(d => d.rotation !== undefined)?.rotation ?? video.rotation ?? 0);
             const shape = [wide * video.width, high * video.height];
-            if (Math.abs(rotation) % 180 === 90) shape.reverse(); // FFmpeg turns the picture while reading
+            if (isOnItsSide(video)) shape.reverse();
             const format = video.pix_fmt || 'yuv420p';
             resolve({
                 format: format === 'pal8' ? 'rgb24' : format.replace(/^yuvj/, 'yuv'),
@@ -887,5 +895,5 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
 module.exports = {
     checkAIAvailability, findUpscaler, processVideoWithAI, estimateTime, upscaleFrame,
     sourceArgs, clockArgs, skipWrongTimes, hasSteadyClock, clockFix, toNumber, probeSource, probeColours, run, stop, lastLine, lastError, HARMLESS, DamageLog,
-    parseGpus, gpuRank, pickFrameRate, describeSource, outputSize, upscalerSettings, measureSpeed, MODELS, limits, TEMP_DIR,
+    parseGpus, gpuRank, pickFrameRate, isOnItsSide, describeSource, outputSize, upscalerSettings, measureSpeed, MODELS, limits, TEMP_DIR,
 };

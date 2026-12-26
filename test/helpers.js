@@ -22,10 +22,13 @@ const realSpawn = childProcess.spawn;
 let brokenEncoders = [];
 let previewStart = null; // stands in for the FFmpeg of the preview
 const breakPreview = (start) => { previewStart = start; };
+let readSpeed = 0; // of FFmpeg when it reads the clips of an edited video, in times the speed of playing. 0: no limit
+const readSlowly = (speed = 0) => { readSpeed = speed; };
 let hangs = () => false; // programs that start, but never do anything
 const hangWhen = (check = () => false) => { hangs = check; };
 const breakEncoder = (...names) => { brokenEncoders = names; };
 childProcess.spawn = (command, args, options) => {
+    if (readSpeed && args.some(arg => /picture\.txt$/.test(arg))) args = args.flatMap(arg => (arg === '-i' ? ['-readrate', `${readSpeed}`, arg] : [arg]));
     if (previewStart && args.at(-1) === 'pipe:1') return previewStart(realSpawn, options);
     const child = hangs(path.basename(command), args) ? realSpawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], options)
         : path.basename(command).startsWith('realesrgan')
@@ -127,4 +130,4 @@ function breakPacketTime(data, streamId, from, seconds) {
     }
 }
 
-module.exports = { breakPacketTime, startServer, probe, isRunning, root, breakEncoder, breakPreview, hangWhen };
+module.exports = { breakPacketTime, startServer, probe, isRunning, root, breakEncoder, breakPreview, hangWhen, readSlowly };

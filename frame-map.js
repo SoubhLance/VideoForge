@@ -13,7 +13,9 @@ const ffmpeg = require('fluent-ffmpeg');
 const control = require('./job-control');
 const { probeSource, clockFix, skipWrongTimes, sourceArgs, toNumber, run, HARMLESS } = require('./ai-upscaler');
 
-const NUMBERING = 1; // change this when the chain below can give a picture another number
+// Change this when the chain below can give a picture another number or size. Preview copies are made
+// again then, and older projects are refused. 2: turned videos have their upright size
+const NUMBERING = 2;
 const RATES = ['10', '12', '25/2', '15', '20', '24000/1001', '24', '25', '30000/1001', '30', '48', '50', '60000/1001', '60', '100', '120000/1001', '120', '240'];
 const EDGE = 0.1; // of a frame. Closer to the border between two numbers, the player could show the other one
 const LOSSLESS_DAMAGE = ['mpeg1video', 'mpeg2video']; // damage looks the same every time, also with several threads
