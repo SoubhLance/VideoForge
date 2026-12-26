@@ -68,7 +68,7 @@ function openPopup(anchor, node) {
     const at = anchor.getBoundingClientRect();
     const { width, height } = node.getBoundingClientRect();
     node.style.left = `${Math.max(10, Math.min(at.left, innerWidth - width - 10))}px`;
-    node.style.top = `${at.bottom + 4 + height < innerHeight ? at.bottom + 4 : at.top - height - 4}px`;
+    node.style.top = `${at.bottom + 4 + height < innerHeight ? at.bottom + 4 : Math.max(10, at.top - height - 4)}px`;
     anchor.setAttribute('aria-expanded', 'true');
     popup = { node, anchor };
 }
@@ -89,7 +89,7 @@ function openMenu(anchor, items) {
         if (item.keys) {
             const keys = el('span', { className: 'keys', textContent: item.keys });
             keys.setAttribute('aria-hidden', 'true'); // the next line says it to a screen reader
-            button.setAttribute('aria-keyshortcuts', item.keys.replace('Ctrl', 'Control').replace(/(Left|Right)$/, 'Arrow$1'));
+            button.setAttribute('aria-keyshortcuts', item.keys.replace('Ctrl', 'Control').replace(/(Left|Right|Up|Down)$/, 'Arrow$1'));
             button.append(keys);
         }
         if ('checked' in item || 'ticked' in item) button.setAttribute('aria-checked', item.checked ?? item.ticked);

@@ -91,17 +91,18 @@ async function sendToServer(chosen) {
 let importing = 0; // a new number forgets the files that are still opening
 let lastImport = Promise.resolve();
 
-const importFile = (chosen) => openFile(chosen.name, () => sendToServer(chosen));
-const importFiles = (list) => { for (const chosen of list) importFile(chosen); };
+/** forLayer: it becomes a new layer as soon as it is ready. */
+const importFile = (chosen, forLayer = false) => openFile(chosen.name, () => sendToServer(chosen), forLayer);
+const importFiles = (list, forLayer) => { for (const chosen of list) importFile(chosen, forLayer); };
 
 /** getFile makes the server ready for the file and returns { id, originalName, size, ext }. One file after the other. */
-function openFile(title, getFile) {
+function openFile(title, getFile, forLayer = false) {
     const turn = importing;
-    lastImport = lastImport.then(() => (turn === importing ? openNow(title, getFile, turn) : null));
+    lastImport = lastImport.then(() => (turn === importing ? openNow(title, getFile, turn, forLayer) : null));
     return lastImport;
 }
 
-async function openNow(title, getFile, turn) {
+async function openNow(title, getFile, turn, forLayer) {
     const isFirst = !editor.files.length;
     if (isFirst) {
         showPage('editor');
@@ -112,7 +113,7 @@ async function openNow(title, getFile, turn) {
         const imported = await getFile();
         const info = await getJson(`/api/probe/${imported.id}`);
         if (turn !== importing) return;
-        const added = editor.makeFile(imported, info);
+        const added = editor.makeFile(imported, info, { forLayer });
         placeFile(added);
         if (!window.videoforge) saveToRecent(added);
     } catch (err) {
@@ -128,6 +129,7 @@ async function openNow(title, getFile, turn) {
  */
 function placeFile(added) {
     const { current } = editor;
+    if (added.forLayer && editor.files.length) return void editor.addFile(added);
     if (!current && !editor.history) {
         editor.start(added);
         return openInPlayer(added);
@@ -179,10 +181,20 @@ function clearWorkspace() {
     settingsChanged();
 }
 
-const chooseFile = () => $('fileInput').click();
+let choosingLayer = false; // the chosen files become layers
+const ALL_FILES = $('fileInput').accept;
+const isSoundFile = (ext) => ['.mp3', '.wav', '.aac', '.flac'].includes(ext);
+function openFileDialog(accept, forLayer) {
+    choosingLayer = forLayer;
+    $('fileInput').accept = accept;
+    $('fileInput').click();
+}
+const chooseFile = () => openFileDialog(ALL_FILES, false);
+const chooseLayerFile = (kind) => openFileDialog(ALL_FILES.split(',').filter(ext => isSoundFile(ext) === (kind === 'sound')).join(), true);
 $('importBtn').addEventListener('click', chooseFile);
 $('fileInput').addEventListener('change', () => {
-    importFiles([...$('fileInput').files]);
+    importFiles([...$('fileInput').files], choosingLayer);
+    choosingLayer = false;
     $('fileInput').value = ''; // the same file can be chosen again
 });
 window.addEventListener('dragover', (e) => {
@@ -409,18 +421,21 @@ async function estimate(model, signal, scale = options.scale) {
 function secondsFor(model, scale = options.scale) {
     const measured = estimates.get(estimateKey(model, scale));
     if (!measured) return undefined;
-    if (!editor.joined) return measured.seconds * (editor.project ? editor.frames / measured.frames : 1);
+    if (!editor.project) return measured.seconds;
     // The time depends on the number of pixels. Clips that are large enough need no AI.
     const { output, media } = editor.project;
     const size = VideoForgeProject.frameSize(editor.project, { ...exportTarget(), scale: parseInt(scale, 10) });
     const pixels = ({ width, height }) => width * height;
+    const first = media.find(({ id }) => id === file.mediaId);
+    const layers = VideoForgeProject.smallLayers(editor.project, size).reduce((sum, { media: source, frames }) => sum + frames * pixels(source) / pixels(first), 0);
+    if (!editor.joined) return measured.seconds * (editor.frames + layers) / measured.frames;
     const work = VideoForgeProject.keptParts(editor.project).reduce((sum, part) => {
         const source = media.find(({ id }) => id === part.mediaId);
         const fit = VideoForgeProject.place(size, source, output.picture);
         const isLarge = source.displayWidth >= fit.width && source.displayHeight >= fit.height;
         return sum + (isLarge ? 0 : (part.out - part.in) * pixels(source));
     }, 0);
-    return measured.seconds / measured.frames * work / pixels(media.find(({ id }) => id === file.mediaId));
+    return measured.seconds / measured.frames * (work / pixels(first) + layers);
 }
 
 /** What decides the size, see frameSize() in project.js. null: only the sound is exported. A GIF has no resolution. */
@@ -489,6 +504,7 @@ function projectChanged() {
 }
 
 function cutText() {
+    if (editor.layered && VideoForgeProject.isLayered(editor.project)) return `${editor.project.layers.length} layers${editor.joined ? `, joined from ${editor.used.length} files` : ''}`;
     if (editor.joined) return `${editor.clips.length} clips joined from ${editor.used.length} files`;
     const whole = editor.used[0].found.frames;
     const cut = whole - editor.frames;
@@ -565,23 +581,36 @@ function exportRequest() {
         deinterlace: options.deinterlace,
         // Without any cut, the export is the one of a file that was never edited
         ...(editor.edited || editor.framed ? { project: editor.project } : {}),
-        ...(editor.joined ? { files: Object.fromEntries(editor.used.map(({ mediaId, id }) => [mediaId, id])) } : {}),
+        ...(editor.joined || (editor.edited && editor.layered) ? { files: Object.fromEntries(editor.allUsed.map(({ mediaId, id }) => [mediaId, id])) } : {}),
         ...(upscale
             ? { upscale: true, aiUpscale: true, ...aiRequest() }
             : { upscale: Boolean(filters.noise || filters.sharpen), upscaleMode: filters.noise ? 'denoise' : 'sharpen', sharpen: Boolean(filters.sharpen) }),
     };
 }
 
+/** Layers can go on after the end of the main video. That is allowed, but nobody should be surprised. */
+async function acceptPastEnd() {
+    if (!editor.project || !editor.edited) return true;
+    const { project } = editor;
+    const heard = VideoForgeProject.pastEnd(project).filter(({ layer, item, media }) => (isAudio() ? !layer.muted && item.volume > 0 && media.hasSound : !(layer.hidden && layer.muted)));
+    if (!heard.length) return true;
+    const names = [...new Set(heard.map(({ layer }) => layer.name))];
+    const list = names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ');
+    return ask('Export only up to the end of the main video?', `The main video ends at ${formatClock(editor.seconds(editor.frames))}. ${names.length === 1 ? 'This layer goes' : 'These layers go'} on after that, and the rest is not exported: ${list}.`, 'Export');
+}
+
 async function startExport() {
     if (!file || starting || editor.empty) return;
     if (work.problem()) return showError(work.problem());
     if (editor.trimming) editor.endTrim();
+    editor.endChange();
+    if (!await acceptPastEnd() || starting) return;
     starting = true;
     $('exportBtn').disabled = $('smallExport').disabled = true;
     const body = exportRequest();
     const encoder = usesCpu() ? 'CPU' : 'GPU';
     const job = {
-        body, fileId: file.id, sourceSize: editor.joined ? editor.used.reduce((sum, { size }) => sum + size, 0) : file.size,
+        body, fileId: file.id, sourceSize: editor.joined || editor.layered ? editor.allUsed.reduce((sum, { size }) => sum + size, 0) : file.size,
         what: [usesAI() ? upscaleName() : 'Convert only', FORMAT_NAMES[options.format], hasVideoOptions() && encoder, editor.target && editor.project?.output.ratio !== 'original' && editor.project?.output.ratio, editor.edited && `${editor.joined ? `joined from ${editor.used.length} files,` : 'cut to'} ${formatClock(editor.seconds(editor.frames))}`].filter(Boolean).join(', '),
     };
     try {
@@ -1076,6 +1105,7 @@ function openGuide() {
     const texts = {
         'How do I cut a video?': 'Click a clip in the timeline and drag its ends, or move the playhead and press Split. Delete removes the selected clip and closes the gap. Drag a clip to give it another place. Undo brings everything back, and the original file is never changed.',
         'How do I join videos?': 'Import another video. It waits in Media, which you can turn on and off under View. Press + to add it to the end of the timeline, or drag it to a place. The first clip sets the size and the frame rate. Clips with another shape get black bars, and clips without sound are silent.',
+        'How do I put a video or music on top?': 'Move the playhead to the place and press Add layer. Each layer has a row of its own, and the first row is in front. Drag a clip to another time, drag its ends to trim it, and drag the name of a layer up or down to change what is in front. The eye hides, the speaker mutes and the lock protects a layer. Properties has the place, size, opacity and volume. A video on top starts muted. What goes on after the end of the main video is not exported.',
         'How do I make a tall or square video?': 'Choose a Ratio above the picture, such as 9:16. Picture decides if the video gets black bars, loses its edges or is stretched. The size of the export is shown next to it. The zoom buttons on the right only change your view.',
         'How do I move the panels?': 'Drag the name of a panel to a side, or onto another panel to make tabs. Drag the edges to resize. The three dots do the same with the keyboard. View has ready layouts, keeps your own one, and Reset layout brings everything back.',
         'Why do DAT and VOB files not open in my editor?': 'Newer editors dropped these old MPEG formats. Export to MP4 and the file opens normally. The preset "Premiere and After Effects" is made for this.',
@@ -1091,8 +1121,8 @@ function openGuide() {
 const openShortcuts = () => openDialog('Keyboard shortcuts', factList({
     'Ctrl + O': 'Import, also several files', 'Ctrl + E': 'Export',
     ...(window.videoforge ? { 'Ctrl + N': 'New project', 'Ctrl + Shift + O': 'Open project', 'Ctrl + S': 'Save', 'Ctrl + Shift + S': 'Save as' } : { 'Ctrl + N': 'Clear workspace' }), Space: 'Play or pause', 'Left, Right': 'Move one frame', 'Home, End': 'Go to the start or the end',
-    S: 'Split at the playhead', Delete: 'Delete the selected clip', 'Ctrl + Left, Ctrl + Right': 'Move the selected clip', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
-    'Left, Right on a trim handle': 'Trim one frame, with Shift 10 frames', H: 'Move the view while zoomed in', 'Ctrl + wheel on the picture': 'Shrink or enlarge the view', 'Arrows on a panel edge': 'Resize it, with Shift in larger steps', Esc: 'Stop a drag, close menus and dialogs',
+    S: 'Split at the playhead', Delete: 'Delete the selected clip', 'Ctrl + Left, Ctrl + Right': 'Move the selected clip. In a layer: one frame, with Shift 10', 'Ctrl + Up, Ctrl + Down': 'Bring the layer forward or send it back', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
+    'Left, Right on a trim handle': 'Trim one frame, with Shift 10 frames', 'Arrows on the frame in the picture': 'Move or resize the clip', H: 'Move the view while zoomed in', 'Ctrl + wheel on the picture': 'Shrink or enlarge the view', 'Arrows on a panel edge': 'Resize it, with Shift in larger steps', Esc: 'Stop a drag, close menus and dialogs',
 }));
 
 $('aboutClose').addEventListener('click', () => $('about').close());
@@ -1113,6 +1143,7 @@ $('systemInfoBtn').addEventListener('click', async () => {
 });
 
 // ─── Menus, rail and keyboard ───────────────────────────────────────
+const canMoveClip = () => Boolean(editor.chosen) && (!editor.chosen.layer.main || editor.clips.length > 1);
 const MENUS = {
     file: () => [
         ...(window.videoforge ? [ // a browser cannot tell where a file is, so it has no projects
@@ -1136,8 +1167,13 @@ const MENUS = {
             { label: 'Redo', keys: 'Ctrl+Y', action: () => editor.redo(), disabled: !editor.canRedo },
             { label: 'Split at the playhead', keys: 'S', action: () => editor.split(), disabled: editor.empty },
             { label: 'Delete the clip', keys: 'Delete', action: () => editor.remove(), disabled: !editor.selected },
-            { label: 'Move the clip left', keys: 'Ctrl+Left', action: () => editor.moveSelected(-1), disabled: !editor.selected || editor.clips.length < 2 },
-            { label: 'Move the clip right', keys: 'Ctrl+Right', action: () => editor.moveSelected(1), disabled: !editor.selected || editor.clips.length < 2 },
+            { label: 'Move the clip left', keys: 'Ctrl+Left', action: () => editor.moveSelected(-1), disabled: !canMoveClip() },
+            { label: 'Move the clip right', keys: 'Ctrl+Right', action: () => editor.moveSelected(1), disabled: !canMoveClip() },
+            ...(editor.layered ? [
+                { label: 'Bring the layer forward', keys: 'Ctrl+Up', action: () => editor.moveSelectedLayer(-1), disabled: !editor.selected },
+                { label: 'Send the layer back', keys: 'Ctrl+Down', action: () => editor.moveSelectedLayer(1), disabled: !editor.selected },
+            ] : []),
+            { label: 'Add layer', action: () => timeline.openLayerMenu($('layerBtn')) },
             null,
         ] : []),
         { label: 'Reset export settings', action: resetSettings },
@@ -1205,7 +1241,7 @@ function editorKey(e) {
     const undoes = (e.ctrlKey || e.metaKey) && ['z', 'y'].includes(e.key.toLowerCase()) && inBox?.matches('select'); // a list has no undo of its own
     if ((inBox && !undoes) || e.altKey) return;
     let action;
-    if (e.ctrlKey || e.metaKey) action = { z: e.shiftKey ? 'redo' : 'undo', y: 'redo', arrowleft: 'left', arrowright: 'right' }[e.key.toLowerCase()];
+    if (e.ctrlKey || e.metaKey) action = { z: e.shiftKey ? 'redo' : 'undo', y: 'redo', arrowleft: 'left', arrowright: 'right', ...(editor.layered && { arrowup: 'front', arrowdown: 'back' }) }[e.key.toLowerCase()];
     else if (e.key === ' ') action = !e.target.closest('button, summary, input:not([type="range"])') && 'toggle';
     else if (e.key.toLowerCase() === 's') action = 'split';
     else if (e.key.toLowerCase() === 'h') return viewer.toggleHand();
@@ -1214,7 +1250,8 @@ function editorKey(e) {
     if (!action || !editor.files.length) return;
     e.preventDefault();
     if (action === 'toggle') return player.toggle();
-    if (action === 'left' || action === 'right') return editor.moveSelected(action === 'left' ? -1 : 1);
+    if (action === 'left' || action === 'right') return editor.moveSelected(action === 'left' ? -1 : 1, e.shiftKey);
+    if (action === 'front' || action === 'back') return editor.moveSelectedLayer(action === 'front' ? -1 : 1);
     if (['split', 'remove', 'undo', 'redo'].includes(action)) {
         if (!e.repeat) editor[action]();
         return;

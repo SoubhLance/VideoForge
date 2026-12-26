@@ -4,7 +4,8 @@
  */
 
 // media: true or false after the user opened or closed it. open: it opened by itself, only for now
-const view = { media: undefined, open: false };
+// properties: like media, for the Properties panel
+const view = { media: undefined, open: false, properties: undefined };
 
 /** Media opens by itself for a second file, unless the user closed it before. */
 function openMedia() {
@@ -24,10 +25,11 @@ const media = {
 
     /** [text, class, longer text, damaged: also say that parts are damaged] */
     stateOf(file) {
-        const isUsed = editor.main === file || (!editor.main && editor.used.includes(file));
+        const isUsed = editor.uses(file);
         const where = isUsed ? 'In the timeline' : 'Not used yet';
+        if (file.copied === 'error') return ['Cannot be played', 'bad', where];
         if (file.state === 'missing') return ['Missing', 'bad', `${file.reason || 'It was moved, renamed or deleted.'} Click to locate it.`];
-        if (file.state === 'sound' && !isUsed) return ['Sound', '', 'Sound layers are coming in a later version'];
+        if (file.state === 'sound' && !isUsed) return ['Sound', '', 'Press + to add it as a layer'];
         if (['waiting', 'running'].includes(file.state)) return [file.state === 'waiting' ? 'Waiting to be checked' : `Checking${file.progress === null ? '' : ` ${file.progress}%`}`, '', where];
         if (['error', 'cancelled'].includes(file.state)) return [file.state === 'error' ? 'Cannot be cut' : 'Not checked', '', file.error || where];
         if (!file.found?.damaged.length) return [where, isUsed ? 'ok' : '', where];
@@ -54,7 +56,8 @@ const media = {
             card.open.title = `${file.name}\n${more}`;
             card.open.setAttribute('aria-label', `${file.name}, ${length}, ${text}${damaged ? ', Damaged parts' : ''}`);
             card.add.setAttribute('aria-label', `Add ${file.name} to the timeline`);
-            card.node.draggable = file.state === 'ready';
+            card.node.draggable = ['ready', 'sound'].includes(file.state);
+            card.add.title = this.isSound(file) ? 'Add as a new layer at the playhead' : 'Add to the end of the timeline';
             const picture = file.id && file.info?.video ? `/api/frame/${file.id}/2` : null;
             if (picture && card.picture.getAttribute('src') !== picture) card.picture.src = picture;
             card.picture.hidden = !picture;
@@ -102,7 +105,10 @@ const media = {
 
     openMenu(file, anchor) {
         openMenu(anchor, [
-            ...(file.state === 'missing' ? [{ label: 'Locate', action: () => work.locate(file) }] : [{ label: 'Add to the end', action: () => editor.add(file) }]),
+            ...(file.state === 'missing' ? [{ label: 'Locate', action: () => work.locate(file) }] : [
+                ...(this.isSound(file) ? [] : [{ label: 'Add to the end', action: () => editor.add(file) }]),
+                { label: 'Add as a new layer', action: () => editor.addLayer(file) },
+            ]),
             ...(['error', 'cancelled'].includes(file.state) ? [{ label: 'Check again', action: () => editor.prepare(file) }] : []),
             ...(file.info ? [{ label: 'File info', action: () => showFileInfo(file, anchor) }] : []),
             null,
@@ -112,8 +118,11 @@ const media = {
 
     async remove(file) {
         if (editor.opening) return showToast('The project is still being opened. Try again in a moment.');
-        const isUsed = editor.main === file || (!editor.main && editor.used.includes(file));
-        const clips = editor.main ? 1 : editor.clips.filter(({ mediaId }) => mediaId === file.mediaId).length;
+        const isUsed = editor.uses(file);
+        const { present } = editor.history || {};
+        const problem = !editor.main && present && file.mediaId ? VideoForgeProject.whyKeepMedia(present, file.mediaId) : null;
+        if (problem) return showToast(problem);
+        const clips = editor.main ? 1 : (present?.layers || []).flatMap(({ items }) => items).filter(({ mediaId }) => mediaId === file.mediaId).length;
         if (isUsed && !await ask('Remove from the project?', `${file.name} is in the timeline. ${clips === 1 ? 'Its clip is' : `Its ${clips} clips are`} removed too. The file on your disk stays.`, 'Remove')) return;
         const wasAlone = editor.main === file;
         editor.removeFile(file);
@@ -127,7 +136,21 @@ const media = {
 
     endDrag() {
         this.dragged = null;
+        this.showNoDrop();
+    },
+
+    showNoDrop() {
         timeline.showLanding(null);
+        timeline.showDrop(null);
+    },
+
+    /** Where a dragged file lands: { id: of a layer with the same kind, or null for a new one }, or null for the main video. */
+    layerAt(e) {
+        const { layer: id } = e.target.closest?.('.lane')?.dataset || {};
+        const layer = editor.layered && editor.project.layers.find(one => one.id === id);
+        const kind = this.dragged && this.isSound(this.dragged) ? 'sound' : 'video';
+        if (layer && !layer.main) return { id: layer.type === kind ? id : null };
+        return kind === 'sound' ? { id: null } : null;
     },
 };
 
@@ -135,13 +158,16 @@ $('tlView').addEventListener('dragover', (e) => {
     if (!media.isDragged(e) || !editor.ready) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
-    timeline.showLanding(timeline.borderAt(e.clientX));
+    timeline.showLanding(media.layerAt(e) ? null : timeline.borderAt(e.clientX));
+    timeline.showDrop(media.layerAt(e) ? e : null);
 });
-$('tlView').addEventListener('dragleave', (e) => { if (!$('tlView').contains(e.relatedTarget)) timeline.showLanding(null); });
+$('tlView').addEventListener('dragleave', (e) => { if (!$('tlView').contains(e.relatedTarget)) media.showNoDrop(); });
 $('tlView').addEventListener('drop', (e) => {
     if (!media.isDragged(e) || !media.dragged) return;
     e.preventDefault();
-    editor.add(media.dragged, timeline.borderAt(e.clientX));
+    const layer = media.layerAt(e);
+    if (layer) editor.addLayer(media.dragged, Math.round(timeline.timeAt(e.clientX) * timeline.fps), layer.id);
+    else editor.add(media.dragged, timeline.borderAt(e.clientX));
     media.endDrag();
 });
 

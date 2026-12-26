@@ -47,6 +47,7 @@ const viewer = {
         $('viewHand').title = canMove ? 'Move the view (H). Drag the picture, or use the arrow keys on this button.' : 'Zoom in to move the view';
         $('viewHand').setAttribute('aria-pressed', this.hand && canMove);
         $('preview').classList.toggle('hand', this.hand && canMove);
+        properties.renderBox();
     },
 
     step(direction) {

@@ -203,6 +203,12 @@ const VideoForgeProject = (() => {
         };
     }
 
+    /** Clips on top that the AI has to enlarge, because they have fewer pixels than they are shown with: [{ media, frames }]. size: of the export. */
+    const smallLayers = (project, size) => shownLayers(project).filter(({ media, item }) => {
+        const { width, height } = placeLayer(size, media, item);
+        return media.displayWidth < width || media.displayHeight < height;
+    }).map(({ media, item }) => ({ media, frames: lengthOf(item) }));
+
     // ─── Size, frame rate and sound of the export ───────────────────
     /** The files in the main layer, in the order of their first clip. */
     const usedMedia = (project) => [...new Set(mainLayer(project).items.map(({ mediaId }) => mediaId))].map(id => project.media.find(media => media.id === id));
@@ -745,7 +751,7 @@ const VideoForgeProject = (() => {
 
     return {
         VERSION, RATIOS, PICTURES, LAYER_TYPES, LOOKS, SOUND_FPS, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, placedLayers, endOf, pastEnd, shownLayers, heardSounds, isLayered, isPlain,
-        placeLayer, allUsed, moveTo, addLayer, setLook, setLayer, moveLayer, whyKeepMedia, totalFrames, duration, find, frameAt, layout, placeOfItem,
+        placeLayer, smallLayers, allUsed, moveTo, addLayer, setLook, setLayer, moveLayer, whyKeepMedia, totalFrames, duration, find, frameAt, layout, placeOfItem,
         create, upgrade, trim, split, remove, move, insert, showOnly, removeMedia, pickOutput,
         createHistory, everywhere, addMedia, drag, commit, cancelDrag, undo, redo, renumber, outsideOf,
         usedMedia, isJoin, place, baseSize, frameSize, isFramed, soundFor, differences, keptParts, placedParts, isUnedited, isUntouched, exportProblem, validate, normalize,

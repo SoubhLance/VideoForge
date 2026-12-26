@@ -39,6 +39,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 - **Cut Before Exporting** — Trim, split, delete and rearrange parts on the timeline, with undo. The export has exactly the frames that the preview shows, and the original file is never changed
 - **Join Videos** — Files wait in Media and go to the timeline with **+** or by dragging. They can have another size, shape, frame rate and sound: the first clip decides, the others fit inside without stretching, and you can choose a larger size or another rate
 - **Any Shape** — Choose a ratio such as 16:9, 1:1, 9:16 or 2.35:1, and if the picture gets black bars, loses its edges or is stretched. The preview shows the export, and undo works
+- **Layers** — Put videos and sounds on top of the main video with **Add layer**. Move, resize, turn, round and fade them, set their volume, and lock, hide or mute a layer. A video on top starts muted, and what goes on after the end of the main video is not exported
 - **Movable Panels** — Drag Media, Export settings, Timeline and Queue to any side, make tabs, and resize them, by mouse or keyboard. View has the layouts Simple, Editing and Big timeline, and keeps one of your own
 - **AI Upscaling** — Neural super-resolution via Real-ESRGAN (2×, 4×, with three models)
 - **Enhancement Filters** — FFmpeg-powered noise reduction (`hqdn3d`) and edge sharpening (`unsharp`)
@@ -169,6 +170,9 @@ To run the desktop app instead, use `npm run electron`. To build the Windows ins
 VideoForge/
 ├── server.js              # Express server — API routes, FFmpeg pipeline, job queue
 ├── ai-upscaler.js         # Real-ESRGAN integration — GPU check, chunked upscaling, time estimate
+├── layer-export.js        # Draws the layers into the pictures of an export
+├── layer-sound.js         # Mixes the sound of all layers for an export
+├── sound-copy.js          # Decoded sound of a file, for the player and the mix
 ├── paths.js               # Where exports, uploads and temp files are stored
 ├── storage.js             # Safe cleanup and export naming
 ├── settings.js            # The saved export folder and default encoder
@@ -195,6 +199,10 @@ VideoForge/
 │   ├── project.js         # The rules of cuts, used by the page and the server
 │   ├── editor.js          # The open edit: getting ready, every change and undo
 │   ├── cut-player.js      # Plays only the kept parts, frame by frame
+│   ├── layer-player.js    # Shows the layers while playing
+│   ├── sound-player.js    # Plays the mixed sound of the layers
+│   ├── mix.js             # Adds sounds together, used by the page and the server
+│   ├── properties.js      # Properties panel, and the frame around a clip in the picture
 │   ├── timeline.js        # Timeline panel: clips, trim handles, zoom and pictures
 │   ├── layout.js          # Rules of the panels: places, tabs, sizes and what fits
 │   ├── panels.js          # Panels in the page: dragging, tabs, edges and menus
@@ -279,6 +287,7 @@ VideoForge uses the fastest tile and thread settings from these tests. It saves 
 | `POST` | `/api/edit/:id/cancel` | Stop that |
 | `GET` | `/api/edit/:id/video` | What the player shows while cutting |
 | `GET` | `/api/edit/:id/picture/:frame` | A small picture of a frame |
+| `POST`, `GET` | `/api/edit/:id/sound` | Get the sound of a file ready for layers, and read it |
 | `GET` | `/api/edit/:id/wave` | The loudness of the sound, for the timeline |
 | `POST` | `/api/compare` | Upscale one frame. Replies with progress lines |
 | `GET` | `/api/compare/:id/:side` | The frame `before` or `after` |
@@ -318,7 +327,9 @@ The server only accepts connections from this computer. In the desktop app, ever
 | `Home`, `End` | Go to the start or the end |
 | `S` | Split at the playhead |
 | `Delete` | Delete the selected clip and close the gap |
-| `Ctrl + Left`, `Ctrl + Right` | Move the selected clip |
+| `Ctrl + Left`, `Ctrl + Right` | Move the selected clip. In a layer: one frame, with `Shift` 10 frames |
+| `Ctrl + Up`, `Ctrl + Down` | Bring the layer forward, or send it back |
+| Arrows on the frame in the picture | Move the clip, or resize it at a corner |
 | `Delete` in Media | Remove the file from the project. It stays on your disk |
 | `H` | Move the view while zoomed in. This never changes the video |
 | Arrows on a panel edge | Resize the panel, with `Shift` in larger steps |

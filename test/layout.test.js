@@ -86,7 +86,7 @@ test('a damaged layout is not used, and one of another version loses no panel', 
     assert.ok(L.isSame(L.read(newer), simple));
     const older = structuredClone(simple);
     delete older.closed.media;
-    assert.deepEqual(L.read(older).closed, { media: 'left' });
+    assert.deepEqual(L.read(older).closed, { media: 'left', properties: 'right' });
 });
 
 test('large places give way in a small window, and too much does not fit', () => {

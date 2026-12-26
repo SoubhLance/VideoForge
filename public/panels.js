@@ -27,10 +27,26 @@ const panels = (() => {
     /** Places that take room. Nothing to see below before the first export, so the viewer has it. */
     const usedIn = (layout) => L.PLACES.filter(name => layout.places[name].panels.length && (name !== 'below' || hasJobs()));
     const space = () => ({ width: dock.clientWidth, height: dock.clientHeight });
-    const fitNow = (layout) => L.fit(layout, space(), usedIn(layout));
+    const LAYERED = 296; // height of a timeline with layers, unless the user chose one
+    /** The rows of the layers need more room than one video. If there is not enough, the usual height stays. */
+    function fitNow(layout) {
+        const name = L.placeOf(layout, 'timeline');
+        const isUsual = editor.layered && name && layout.places[name].size === null;
+        return (isUsual && L.fit(L.resize(layout, name, LAYERED), space(), usedIn(layout))) || L.fit(layout, space(), usedIn(layout));
+    }
     /** Media can be open by itself, see openMedia(). */
     const mediaIsExtra = () => view.open && view.media === undefined && !L.isOpen(chosen, 'media');
     const withMedia = () => (mediaIsExtra() ? L.open(chosen, 'media') : chosen);
+    /** Properties belong to the layers: without any, nobody sees the panel. With the first one it opens by itself, beside the export settings. */
+    function withProperties(layout) {
+        if (!editor.layered) return L.isOpen(layout, 'properties') ? L.close(layout, 'properties') : layout;
+        if (L.isOpen(layout, 'properties') || view.properties === false) return layout;
+        const beside = L.placeOf(layout, 'settings');
+        if (!beside || view.properties) return L.open(layout, 'properties');
+        const next = L.move(layout, 'properties', beside).layout;
+        const group = next.places[beside];
+        return { ...next, places: { ...next.places, [beside]: { ...group, panels: ['properties', ...group.panels.filter(id => id !== 'properties')] } } };
+    }
 
     // ─── Show ───────────────────────────────────────────────────────
     function put(node, parent, before = null) {
@@ -81,7 +97,7 @@ const panels = (() => {
         const head = focused?.closest('.place-head') && (focused.dataset.tab || placeNode(focused.closest('.place').dataset.place).dataset.active);
         const onTab = Boolean(focused?.dataset.tab);
 
-        const wanted = [withMedia(), chosen].find(fitNow);
+        const wanted = [withProperties(withMedia()), withProperties(chosen), L.close(chosen, 'properties')].find(fitNow);
         const wasTooLarge = isTooLarge;
         isTooLarge = !wanted;
         shown = wanted || L.PRESETS.simple.layout;
@@ -142,7 +158,7 @@ const panels = (() => {
 
     // ─── Change ─────────────────────────────────────────────────────
     function save() {
-        library.view = { layout: chosen, mine, media: view.media };
+        library.view = { layout: chosen, mine, media: view.media, properties: view.properties };
         saveLibrary();
     }
 
@@ -152,6 +168,8 @@ const panels = (() => {
         if (!fitNow(next)) return showToast('There is not enough room for that in this window.');
         const isOpen = L.isOpen(next, 'media');
         if (isOpen !== L.isOpen(shown, 'media')) view.media = isOpen;
+        const hasProperties = L.isOpen(next, 'properties');
+        if (hasProperties !== L.isOpen(shown, 'properties')) view.properties = hasProperties;
         view.open = false;
         chosen = next;
         save();
@@ -168,7 +186,7 @@ const panels = (() => {
     function choose(layout) {
         chosen = layout;
         isTooLarge = false;
-        Object.assign(view, { media: undefined, open: false });
+        Object.assign(view, { media: undefined, open: false, properties: undefined });
         save();
         render();
     }
@@ -190,6 +208,7 @@ const panels = (() => {
         mine = L.read(saved?.mine);
         chosen = read || L.PRESETS.simple.layout;
         if (typeof saved?.media === 'boolean') view.media = saved.media;
+        if (typeof saved?.properties === 'boolean') view.properties = saved.properties;
         if (!saved?.layout) { // version 2.1 only had panels that are on or off
             for (const id of ['settings', 'queue']) if (saved?.[id] === false) chosen = L.close(chosen, id);
             if (saved?.media === true) chosen = L.open(chosen, 'media');
@@ -216,11 +235,11 @@ const panels = (() => {
     }
 
     function menu() {
-        const now = mediaIsExtra() ? chosen : shown;
-        const layoutItem = ({ name, layout }) => ({ label: name, checked: !isTooLarge && L.isSame(now, layout), action: () => choose(layout) });
+        const now = L.close(mediaIsExtra() ? chosen : shown, 'properties');
+        const layoutItem = ({ name, layout }) => ({ label: name, checked: !isTooLarge && L.isSame(now, L.close(layout, 'properties')), action: () => choose(layout) });
         return [
             { heading: 'Panels' },
-            ...L.IDS.map(id => ({ label: L.PANELS[id].name, ticked: L.isOpen(shown, id), action: () => toggle(id) })),
+            ...L.IDS.filter(id => id !== 'properties' || editor.layered).map(id => ({ label: L.PANELS[id].name, ticked: L.isOpen(shown, id), action: () => toggle(id) })),
             null,
             { heading: 'Layouts' },
             ...Object.values(L.PRESETS).map(layoutItem),
@@ -377,5 +396,8 @@ const panels = (() => {
         render();
     }).observe($('queueList'), { childList: true });
 
-    return { load, render, menu, toggle, choose, isVisible: (id) => panelOf(id).checkVisibility(), get layout() { return shown; } };
+    /** Bring a panel in front of its tabs, if it is open. */
+    function bring(id) { if (L.isOpen(shown, id) && !L.isShown(shown, id)) change(L.show(shown, id)); }
+
+    return { load, render, bring, menu, toggle, choose, isVisible: (id) => panelOf(id).checkVisibility(), get layout() { return shown; } };
 })();

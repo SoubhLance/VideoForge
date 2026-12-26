@@ -15,6 +15,7 @@ class StandInPlayer {
     looks = [];
     setParts(parts) { this.total = parts.reduce((sum, part) => sum + part.length, 0); this.parts = parts; this.position = Math.max(0, Math.min(this.position, this.total - 1)); }
     show(position) { this.position = Math.max(0, Math.min(position, this.total - 1)); }
+    setLayers(layers) { this.layers = layers; }
     look(source, frame) { this.looks.push(frame); }
     play() { this.playing = true; }
     stop() { this.playing = false; }
@@ -26,10 +27,10 @@ class StandInPlayer {
 async function openEditor(answers = [READY], info = { video: {} }) {
     const toasts = [];
     const sent = [];
-    const timeline = { moved() {}, grown() {} };
+    const timeline = { moved() {}, grown() {}, reveal() {}, said() {} };
     const player = { edited: null, playing: () => false, time: () => 0, unload() {} };
     const page = vm.createContext({
-        VideoForgeProject, CutPlayer: StandInPlayer, player, timeline, setTimeout, $: () => ({ hidden: true }),
+        VideoForgeProject, CutPlayer: StandInPlayer, panels: { bring() {}, render() {} }, player, timeline, setTimeout, $: () => ({ hidden: true }),
         video: { pause() {}, addEventListener() {} }, showToast: text => toasts.push(text),
         getJson: async (url, body) => {
             sent.push([url, body]);
@@ -162,7 +163,7 @@ test('sound files say that they cannot be cut', async () => {
     const { editor, toasts, sent } = await openEditor([READY], { video: null });
     assert.equal(editor.state, 'sound');
     editor.split();
-    assert.match(toasts[0], /Sound files cannot be cut yet/);
+    assert.match(toasts[0], /works with a video in the timeline/);
     assert.deepEqual(sent, []);
 });
 
@@ -209,7 +210,7 @@ async function openPage() {
     const { page, editor } = opened;
     const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
     const media = fs.readFileSync(path.join(__dirname, '..', 'public', 'media.js'), 'utf8');
-    Object.assign(page, { exported: new Set(), view: { media: undefined, open: false }, saved: false, shown: [], panels: { render() {} } });
+    Object.assign(page, { exported: new Set(), view: { media: undefined, open: false }, saved: false, shown: [] });
     vm.runInContext(`const work = { hasFile: () => saved }; const openInPlayer = file => shown.push(file.name);\n${app.slice(app.indexOf('function placeFile'), app.indexOf('/** Play the original of a file'))}\n${media.slice(media.indexOf('function openMedia'), media.indexOf('// ─── Media ──'))}`, page);
     const add = async (id, info = { video: {}, duration: 3 }, answer = SMALL) => {
         const real = page.getJson;
@@ -245,9 +246,92 @@ test('the next file waits in Media, and + and undo work across files', async () 
     assert.deepEqual([editor.clips.length, editor.listed.length], [2, 2]);
 
     const sound = await add('c', { video: null, duration: 5 });
-    editor.add(sound);
-    assert.match(toasts.at(-1), /Sound layers are coming/);
-    assert.equal(editor.clips.length, 2);
+    page.getJson = async () => ({ state: 'ready', frames: 5120, sampleRate: 48000, channels: 2, layout: 'stereo' });
+    await editor.add(sound); // becomes a layer
+    assert.deepEqual([editor.clips.length, editor.project.layers.at(-1).type, editor.chosen.media.frames], [2, 'sound', 5120]);
+});
+
+test('clips of a layer are moved, split and deleted, and the main video stays', async () => {
+    const { editor, add, toasts, clips } = await openPage();
+    const file = await add('b');
+    editor.seek(100);
+    await editor.addLayer(file);
+    const layer = () => editor.project.layers.find(({ main }) => !main);
+    const places = () => VideoForgeProject.placedLayers(editor.project).map(({ start, length }) => [start, length]);
+    assert.deepEqual([editor.layered, layer().items[0].volume, places(), clips()], [true, 0, [[100, 75]], [[0, 1000]]]);
+    const steps = () => editor.history.past.length;
+    const before = steps();
+    for (let i = 0; i < 5; i++) editor.moveSelected(1); // a key that is held
+    editor.moveSelected(1, true);
+    assert.equal(steps(), before);
+    editor.endChange();
+    assert.deepEqual([steps(), places()], [before + 1, [[115, 75]]]);
+    editor.undo();
+    assert.deepEqual(places(), [[100, 75]]);
+
+    editor.split(); // the playhead is at its first picture
+    assert.match(toasts.at(-1), /nothing to split/);
+    editor.seek(500);
+    editor.split(); // never the main video, while a layer is selected
+    assert.match(toasts.at(-1), /onto the selected clip/);
+    assert.equal(clips().length, 1);
+    editor.seek(130);
+    editor.split();
+    assert.deepEqual([places(), clips()], [[[100, 30], [130, 45]], [[0, 1000]]]);
+    editor.remove();
+    assert.deepEqual([places(), editor.position], [[[100, 30]], 130]);
+
+    // A drag follows the pointer from where it began, and Escape brings everything back
+    editor.select(layer().items[0].id);
+    const { selected: id } = editor;
+    const now = steps();
+    editor.startChange();
+    for (const place of [200, 300, 400]) editor.tryChange(project => VideoForgeProject.moveTo(project, id, place), { isPlace: true });
+    editor.undo(); // not in the middle of a drag
+    assert.deepEqual(places(), [[400, 30]]);
+    editor.endChange(false);
+    assert.deepEqual([places(), steps()], [[[100, 30]], now]);
+});
+
+test('a locked layer says why, from everywhere', async () => {
+    const { editor, add, toasts } = await openPage();
+    const file = await add('b');
+    await editor.addLayer(file, 0);
+    const [{ id: layerId, items: [{ id }] }] = editor.project.layers;
+    editor.setLayer(layerId, { locked: true });
+    const { project } = editor;
+    editor.seek(20);
+    editor.select(id);
+    const tries = {
+        split: () => editor.split(), remove: () => editor.remove(), key: () => editor.moveSelected(1), trim: () => editor.startTrim(id, 'in'), drag: () => editor.startChange(),
+        look: () => editor.apply(VideoForgeProject.setLook(editor.project, id, { x: 1 })), order: () => editor.moveLayer(layerId, 1), hide: () => editor.setLayer(layerId, { hidden: true }), media: () => editor.removeFile(file),
+    };
+    for (const [name, attempt] of Object.entries(tries)) {
+        toasts.length = 0;
+        attempt();
+        assert.match(toasts.join(), /is locked/, name);
+        assert.equal(editor.project, project, name);
+    }
+    editor.setLayer(layerId, { locked: false });
+    editor.remove();
+    assert.equal(editor.layered, false);
+});
+
+test('a layer after the end of the main video is told once, and a file that only a layer uses can be missing', async () => {
+    const { editor, add, toasts, page } = await openPage();
+    const file = await add('b');
+    await editor.addLayer(file, 980);
+    assert.match(toasts.at(-1), /not exported/);
+    const count = toasts.length;
+    editor.apply(VideoForgeProject.setLook(editor.project, editor.selected, { x: 1 }));
+    assert.equal(toasts.length, count);
+    const { project, files } = editor;
+    page.getJson = async () => READY;
+    editor.openProject(project, files.map(({ mediaId, name }) => editor.makeFile(mediaId === 'm1' ? { id: 'a', originalName: name } : null, null, { mediaId, state: mediaId === 'm1' ? 'waiting' : 'missing' })));
+    await wait();
+    assert.deepEqual([editor.state, editor.deciding.mediaId, editor.ready], ['missing', file.mediaId, false]);
+    editor.split();
+    assert.match(toasts.at(-1), /missing/);
 });
 
 test('after an export, the next file takes the place in the timeline as one step', async () => {

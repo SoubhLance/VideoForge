@@ -42,7 +42,7 @@ const work = (() => {
 
     /** Show the title, and tell the autosave. */
     function changed() {
-        if (opening || editor.trimming || editor.moving) return; // a drag is one step
+        if (opening || editor.trimming || editor.moving || editor.changing) return; // a drag is one step
         const unsaved = isUnsaved();
         document.title = title() ? `${title()}${unsaved ? '*' : ''} - VideoForge` : 'VideoForge';
         if (!desktop) return;
@@ -55,6 +55,7 @@ const work = (() => {
     /** Finish a drag, and write the autosave now. */
     async function settle() {
         if (editor.trimming) editor.endTrim();
+        editor.endChange();
         changed();
         await desktop?.autosaveNow();
     }
@@ -120,6 +121,7 @@ const work = (() => {
     /** Asked when the app is closed. null: nothing is lost. Else a promise of true to quit. */
     function askToQuit(count) {
         if (editor.trimming) editor.endTrim();
+        editor.endChange();
         const unsaved = isUnsaved();
         if (!unsaved && !count) return null;
         const exports = count === 1 ? 'An export is still running. If you quit now, it is cancelled and its unfinished file is deleted.'
@@ -219,13 +221,13 @@ const work = (() => {
     // ─── Missing videos ─────────────────────────────────────────────
     /** Ask for the first video in the timeline that is not there. The other ones are marked in Media. */
     function showMissing() {
-        missing = editor.used.find(({ state }) => state === 'missing') || null;
+        missing = editor.allUsed.find(({ state }) => state === 'missing') || null;
         $('missingView').hidden = !missing;
         if (!missing) return;
         $('emptyView').hidden = true;
         $('missingTitle').textContent = `${missing.name} is missing`;
-        const more = editor.used.filter(({ state }) => state === 'missing').length - 1;
-        $('missingText').textContent = `${missing.reason} It was in ${missing.folder}. Your cuts are safe.${more ? ` ${more} more ${more === 1 ? 'video is' : 'videos are'} missing.` : ''}`;
+        const more = editor.allUsed.filter(({ state }) => state === 'missing').length - 1;
+        $('missingText').textContent = `${missing.reason} It was in ${missing.folder}. Your cuts are safe.${more ? ` ${more} more ${more === 1 ? 'file is' : 'files are'} missing.` : ''}`;
     }
 
     async function locate(file = missing) {
@@ -242,6 +244,7 @@ const work = (() => {
             recovered = true; // its new place is not in the file yet
             if (media.kind === 'sound') file.state = 'sound';
             else file.state = 'waiting';
+            file.copied = null;
             editor.located(file, found, info);
             if (editor.current === file && !player.edited) player.open(file.id, info);
             projectChanged();
@@ -255,8 +258,12 @@ const work = (() => {
     function problem() {
         if (editor.state === 'missing') return `${editor.deciding.name} is missing. Locate it first.`;
         if (editor.saved && !isUnedited(editor.saved)) return 'Your cuts are not ready yet, because the video has to be checked first.';
+        if (editor.empty && editor.layered) return 'There is no main video any more. Add one from Media, then export.';
         if (!editor.project || editor.empty) return '';
         if (editor.joined && !editor.ready) return editor.error ? `${editor.deciding.name} cannot be cut: ${editor.error}` : `${editor.deciding.name} has to be checked first.`;
+        if (editor.layered && !editor.ready) return editor.error ? `${editor.deciding.name} cannot be cut: ${editor.error}` : `${editor.deciding.name} has to be checked first.`;
+        const sound = editor.layered && editor.allUsed.find(({ state, copied }) => state === 'sound' && copied !== 'ready');
+        if (sound) return sound.copied === 'error' ? `The sound of ${sound.name} cannot be read. Remove it, or replace the file.` : `${sound.name} is still being read.`;
         return exportProblem(editor.project, editor.target) || '';
     }
 

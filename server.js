@@ -742,11 +742,7 @@ function layerFrames(layers, job, scale) {
     const { project } = layers;
     const size = projects.frameSize(project, { scale });
     const pixels = job.edit?.map ? job.edit.map.source.width * job.edit.map.source.height : 0;
-    return Math.round(projects.shownLayers(project).reduce((sum, { media, item }) => {
-        const box = projects.placeLayer(size, media, item);
-        const isSmall = media.displayWidth < box.width || media.displayHeight < box.height;
-        return sum + (isSmall ? (item.outFrame - item.inFrame) * (pixels ? media.width * media.height / pixels : 1) : 0);
-    }, 0));
+    return Math.round(projects.smallLayers(project, size).reduce((sum, { media, frames }) => sum + frames * (pixels ? media.width * media.height / pixels : 1), 0));
 }
 
 /** Run a short AI task when the GPU is free. It stops if the page closes the request. */

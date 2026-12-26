@@ -97,6 +97,12 @@
 
                 <video id="video" playsinline hidden></video>
                 <canvas class="cut-view" id="cutView" role="img" aria-label="The picture at the playhead" hidden></canvas>
+                <div class="layer-box" id="layerBox" role="group" tabindex="0" hidden>
+                    <button type="button" class="box-corner" data-corner="-1 -1" aria-label="Resize from the top left"></button>
+                    <button type="button" class="box-corner" data-corner="1 -1" aria-label="Resize from the top right"></button>
+                    <button type="button" class="box-corner" data-corner="-1 1" aria-label="Resize from the bottom left"></button>
+                    <button type="button" class="box-corner" data-corner="1 1" aria-label="Resize from the bottom right"></button>
+                </div>
                 <div class="preview-message" id="previewMessage" role="status" hidden></div>
 
                 <div class="compare" id="compareView" hidden>
@@ -135,6 +141,10 @@
                         <button type="button" class="tool" id="splitBtn" title="Split at the playhead (S)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M8 7H4v10h4M16 7h4v10h-4"></path></svg>Split</button>
                         <button type="button" class="tool" id="deleteBtn" title="Delete the clip (Delete)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"></path></svg>Delete</button>
                     </div>
+                    <div class="tools" id="layerTools" hidden>
+                        <span class="tools-line" aria-hidden="true"></span>
+                        <button type="button" class="tool" id="layerBtn" aria-haspopup="menu" title="Put a video or a sound in a layer of its own"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 4.5-9 4.5-9-4.5zM4 12.5l8 4 8-4M4 16.5l8 4 8-4"></path></svg>Add layer</button>
+                    </div>
                     <div class="edit-status" id="editStatus" hidden>
                         <span id="editText" role="status"></span>
                         <div class="edit-bar" id="editBar" role="progressbar" aria-label="Checking the video" aria-valuemin="0" aria-valuemax="100"><div></div></div>
@@ -149,13 +159,21 @@
                     </div>
                 </div>
                 <div class="only-read" id="moveText" role="status"></div>
-                <div class="tracks">
-                    <div class="track-name"><svg class="icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM10 9l5 3-5 3z"></path></svg><span id="trackName">Video</span></div>
+                <div class="tracks" id="tracks">
+                    <div class="layer-names" id="layerNames" role="group" aria-label="Layers, the first one is in front" hidden>
+                        <div class="layer-count" id="layerCount"></div>
+                        <div class="layer-scroll"><div class="layer-heads" id="layerHeads"></div></div>
+                        <div class="layer-landing" id="layerLanding" hidden></div>
+                    </div>
+                    <template id="layerIcon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path></path></svg></template>
+                    <div class="track-name" id="trackHead"><svg class="icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM10 9l5 3-5 3z"></path></svg><span id="trackName">Video</span></div>
                     <div class="tl-view" id="tlView">
                         <div class="tl-inner" id="tlInner">
                             <div class="ruler num" id="ruler" aria-hidden="true"></div>
                             <div class="lane" id="lane"></div>
                             <canvas class="wave" id="wave" aria-hidden="true" hidden></canvas>
+                            <div class="outside" id="outside" title="After the end of the main video. This is not exported." hidden></div>
+                            <div class="drop-line" id="dropLine" aria-hidden="true" hidden></div>
                             <div class="landing" id="landing" aria-hidden="true" hidden></div>
                             <div class="trim" id="trimIn" role="slider" tabindex="0" aria-label="Start of the clip" aria-valuemin="0" hidden></div>
                             <div class="trim" id="trimOut" role="slider" tabindex="0" aria-label="End of the clip" aria-valuemin="0" hidden></div>
@@ -184,6 +202,44 @@
             <div class="edge" data-edge="right" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Width of the panels on the right" title="Drag to resize" hidden></div>
             <div class="place panel" data-place="right" hidden>
                 <div class="place-head"></div>
+        <section class="properties" id="propertiesPanel" data-panel="properties" aria-label="Properties" hidden>
+            <p class="mute" id="propEmpty">Click a clip in the timeline to see its properties.</p>
+            <div id="propBody" hidden>
+                <div class="prop-head">
+                    <b id="propName" tabindex="-1"></b>
+                    <button type="button" class="tool" id="propUp" aria-label="Bring the layer forward" title="Bring the layer forward (Ctrl+Up)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"></path></svg></button>
+                    <button type="button" class="tool" id="propDown" aria-label="Send the layer back" title="Send the layer back (Ctrl+Down)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"></path></svg></button>
+                </div>
+                <div class="prop-locked" id="propLocked" hidden><span>This layer is locked.</span><button type="button" class="btn" id="propUnlock">Unlock</button></div>
+                <fieldset id="propFields">
+                    <p class="mute" data-for="main">This is the main video. Ratio and Picture above the viewer change its shape.</p>
+                    <div class="prop-align" id="propAlign" role="group" aria-label="Move to" data-for="video">
+                    <button type="button" class="tool" data-place="left" aria-label="Left" title="Left"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M8 7h10v4H8zM8 14h6v4H8z"></path></svg></button>
+                    <button type="button" class="tool" data-place="centre" aria-label="Centre" title="Centre"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M7 7h10v4H7zM9 14h6v4H9z"></path></svg></button>
+                    <button type="button" class="tool" data-place="right" aria-label="Right" title="Right"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v16M6 7h10v4H6zM10 14h6v4h-6z"></path></svg></button>
+                    <button type="button" class="tool" data-place="top" aria-label="Top" title="Top"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16M7 8h4v10H7zM14 8h4v6h-4z"></path></svg></button>
+                    <button type="button" class="tool" data-place="middle" aria-label="Middle" title="Middle"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h18M7 7h4v10H7zM14 9h4v6h-4z"></path></svg></button>
+                    <button type="button" class="tool" data-place="bottom" aria-label="Bottom" title="Bottom"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16M7 6h4v10H7zM14 10h4v6h-4z"></path></svg></button>
+                    </div>
+                    <div class="props three" data-for="video"><label class="prop"><span>X</span><input type="text" data-look="x" aria-label="Distance from the left, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Y</span><input type="text" data-look="y" aria-label="Distance from the top, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>W</span><input type="text" data-look="w" aria-label="Width, in percent" autocomplete="off" spellcheck="false"></label></div>
+                    <div class="props two" data-for="video"><label class="prop"><span>Turn</span><input type="text" data-look="angle" aria-label="Turn, in degrees" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Round</span><input type="text" data-look="round" aria-label="Round corners, 0 to 100" autocomplete="off" spellcheck="false"></label></div>
+                    <div class="props" data-for="video"><label class="prop"><span>Opacity</span><input type="text" data-look="opacity" aria-label="Opacity, in percent" autocomplete="off" spellcheck="false"></label></div>
+                    <div class="prop-places" data-for="video">
+                        <h2>Place it</h2>
+                        <div class="scales" id="propPlaces">
+                            <button type="button" data-place="topLeft">Top left</button>
+                            <button type="button" data-place="topRight">Top right</button>
+                            <button type="button" data-place="full">Full</button>
+                        </div>
+                    </div>
+                    <div data-for="video sound">
+                        <label class="prop-volume"><span>Volume</span><input type="range" id="propVolume" min="0" max="100" step="1"><span class="num" id="propPercent"></span></label>
+                        <div class="small" id="propMuted" role="status" hidden></div>
+                    </div>
+                    <div class="props two" data-for="sound"><label class="prop"><span>Fade in</span><input type="text" data-look="fadeIn" aria-label="Fade in, in seconds" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Fade out</span><input type="text" data-look="fadeOut" aria-label="Fade out, in seconds" autocomplete="off" spellcheck="false"></label></div>
+                </fieldset>
+            </div>
+        </section>
         <section class="settings" id="settingsPanel" data-panel="settings" aria-label="Export settings">
             <div class="settings-scroll">
                 <div class="join-note" id="joinNote" hidden>
@@ -310,6 +366,9 @@
     <script src="ui.js"></script>
     <script src="player.js"></script>
     <script src="project.js"></script>
+    <script src="mix.js"></script>
+    <script src="layer-player.js"></script>
+    <script src="sound-player.js"></script>
     <script src="cut-player.js"></script>
     <script src="layout.js"></script>
     <script src="editor.js"></script>
@@ -317,6 +376,7 @@
     <script src="work.js"></script>
     <script src="media.js"></script>
     <script src="viewer.js"></script>
+    <script src="properties.js"></script>
     <script src="panels.js"></script>
     <script src="app.js"></script>
 </body>

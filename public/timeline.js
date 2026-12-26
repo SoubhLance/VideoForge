@@ -21,11 +21,14 @@ const timeline = {
     planned: false,
     room: 0,        // width of everything in pixels, or 0 if it fits
     clips: new Map(), // id → { node, pictures, damage }
+    rows: new Map(),  // id of a layer → { row, lane, wave, head, ... }. The lane of the main video is always in the page.
     damage: [],       // [{ from, to }] reported by an export, for a file that is not ready
     shownFor: null,   // editor.session the panel was set up for
 
     // ─── Places ─────────────────────────────────────────────────────
     get total() { return editor.project ? editor.seconds(editor.frames) : player.duration; },
+    /** Up to the end of the last clip in any layer. The playhead only goes to the end of the main video. */
+    get length() { return editor.layered ? editor.seconds(VideoForgeProject.endOf(editor.project)) : this.total; },
     get fps() { return editor.project ? editor.fps() : 25; },
     get width() { return $('tlView').clientWidth - 2 * TIMELINE_SIDE; },
 
@@ -33,7 +36,7 @@ const timeline = {
     get time() {
         if (!editor.project || !player.edited) return player.finished ? player.duration : video.currentTime;
         if (editor.trimming) {
-            const clip = this.list().find(({ id }) => id === editor.trimming.id);
+            const clip = this.clipOf(editor.trimming.id);
             return editor.trimming.edge === 'in' ? clip.start : clip.start + clip.length;
         }
         return editor.finished ? this.total : editor.seconds(editor.position);
@@ -58,12 +61,27 @@ const timeline = {
         });
     },
 
+    /** The clips of all other layers, like list(): Map of layer id → clips. */
+    layerLists() {
+        const lists = new Map();
+        if (!editor.layered) return lists;
+        for (const { layer, item, media, start, length } of VideoForgeProject.placedLayers(editor.project)) {
+            const [num, den = 1] = media.fps.split('/').map(Number);
+            const rate = num / den;
+            if (!lists.has(layer.id)) lists.set(layer.id, []);
+            lists.get(layer.id).push({ id: item.id, item, media, layer, rate, file: editor.fileOf(item.mediaId), start: editor.seconds(start), length: editor.seconds(length), from: item.inFrame / rate });
+        }
+        return lists;
+    },
+
+    clipOf(id) { return this.list().find(clip => clip.id === id) || [...this.layerLists().values()].flat().find(clip => clip.id === id); },
+
     // ─── Zoom ───────────────────────────────────────────────────────
-    fitScale(seconds = this.total) { return seconds ? Math.max(1, this.width - 2) / seconds : 0; },
+    fitScale(seconds = this.length) { return seconds ? Math.max(1, this.width - 2) / seconds : 0; },
 
     fit() {
         this.fitted = true;
-        this.fitFor = this.total;
+        this.fitFor = this.length;
         $('tlView').scrollLeft = 0;
         this.render();
     },
@@ -72,7 +90,7 @@ const timeline = {
     zoom(factor) {
         const view = $('tlView');
         const longest = Math.max(0, ...this.list().map(({ media }) => (media ? media.duration / 1e6 : 0))); // room to pull a clip out again
-        const least = Math.min(this.scale, this.fitScale(Math.max(this.total, longest)));
+        const least = Math.min(this.scale, this.fitScale(Math.max(this.length, longest)));
         const next = Math.max(least, Math.min(this.fps * 24, this.scale * factor)); // at most 24 pixels for one frame
         let at = this.time * this.scale - view.scrollLeft;
         if (at < 0 || at > this.width) at = this.width / 2;
@@ -85,7 +103,7 @@ const timeline = {
 
     /** A clip was added. The view that showed everything still does. */
     grown() {
-        if (this.fitted) this.fitFor = this.total;
+        if (this.fitted) this.fitFor = this.length;
         this.plan();
     },
 
@@ -125,6 +143,7 @@ const timeline = {
         const { state, ready, empty, selected, canUndo, canRedo, progress, error } = editor;
         $('editTools').hidden = !ready;
         $('trackName').textContent = state === 'sound' ? 'Sound' : 'Video';
+        this.showLayerButton();
         $('undoBtn').disabled = !canUndo;
         $('redoBtn').disabled = !canRedo;
         $('splitBtn').disabled = empty;
@@ -139,13 +158,13 @@ const timeline = {
             cancelled: 'Your cuts can only be shown after the video is checked. Press Try again.',
             error: `Your cuts cannot be shown: ${error}`,
         }[state]) || {
-            missing: 'A video is missing. Your cuts are safe, but nothing can be exported.',
+            missing: 'A file is missing. Your cuts are safe, but nothing can be exported.',
             waiting: 'Waiting to check the video for cutting. You can play and export it now.',
             running: 'Checking the video for cutting. You can play and export it now.',
             cancelled: 'Cutting is off for this video. You can still play and export it.',
             error: `This video cannot be cut: ${error}`,
-            sound: 'Sound files cannot be cut yet. You can still play and export this one.',
-        }[state] || '';
+            sound: 'Import a video to use this as a layer. You can play and export it on its own.',
+        }[state] || this.layerNote();
         $('editStatus').hidden = !text;
         if ($('editText').textContent !== text) $('editText').textContent = $('editText').title = text; // read out once
         $('editBar').hidden = !working;
@@ -161,7 +180,7 @@ const timeline = {
     },
 
     render() {
-        const { total } = this;
+        const { length: total } = this;
         if (!editor.trimming && ((!editor.canUndo && !editor.canRedo) || VideoForgeProject.isUntouched(editor.project))) this.fitFor = total;
         if (this.fitted) this.scale = this.fitScale(this.fitFor);
         const content = Math.ceil(total * this.scale);
@@ -169,18 +188,35 @@ const timeline = {
         this.room = this.drag ? Math.max(this.room, room) : room; // a view that gets shorter would move under the pointer
         $('tlInner').style.width = this.room ? `${this.room}px` : '100%';
         const list = this.list();
-        this.renderClips(list);
+        const lists = this.layerLists();
+        const gone = new Set(this.clips.keys());
+        const wanted = [];
+        this.renderRows(lists);
+        for (const layer of editor.layered ? editor.project.layers : []) if (!layer.main) this.renderClips(lists.get(layer.id) || [], this.rows.get(layer.id).lane, gone, wanted);
+        this.renderClips(list, $('lane'), gone, wanted);
+        this.removeClips(gone);
+        pictures.want(wanted);
         this.renderHandles(list);
         this.renderRuler();
-        this.renderWave(list);
+        this.renderWave($('wave'), list);
+        for (const [id, { wave }] of this.rows) if (wave) this.renderWave(wave, lists.get(id) || []);
+        this.renderOutside();
         this.renderPlayhead();
+    },
+
+    /** The rest of the layers after the end of the main video. */
+    renderOutside() {
+        const { total, length } = this;
+        $('outside').hidden = length - total < 1e-6;
+        $('outside').style.transform = `translateX(${total * this.scale}px)`;
+        $('outside').style.width = `${(length - total) * this.scale}px`;
     },
 
     renderPlayhead() {
         const { time, total } = this;
         const head = $('playhead');
         head.hidden = !total;
-        head.style.transform = `translateX(${time * this.scale}px)`;
+        head.style.transform = `translate(${time * this.scale}px, ${$('tlView').scrollTop}px)`;
         if (player.edited || editor.state === 'missing') {
             $('timeNow').textContent = formatClock(time);
             $('timeTotal').textContent = `of ${formatClock(total)}`;
@@ -190,17 +226,16 @@ const timeline = {
         head.setAttribute('aria-valuetext', `${formatClock(time)} of ${formatClock(total)}${editor.project ? `, frame ${editor.position + 1}` : ''}`);
     },
 
-    renderClips(list) {
+    /** gone: ids of clips that are not there any more. wanted: gets the pictures that have to be loaded. */
+    renderClips(list, lane, gone, wanted) {
         const focused = document.activeElement;
-        const gone = new Set(this.clips.keys());
         const view = [$('tlView').scrollLeft - 200, $('tlView').scrollLeft + this.width + 200];
-        const wanted = [];
         for (const [i, clip] of list.entries()) {
             gone.delete(clip.id);
             const entry = this.clips.get(clip.id) || this.makeClip(clip.id);
             const { node } = entry;
             const left = clip.start * this.scale;
-            const width = Math.max(1, clip.length * this.scale - (list.length > 1 ? 2 : 0));
+            const width = Math.max(1, clip.length * this.scale - (list.length > 1 || clip.layer ? 2 : 0));
             node.style.transform = `translateX(${left}px)`;
             node.style.width = `${width}px`;
             const isSelected = clip.id === editor.selected;
@@ -210,35 +245,38 @@ const timeline = {
             const length = formatClock(clip.length);
             if (editor.project) {
                 node.setAttribute('aria-pressed', isSelected);
-                node.setAttribute('aria-label', `Clip ${i + 1} of ${list.length}, ${clip.media.name}, ${length}`);
+                node.setAttribute('aria-label', `Clip ${i + 1} of ${list.length}${clip.layer ? ` in the layer ${clip.layer.name}` : ''}, ${clip.media.name}, ${length}`);
             }
             const outside = Boolean(clip.item && clip.item.outFrame > clip.media.frames);
             const missing = clip.file?.state === 'missing';
             node.classList.toggle('broken', missing || outside);
+            node.classList.toggle('sound', clip.media?.kind === 'sound');
             const note = missing ? 'Missing: ' : outside ? 'After the end: ' : '';
             if (note) node.setAttribute('aria-label', `${note}clip ${i + 1} of ${list.length}, ${length}`);
             const { name } = clip.media || editor.current;
             entry.name.textContent = note + name;
             entry.length.textContent = length;
-            node.title = editor.project && list.length > 1 ? `${name}. Drag to move. Ctrl+Left and Ctrl+Right also move the selected clip.` : '';
+            node.title = clip.layer ? `${name}. Drag to move. Ctrl+Left and Ctrl+Right also move the selected clip.` : editor.project && list.length > 1 ? `${name}. Drag to move. Ctrl+Left and Ctrl+Right also move the selected clip.` : '';
             // The name stays in view when the start of the clip is not
             const hidden = Math.max(0, $('tlView').scrollLeft - TIMELINE_SIDE - left);
             entry.label.style.transform = `translateX(${Math.max(0, Math.min(hidden, width - 200))}px)`;
             // The same order as on the screen, for the Tab key
-            if ($('lane').children[i] !== node) $('lane').insertBefore(node, $('lane').children[i] ?? null);
+            if (lane.children[i] !== node) lane.insertBefore(node, lane.children[i] ?? null);
             // After a split, the new clip is selected. The keyboard goes with it.
             if (isSelected && document.activeElement !== node && document.activeElement.classList.contains('clip')) node.focus();
             this.renderDamage(entry, clip);
             wanted.push(...this.placePictures(entry, clip, left, width, view));
         }
-        if (focused !== document.activeElement && focused.isConnected && focused.closest('.clip')) focused.focus(); // it was put at another place
+        if (document.activeElement === document.body && focused.isConnected && focused.closest('.clip')) focused.focus(); // it was put at another place
+    },
+
+    removeClips(gone) {
         for (const id of gone) {
             const { node } = this.clips.get(id);
             if (node.contains(document.activeElement)) $('playhead').focus({ focusVisible: true });
             node.remove();
             this.clips.delete(id);
         }
-        pictures.want(wanted);
     },
 
     makeClip(id) {
@@ -273,7 +311,7 @@ const timeline = {
     placePictures(entry, clip, left, width, [viewStart, viewEnd]) {
         const size = Math.max(50, entry.pictures.clientHeight) * pictures.shape(clip.media);
         const tiles = [];
-        if (clip.media && !clip.file?.found) return []; // missing, or not counted yet
+        if (clip.media && (!clip.file?.found || clip.media.kind === 'sound')) return []; // missing, or not counted yet
         if (!editor.project) {
             for (let i = 0; i < 12; i++) tiles.push({ url: `/api/frame/${player.id}/${i}`, x: i * width / 12, width: width / 12 });
         } else {
@@ -314,13 +352,17 @@ const timeline = {
     },
 
     renderHandles(list) {
-        const clip = editor.ready && list.find(({ id }) => id === editor.selected);
+        const { chosen } = editor;
+        const clip = editor.ready && chosen && !chosen.layer.locked && (chosen.layer.main ? list.find(({ id }) => id === chosen.item.id) : this.clipOf(chosen.item.id));
+        const lane = clip && (chosen.layer.main ? $('lane') : this.rows.get(chosen.layer.id).lane);
         for (const [id, edge] of [['trimIn', 'in'], ['trimOut', 'out']]) {
             const handle = $(id);
             if (!clip && handle === document.activeElement) $('playhead').focus();
             handle.hidden = !clip;
             if (!clip) continue;
-            const width = Math.max(1, clip.length * this.scale - (list.length > 1 ? 2 : 0));
+            const width = Math.max(1, clip.length * this.scale - (list.length > 1 || clip.layer ? 2 : 0));
+            handle.style.top = editor.layered ? `${lane.offsetTop + lane.parentNode.offsetTop * (lane.parentNode !== $('tlInner'))}px` : '';
+            handle.style.height = editor.layered ? `${lane.offsetHeight}px` : '';
             const outside = width < 40 ? 12 : 0; // a small clip has no room for them
             const x = clip.start * this.scale + (edge === 'in' ? -outside : width - 12 + outside);
             handle.style.transform = `translateX(${Math.max(0, x)}px)`;
@@ -332,7 +374,7 @@ const timeline = {
     },
 
     renderRuler() {
-        const { scale, total } = this;
+        const { scale, length: total } = this;
         if (!total) return $('ruler').replaceChildren();
         const steps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 18000, 36000];
         const step = steps.find(seconds => seconds * scale >= 84) || steps.at(-1);
@@ -350,8 +392,7 @@ const timeline = {
         $('ruler').replaceChildren(...ticks);
     },
 
-    renderWave(list) {
-        const canvas = $('wave');
+    renderWave(canvas, list) {
         const width = $('tlView').clientWidth;
         const density = window.devicePixelRatio || 1;
         const waves = list.filter(({ file }) => file?.wave);
@@ -381,7 +422,7 @@ const timeline = {
     /** The loudness of the files that are used, 100 values for each second. One after the other. */
     async loadWaves() {
         if (this.loadingWave) return;
-        const file = editor.used.find(({ found, waveAsked }) => found?.hasSound && !waveAsked);
+        const file = editor.allUsed.find(({ found, waveAsked, state, copied }) => (found?.hasSound || (state === 'sound' && copied === 'ready')) && !waveAsked);
         if (!file) return;
         this.loadingWave = file.waveAsked = true;
         try {
@@ -390,6 +431,245 @@ const timeline = {
         } catch (err) { /* only decoration */ }
         this.loadingWave = false;
         if (editor.ready) this.loadWaves();
+    },
+
+    // ─── Layers ─────────────────────────────────────────────────────
+    /** What the player says about the layers now, or an empty text. */
+    layerNote() {
+        if (!editor.layered || !editor.cut?.layers) return '';
+        if (editor.copyingSounds) return 'Reading the sound of the layers. Until then, only the main video is heard.';
+        if (editor.playing && editor.cut.layers.tooMany) return `Only the ${LayerPlayer.MOST} layers in front are shown here. The export has all of them.`;
+        if (editor.playing && editor.cut.layers.level) return 'The layers play in lower quality, to keep up. The export is not affected.';
+        return '';
+    },
+
+    showLayerButton() {
+        const isOpen = editor.state !== 'none' && editor.state !== 'sound' && (editor.current?.info?.video || Boolean(editor.history));
+        $('layerTools').hidden = !isOpen;
+        if ($('tracks').classList.contains('layered') === editor.layered) return;
+        $('tracks').classList.toggle('layered', editor.layered);
+        panels.render(); // it is higher with layers
+    },
+
+    /** The names on the left and a lane for each layer. Without layers there is only the lane of the video. */
+    renderRows(lists) {
+        const layers = editor.layered ? editor.project.layers : [];
+        $('layerNames').hidden = !layers.length;
+        $('trackHead').hidden = layers.length > 0;
+        $('layerCount').textContent = `${layers.length} ${layers.length === 1 ? 'layer' : 'layers'}`;
+        const gone = new Set(this.rows.keys());
+        for (const [i, layer] of layers.entries()) {
+            gone.delete(layer.id);
+            const entry = this.rows.get(layer.id) || this.makeRow(layer);
+            const isChosen = layer.items.some(({ id }) => id === editor.selected);
+            const { head, name, buttons, lane, row } = entry;
+            name.textContent = layer.name;
+            entry.select.title = `${layer.name}. Drag up or down to change what is in front. Ctrl+Up and Ctrl+Down also do it.`;
+            entry.select.setAttribute('aria-label', `Layer ${i + 1} of ${layers.length}, ${layer.name}${layer.locked ? ', locked' : ''}`);
+            entry.select.setAttribute('aria-pressed', isChosen);
+            head.classList.toggle('chosen', isChosen);
+            for (const [key, button] of Object.entries(buttons)) {
+                const [on, off, icons] = this.LAYER_BUTTONS[key];
+                button.setAttribute('aria-pressed', layer[key]);
+                button.title = layer[key] ? off : on;
+                button.setAttribute('aria-label', `${layer[key] ? off : on} ${layer.name}`);
+                const path = icons[Number(layer[key])];
+                if (button.dataset.path !== path) {
+                    button.dataset.path = path;
+                    button.querySelector('path').setAttribute('d', path);
+                }
+            }
+            lane.classList.toggle('locked', layer.locked);
+            lane.classList.toggle('off', layer.hidden || (layer.type === 'sound' && layer.muted));
+            if ($('layerHeads').children[i] !== head) $('layerHeads').insertBefore(head, $('layerHeads').children[i] ?? null);
+            // The lanes lie in the same order, and the main video has a second node for its wave
+            const nodes = layers.slice(0, i).reduce((sum, { main }) => sum + (main ? 2 : 1), 1); // the ruler is the first one
+            if ($('tlInner').children[nodes] !== row) {
+                $('tlInner').insertBefore(row, $('tlInner').children[nodes]);
+                if (layer.main) row.after($('wave'));
+            }
+        }
+        for (const id of gone) {
+            const { head, row, lane } = this.rows.get(id);
+            if (head.contains(document.activeElement)) $('playhead').focus();
+            head.remove();
+            if (lane === $('lane')) lane.classList.remove('locked', 'off');
+            else row.remove();
+            this.rows.delete(id);
+        }
+        const others = layers.filter(({ main }) => !main).length * 48;
+        $('tracks').style.setProperty('--others', `${others}px`);
+    },
+
+    /** [to switch it on, to switch it off, [icon off, icon on]] */
+    LAYER_BUTTONS: {
+        hidden: ['Hide', 'Show', ['M2 12s4-6.5 10-6.5S22 12 22 12s-4 6.5-10 6.5S2 12 2 12zM12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6z', 'M4 5l16 14M9.5 6a10 10 0 0 1 2.5-.4C18 5.6 22 12 22 12a17 17 0 0 1-3 3.6M6 8a17 17 0 0 0-4 4s4 6.4 10 6.4a10 10 0 0 0 3.6-.7']],
+        muted: ['Mute', 'Unmute', ['M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11', 'M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM16 9.5l5 5M21 9.5l-5 5']],
+        locked: ['Lock', 'Unlock', ['M6 11h12v9H6zM9 11V8a3 3 0 0 1 5.8-1', 'M6 11h12v9H6zM9 11V8a3 3 0 0 1 6 0v3']],
+    },
+    LAYER_ICONS: { video: 'M3 5h18v14H3zM12 12h7v5h-7z', sound: 'M9 18V6l10-2v12M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM19 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z', main: 'M3 5h18v14H3zM10 9l5 3-5 3z' },
+
+    icon(path, size = 16) {
+        const icon = $('layerIcon').content.firstElementChild.cloneNode(true);
+        icon.setAttribute('width', size);
+        icon.setAttribute('height', size);
+        icon.firstElementChild.setAttribute('d', path);
+        return icon;
+    },
+
+    makeRow(layer) {
+        const button = (key) => {
+            const node = el('button', { type: 'button', className: 'layer-button' }, this.icon(''));
+            node.dataset.path = '-';
+            node.addEventListener('click', () => {
+                const now = editor.project?.layers.find(({ id }) => id === layer.id);
+                if (now) editor.setLayer(layer.id, { [key]: !now[key] });
+            });
+            return node;
+        };
+        const keys = layer.type === 'sound' ? ['muted', 'locked'] : ['hidden', 'muted', 'locked'];
+        const entry = { name: el('span'), buttons: Object.fromEntries(keys.map(key => [key, button(key)])), wave: null };
+        entry.select = el('button', { type: 'button', className: 'layer-name' }, this.icon(this.LAYER_ICONS[layer.main ? 'main' : layer.type]), entry.name);
+        entry.head = el('div', { className: `layer-head${layer.main ? ' main' : ''}`, role: 'group' }, entry.select, ...Object.values(entry.buttons));
+        entry.head.dataset.layer = layer.id;
+        if (layer.main) entry.lane = entry.row = $('lane');
+        else {
+            entry.lane = el('div', { className: 'lane' });
+            entry.row = el('div', { className: 'layer-row' }, entry.lane);
+            if (layer.type === 'sound') {
+                entry.wave = el('canvas', { className: 'wave' });
+                entry.wave.setAttribute('aria-hidden', 'true');
+                entry.row.append(entry.wave);
+            }
+        }
+        entry.lane.dataset.layer = layer.id;
+        this.rows.set(layer.id, entry);
+        return entry;
+    },
+
+    /** Select the clip of a layer that is at the playhead, or its first one. */
+    selectLayer(layerId) {
+        const layer = editor.project.layers.find(({ id }) => id === layerId);
+        const at = layer.main ? VideoForgeProject.frameAt(editor.project, editor.position)?.item : layer.items.find(item => editor.frameOfLayer(item));
+        const item = at || layer.items[0];
+        if (!item) return;
+        editor.select(item.id);
+        this.render();
+        this.reveal(item.id);
+    },
+
+    /** Bring a clip and its layer into view. */
+    reveal(id) {
+        this.render();
+        const clip = this.clipOf(id);
+        const view = $('tlView');
+        const { lane } = this.rows.get(clip?.layer?.id) || {};
+        if (!lane) return;
+        const top = lane.parentNode.offsetTop;
+        const { offsetHeight: ruler } = $('ruler');
+        if (top - ruler < view.scrollTop) view.scrollTop = top - ruler;
+        else if (top + lane.offsetHeight > view.scrollTop + view.clientHeight) view.scrollTop = top + lane.offsetHeight - view.clientHeight + 4;
+        const [left, right] = [clip.start * this.scale, (clip.start + clip.length) * this.scale];
+        if (right < view.scrollLeft + 40 || left > view.scrollLeft + this.width - 40) view.scrollLeft = left - 40;
+        this.said(`${clip.layer.name}, at ${formatClock(clip.start)}`);
+    },
+
+    /** For a screen reader. */
+    said(text) { $('moveText').textContent = text; },
+
+    /** Drag the name of a layer up or down. A click selects its clip. */
+    dragLayer(e, layerId) {
+        const heads = $('layerHeads');
+        const startY = e.clientY;
+        const places = () => [...heads.children].map(node => node.getBoundingClientRect());
+        const index = editor.project.layers.findIndex(({ id }) => id === layerId);
+        let place = null;
+        heads.setPointerCapture(e.pointerId);
+        const move = ({ clientY }) => {
+            if (place === null && Math.abs(clientY - startY) < MOVE_DISTANCE) return;
+            const { locked, name } = editor.project.layers[index];
+            if (locked) {
+                showToast(`The layer ${name} is locked.`);
+                return end(false);
+            }
+            const names = $('layerNames').getBoundingClientRect();
+            if (clientY > names.bottom - 16) $('tlView').scrollTop += 12;
+            if (clientY < names.top + 40) $('tlView').scrollTop -= 12;
+            const boxes = places();
+            const border = boxes.filter(({ top, height }) => clientY > top + height / 2).length;
+            place = border > index ? border - 1 : border;
+            const at = boxes[Math.min(border, boxes.length - 1)];
+            $('layerLanding').hidden = place === index;
+            $('layerLanding').style.top = `${(border === boxes.length ? at.bottom : at.top) - heads.getBoundingClientRect().top - 3}px`;
+            this.rows.get(layerId).head.classList.add('leaving');
+        };
+        const end = (keep) => {
+            heads.removeEventListener('pointermove', move);
+            heads.removeEventListener('pointerup', up);
+            heads.removeEventListener('pointercancel', cancel);
+            document.removeEventListener('keydown', escape, true);
+            $('layerLanding').hidden = true;
+            this.rows.get(layerId)?.head.classList.remove('leaving');
+            if (!keep) return;
+            if (place === null) return this.selectLayer(layerId);
+            if (place !== index) editor.moveLayer(layerId, place);
+        };
+        const up = () => end(true);
+        const cancel = () => end(false);
+        const escape = (key) => { if (key.key === 'Escape') { key.stopPropagation(); end(false); } };
+        heads.addEventListener('pointermove', move);
+        heads.addEventListener('pointerup', up);
+        heads.addEventListener('pointercancel', cancel);
+        document.addEventListener('keydown', escape, true);
+    },
+
+    /** Move a clip of a layer in time. The clip itself follows the pointer. A click puts the playhead there. */
+    dragLayerClip(e, id) {
+        const { clientX: startX, clientY: startY } = e;
+        const from = this.timeAtFree(startX);
+        const { start, layer } = VideoForgeProject.placedLayers(editor.project).find(({ item }) => item.id === id);
+        let isMoving = false;
+        this.startDrag(e, {
+            edge: () => (isMoving ? MOVE_EDGE : 0),
+            move: (clientX, clientY = startY) => {
+                if (!isMoving && Math.hypot(clientX - startX, clientY - startY) < MOVE_DISTANCE) return;
+                if (!isMoving) {
+                    if (layer.locked) {
+                        showToast(`The layer ${layer.name} is locked.`);
+                        return this.endDrag(false);
+                    }
+                    if (!editor.startChange(id)) return this.endDrag(false);
+                    isMoving = true;
+                    $('tlView').classList.add('moving');
+                }
+                editor.tryChange(project => VideoForgeProject.moveTo(project, id, start + Math.round((this.timeAtFree(clientX) - from) * this.fps)), { isPlace: true });
+            },
+            end: (keep) => {
+                $('tlView').classList.remove('moving');
+                if (isMoving) return editor.endChange(keep);
+                if (keep) this.clickAt(startX);
+            },
+        });
+    },
+
+    /** Put the playhead where a clip was clicked. */
+    clickAt(clientX) {
+        const { playing } = editor;
+        this.clickedAt = clientX;
+        editor.pause();
+        editor.seek(Math.min(editor.frames - 1, Math.floor(this.timeAt(clientX) * this.fps + 0.001)));
+        if (playing) editor.toggle();
+    },
+
+    /** The menu of Add layer: files from Media, or another one. */
+    openLayerMenu(anchor) {
+        const files = (isSound) => editor.listed.filter(file => file.state !== 'missing' && media.isSound(file) === isSound)
+            .map(file => ({ label: file.name, action: () => editor.addLayer(file) }));
+        openMenu(anchor, [
+            { heading: 'Video on top' }, ...files(false), { label: 'Choose a video file', action: () => chooseLayerFile('video') },
+            null,
+            { heading: 'Sound' }, ...files(true), { label: 'Choose a sound file', action: () => chooseLayerFile('sound') },
+        ]);
     },
 
     // ─── Dragging ───────────────────────────────────────────────────
@@ -461,7 +741,20 @@ const timeline = {
 
     showLanding(border) {
         $('landing').hidden = border === null;
+        $('landing').style.top = editor.layered ? `${$('lane').offsetTop - 6}px` : '';
+        $('landing').style.bottom = editor.layered ? 'auto' : '';
+        $('landing').style.height = editor.layered ? `${$('lane').offsetHeight + 6}px` : '';
         if (border !== null) $('landing').style.transform = `translateX(${([...this.list().map(clip => clip.start), this.total][border]) * this.scale}px)`;
+    },
+
+    /** Where a file from Media starts in a layer. e: of the pointer, or null. */
+    showDrop(e) {
+        if (!e) {
+            $('dropLine').hidden = true;
+            return;
+        }
+        $('dropLine').hidden = false;
+        $('dropLine').style.transform = `translateX(${this.timeAt(e.clientX) * this.scale}px)`;
     },
 
     /** Drag a clip to another place, or just click it to put the playhead there. */
@@ -481,6 +774,7 @@ const timeline = {
             ghost.removeAttribute('role');
             ghost.setAttribute('aria-hidden', 'true');
             delete ghost.dataset.clip;
+            ghost.style.top = `${$('lane').offsetTop}px`;
             $('tlInner').append(ghost);
             node.classList.add('leaving');
             $('tlView').classList.add('moving');
@@ -489,6 +783,10 @@ const timeline = {
             edge: () => (ghost ? MOVE_EDGE : 0),
             move: (clientX, clientY = startY) => {
                 if (!ghost && Math.hypot(clientX - startX, clientY - startY) < MOVE_DISTANCE) return;
+                if (!ghost && VideoForgeProject.mainLayer(editor.project).locked) {
+                    showToast(`The layer ${VideoForgeProject.mainLayer(editor.project).name} is locked.`);
+                    return this.endDrag(false);
+                }
                 if (!ghost) begin();
                 ghost.style.transform = `translateX(${(list[index].start + this.timeAtFree(clientX) - from) * this.scale}px)`;
                 const border = this.borderAt(clientX);
@@ -503,11 +801,7 @@ const timeline = {
                 $('landing').hidden = true;
                 if (!keep) return;
                 if (ghost) return editor.move(id, place);
-                const { playing } = editor;
-                this.clickedAt = startX;
-                editor.pause();
-                editor.seek(Math.min(editor.frames - 1, Math.floor(this.timeAt(startX) * this.fps + 0.001)));
-                if (playing) editor.toggle();
+                this.clickAt(startX);
             },
         });
     },
@@ -527,7 +821,7 @@ const timeline = {
         const id = editor.selected;
         if (!editor.startTrim(id, edge)) return;
         const { item } = VideoForgeProject.find(editor.project, id);
-        const { rate } = this.list().find(clip => clip.id === id);
+        const { rate } = this.clipOf(id);
         const first = edge === 'in' ? item.inFrame : item.outFrame;
         const from = this.timeAtFree(e.clientX);
         this.startDrag(e, {
@@ -603,15 +897,17 @@ $('tlView').addEventListener('pointerdown', (e) => {
     const handle = e.target.closest('.trim');
     if (handle) return timeline.dragHandle(e, handle === $('trimIn') ? 'in' : 'out');
     const clip = e.target.closest('.clip');
-    const canMove = clip && editor.ready && editor.clips.length > 1 && !timeline.isAtPlayhead(e.clientX);
+    const isInLayer = Boolean(clip?.closest('.layer-row'));
+    const canMove = clip && editor.ready && (isInLayer || editor.clips.length > 1) && !timeline.isAtPlayhead(e.clientX);
     if (editor.ready) editor.select(clip?.dataset.clip ?? null);
-    if (canMove) timeline.dragClip(e, clip.dataset.clip);
+    if (canMove && isInLayer) timeline.dragLayerClip(e, clip.dataset.clip);
+    else if (canMove) timeline.dragClip(e, clip.dataset.clip);
     else timeline.dragPlayhead(e);
 });
 $('tlView').addEventListener('pointermove', (e) => {
     if (!timeline.drag) {
         if (Math.abs(e.clientX - timeline.clickedAt) > MOVE_DISTANCE) timeline.clickedAt = null;
-        $('tlView').classList.toggle('at-playhead', editor.ready && editor.clips.length > 1 && timeline.isAtPlayhead(e.clientX));
+        $('tlView').classList.toggle('at-playhead', editor.ready && (editor.layered || editor.clips.length > 1) && timeline.isAtPlayhead(e.clientX));
         return;
     }
     timeline.pointer = e.clientX;
@@ -619,7 +915,26 @@ $('tlView').addEventListener('pointermove', (e) => {
 });
 $('tlView').addEventListener('pointerup', () => timeline.endDrag());
 $('tlView').addEventListener('pointercancel', () => timeline.endDrag(false));
-$('tlView').addEventListener('scroll', () => timeline.plan());
+$('tlView').addEventListener('scroll', () => {
+    $('layerHeads').parentNode.scrollTop = $('tlView').scrollTop;
+    timeline.plan();
+});
+// The names scroll together with their layers, also when the keyboard brings one into view
+$('layerHeads').parentNode.addEventListener('scroll', (e) => { if (Math.abs(e.target.scrollTop - $('tlView').scrollTop) > 1) $('tlView').scrollTop = e.target.scrollTop; });
+$('layerNames').addEventListener('wheel', (e) => { $('tlView').scrollTop += e.deltaY; }, { passive: true });
+$('layerHeads').addEventListener('pointerdown', (e) => {
+    const name = e.target.closest('.layer-name');
+    if (!name || e.button !== 0) return;
+    e.preventDefault(); // no focus ring for the mouse
+    timeline.dragLayer(e, name.parentNode.dataset.layer);
+});
+$('layerHeads').addEventListener('keydown', (e) => {
+    const name = e.target.closest('.layer-name');
+    if (!name || !['Enter', ' '].includes(e.key)) return;
+    e.preventDefault();
+    e.stopPropagation(); // not play
+    timeline.selectLayer(name.parentNode.dataset.layer);
+});
 video.addEventListener('loadeddata', () => timeline.plan());
 new ResizeObserver(() => timeline.plan()).observe($('tlView'));
 
@@ -641,28 +956,36 @@ for (const [id, edge] of [['trimIn', 'in'], ['trimOut', 'out']]) {
     handle.addEventListener('keyup', () => { if (!timeline.drag) editor.endTrim(); });
     handle.addEventListener('blur', () => { if (!timeline.drag) editor.endTrim(); });
 }
-$('lane').addEventListener('focusin', (e) => {
+$('tlInner').addEventListener('focusin', (e) => {
     const clip = e.target.closest('.clip');
     if (clip && editor.ready && !timeline.drag) editor.select(clip.dataset.clip);
 });
 document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && timeline.drag) timeline.endDrag(false);
+    else if (e.key === 'Escape' && editor.changing?.byKeys) editor.endChange(false);
 }, true);
+
+// Holding Ctrl and an arrow is one step, like one drag
+document.addEventListener('keyup', () => { if (editor.changing?.byKeys) editor.endChange(); });
+window.addEventListener('blur', () => { if (editor.changing?.byKeys) editor.endChange(); });
 
 // ─── Buttons ────────────────────────────────────────────────────────
 for (const [id, action] of Object.entries({
     undoBtn: () => editor.undo(), redoBtn: () => editor.redo(), splitBtn: () => editor.split(), deleteBtn: () => editor.remove(),
+    layerBtn: () => timeline.openLayerMenu($('layerBtn')),
     zoomOutBtn: () => timeline.zoom(1 / 1.5), zoomInBtn: () => timeline.zoom(1.5), zoomFitBtn: () => timeline.fit(),
     editCancel: () => editor.cancel().catch(err => showError(err.message)), editRetry: () => editor.prepare(editor.deciding),
 })) $(id).addEventListener('click', action);
 
 editor.onChange = () => {
     timeline.changed();
+    properties.render();
     projectChanged();
 };
 editor.onMove = () => {
     timeline.follow();
     timeline.renderPlayhead();
+    properties.renderBox();
 };
 timeline.showTools();
 player.onTime = () => {
