@@ -40,12 +40,11 @@ const cropper = {
         if (editor.position < place.start || editor.position >= place.start + place.length) editor.seek(place.start);
         Object.assign(this, { id, crop: item.crop || { x: 0, y: 0, width: media.width, height: media.height }, turn: item.turn || 0, picture: null });
         editor.cropping = this;
-        this.video = el('video', { className: 'layer-video', preload: 'auto', playsInline: true, muted: true, tabIndex: -1 });
-        this.video.setAttribute('aria-hidden', 'true');
+        this.video = el('video', { preload: 'auto', playsInline: true, muted: true, tabIndex: -1 });
         this.video.addEventListener('error', () => { if (this.id === id) this.say('This picture could not be read.'); });
         this.source = editor.sourceOf(media.id, {}, null);
         this.video.src = this.source.url;
-        $('cutView').before(this.video);
+        $('players').append(this.video);
         $('cropStage').hidden = false;
         this.say('');
         editor.onChange();

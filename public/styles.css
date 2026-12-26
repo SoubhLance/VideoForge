@@ -218,7 +218,11 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
 .preview.hand:active { cursor: grabbing; }
 .preview.hand .compare input { pointer-events: none; }
 .cut-view { background: #05090c; }
-.preview .layer-video { width: 2px; height: 2px; }
+/* The players that only read frames for the canvas. They have to be on the page to work, but nobody may
+   see them: they are tiny, and the cover over them does not depend on the canvas, its zoom or its size. */
+.players, .players::after { position: absolute; inset: 0; background: #05090c; pointer-events: none; }
+.players::after { content: ''; }
+.preview .players video { width: 2px; height: 2px; }
 .empty {
   position: absolute;
   z-index: 1; /* after the last clip was deleted, the picture is still behind it */

@@ -94,3 +94,29 @@ test('the message tells a blocked player from a file that cannot be shown', asyn
         }
     }
 });
+
+test('the players behind the picture can never be seen, whatever the zoom', () => {
+    const read = name => fs.readFileSync(path.join(__dirname, '..', 'public', name), 'utf8');
+    // Every player of the clips, the layers and the crop is in the one covered box
+    const places = [];
+    const place = name => ({ append: (...nodes) => places.push(...nodes.map(({ tag }) => [name, tag])), before: (...nodes) => places.push(...nodes.map(({ tag }) => [name, tag])) });
+    const sound = { gain: {}, connect: () => sound };
+    class AudioContext { destination = {}; createGain() { return sound; } createMediaElementSource() { return sound; } }
+    const page = vm.createContext({ $: place, AudioContext, SoundPlayer: class {}, el: tag => ({ tag, setAttribute() {}, addEventListener() {} }) });
+    const canvas = { ...place('canvas'), getContext: () => ({}) };
+    page.canvas = canvas;
+    vm.runInContext(`${read('layer-player.js')}\n${read('cut-player.js')}\nnew CutPlayer(canvas, {}).layers.take({ url: 'a' });`, page);
+    assert.deepEqual(places, Array(3).fill(['players', 'video']));
+    assert.match(read('cropper.js'), /\$\('players'\)\.append\(this\.video\)/);
+
+    // The box has a cover of its own, which stays where it is when the canvas gets smaller
+    const css = read('styles.css');
+    const rules = [...css.replace(/\/\*[^]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, names, text]) => [names.split(',').map(name => name.trim()), text]);
+    const rulesFor = name => rules.filter(([names]) => names.includes(name)).map(([, text]) => text).join(';');
+    const cover = rulesFor('.players::after');
+    for (const part of [/position: absolute/, /inset: 0/, /background: #[0-9a-f]{6};/, /content: ''/]) assert.match(cover, part);
+    assert.ok(rules.every(([names, text]) => !names.some(name => name.includes('.players')) || !/transform|--view|opacity|display/.test(text)));
+    const html = read('index.html');
+    const order = ['id="players"', 'id="video"', 'id="cutView"'].map(text => html.indexOf(text));
+    assert.ok(order[0] > 0 && order[0] < order[1] && order[1] < order[2], 'the picture is in front of the cover');
+});

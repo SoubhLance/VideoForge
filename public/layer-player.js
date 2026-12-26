@@ -51,9 +51,8 @@ class LayerPlayer {
         const unused = this.slots.filter(slot => !slot.clip);
         let slot = unused.find(({ url }) => url === clip.url) || (this.slots.length >= LayerPlayer.WAITING ? unused[0] : null);
         if (!slot) {
-            const video = el('video', { className: 'layer-video', preload: 'auto', playsInline: true, muted: true, tabIndex: -1 });
-            video.setAttribute('aria-hidden', 'true');
-            this.canvas.before(video);
+            const video = el('video', { preload: 'auto', playsInline: true, muted: true, tabIndex: -1 });
+            $('players').append(video);
             slot = { video, url: null, clip: null, turn: 0, state: 'free', from: -1, pictures: [], spare: [], at: 0 };
             video.addEventListener('error', () => { if (video.getAttribute('src') && slot.clip) this.onProblem(slot.clip.source); });
             this.slots.push(slot);

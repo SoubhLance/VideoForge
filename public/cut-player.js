@@ -33,9 +33,8 @@ class CutPlayer {
         this.output = this.sound.createGain();
         this.output.connect(this.sound.destination);
         this.slots = [0, 1].map(() => {
-            const video = el('video', { className: 'cut-video', preload: 'auto', playsInline: true, tabIndex: -1 });
-            video.setAttribute('aria-hidden', 'true');
-            canvas.before(video);
+            const video = el('video', { preload: 'auto', playsInline: true, tabIndex: -1 });
+            $('players').append(video);
             const gain = this.sound.createGain();
             gain.gain.value = 0;
             this.sound.createMediaElementSource(video).connect(gain).connect(this.output);
