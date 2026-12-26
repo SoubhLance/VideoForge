@@ -598,7 +598,7 @@ function readLayers(project, jobOf) {
     });
     return {
         known, layers: {
-            project: known, sounds: projects.heardSounds(known), sound: projects.soundFor(known), hasPictures: projects.mainLayer(known).hidden || projects.shownLayers(known).length > 0 || projects.shownTexts(known).length > 0,
+            project: known, sounds: projects.heardSounds(known), sound: projects.soundFor(known), hasPictures: projects.mainLayer(known).hidden || [projects.shownLayers, projects.shownDrawn, projects.shownBlurs].some(shown => shown(known).length > 0),
             files: new Map([...files].map(([id, { job: { inputPath, inputExt, originalName }, map }]) => [id, { file: { inputPath, inputExt, originalName }, map }])),
         },
     };
@@ -664,7 +664,7 @@ function pixelsOf({ join, map: { source } = {} }, { resolution, scale, useAI }) 
  * the page has to draw first. drawn: { clip id: id of its picture, or null }.
  */
 function readTexts({ layers }, drawn, frame) {
-    const shown = layers ? projects.shownTexts(layers.project).map(({ item }) => item.id) : [];
+    const shown = layers ? projects.shownDrawn(layers.project).map(({ item }) => item.id) : [];
     if (!shown.length) return {};
     const texts = new Map();
     for (const id of shown) {

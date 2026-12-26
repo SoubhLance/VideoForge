@@ -632,7 +632,7 @@ async function startExport() {
 }
 
 /**
- * Texts are drawn here, in the size that the server asks for, and with the same code as in the player. Then the
+ * Texts, shapes and drawings are drawn here, in the size that the server asks for, and with the same code as in the player. Then the
  * export does not need the page any more. Throws if a font is missing.
  */
 async function drawTexts(project, { frame, ids }) {
@@ -651,7 +651,7 @@ async function drawTexts(project, { frame, ids }) {
         const place = new URLSearchParams({ left, top, width, height, frameWidth: frame.width, frameHeight: frame.height });
         const res = await fetch(`/api/texts?${place}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: data });
         const answer = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(answer.error || 'A text could not be drawn for the export.');
+        if (!res.ok) throw new Error(answer.error || 'A text or a shape could not be drawn for the export.');
         texts[id] = answer.id;
     }
     return texts;
@@ -660,7 +660,7 @@ async function drawTexts(project, { frame, ids }) {
 async function sendExport(job) {
     let answer = await getJson('/api/convert', job.body);
     if (answer.draw) answer = await getJson('/api/convert', { ...job.body, texts: await drawTexts(job.body.project, answer.draw) });
-    if (!answer.id) throw new Error('The texts could not be drawn for the export. Please try again.');
+    if (!answer.id) throw new Error('The texts and shapes could not be drawn for the export. Please try again.');
     const { id, outputFileName } = answer;
     exported.add(job.fileId);
     addJobRow(id, { ...job, name: outputFileName });
@@ -1140,7 +1140,10 @@ function openGuide() {
         'How do I cut a video?': 'Click a clip in the timeline and drag its ends, or move the playhead and press Split. Delete removes the selected clip and closes the gap. Drag a clip to give it another place. Undo brings everything back, and the original file is never changed.',
         'How do I join videos?': 'Import another video. It waits in Media, which you can turn on and off under View. Press + to add it to the end of the timeline, or drag it to a place. The first clip sets the size and the frame rate. Clips with another shape get black bars, and clips without sound are silent.',
         'How do I put a video or music on top?': 'Move the playhead to the place and press Add layer. Each layer has a row of its own, and the first row is in front. Drag a clip to another time, drag its ends to trim it, and drag the name of a layer up or down to change what is in front. The eye hides, the speaker mutes and the lock protects a layer. Properties has the place, size, opacity and volume. A video on top starts muted. What goes on after the end of the main video is not exported.',
-        'How do I add a title?': 'Move the playhead and press Text. The new title lasts 5 seconds, and you can type at once. Press Enter for another line. Properties has six looks, the fonts, the colours, an outline, a shadow and a background. Drag the title in the picture to move it, or a corner to resize it. In the timeline, drag its ends to change when it is seen. Letters that the chosen font does not have come from another font of the app, also Bengali and Hindi.',
+        'How do I add a title?': 'Move the playhead and press Text beside the picture. The new title lasts 5 seconds, and you can type at once. Press Enter for another line. Properties has six looks, the fonts, the colours, an outline, a shadow and a background. Drag the title in the picture to move it, or a corner to resize it. In the timeline, drag its ends to change when it is seen. Letters that the chosen font does not have come from another font of the app, also Bengali and Hindi.',
+        'How do I draw on the video?': 'The tools are beside the picture. Shape has a box, a circle and an arrow: choose one and drag in the picture. With the pen you draw freely, and lines that follow each other become one drawing. Press Escape or Select when you are done. All of them can be moved, resized, coloured, locked and trimmed like a title.',
+        'How do I hide a face or a number plate?': 'Choose Shape, then Blur box, and drag it over the place. It blurs what is below it for as long as its clip lasts, so drag its ends in the timeline until the whole scene is covered. It stays where it is while things move in the video, so play the scene once and make the box large enough. If you crop or turn the video, the box moves along.',
+        'How do I choose colours?': 'Click a colour in Properties. The picker opens beside the video. The eyedropper takes a colour from the picture, From this video has its main colours, and + saves a colour for all projects. For a title it also says if the words are easy to read there, and Fix it corrects the outline.',
         'How do I make a tall or square video?': 'Choose a Ratio above the picture, such as 9:16. Picture decides if the video gets black bars, loses its edges or is stretched. The size of the export is shown next to it. The zoom buttons on the right only change your view.',
         'How do I crop or turn a video?': 'Click a clip and press Crop. Drag the edges, or press Remove black borders to find them. Rotate turns the picture by 90 degrees. Done keeps the crop, and Escape leaves everything as it was. The first clip decides the size of the export while Ratio is Original.',
         'How do I move the panels?': 'Drag the name of a panel to a side, or onto another panel to make tabs. Drag the edges to resize. The three dots do the same with the keyboard. View has ready layouts, keeps your own one, and Reset layout brings everything back.',
@@ -1157,7 +1160,7 @@ function openGuide() {
 const openShortcuts = () => openDialog('Keyboard shortcuts', factList({
     'Ctrl + O': 'Import, also several files', 'Ctrl + E': 'Export',
     ...(window.videoforge ? { 'Ctrl + N': 'New project', 'Ctrl + Shift + O': 'Open project', 'Ctrl + S': 'Save', 'Ctrl + Shift + S': 'Save as' } : { 'Ctrl + N': 'Clear workspace' }), Space: 'Play or pause', 'Left, Right': 'Move one frame', 'Home, End': 'Go to the start or the end',
-    S: 'Split at the playhead', C: 'Crop the clip', T: 'Add a text', 'Arrows on a crop handle': 'Move the edge, with Shift in larger steps', 'Alt while dragging': 'Do not snap', Delete: 'Delete the selected clip', 'Ctrl + Left, Ctrl + Right': 'Move the selected clip. In a layer: one frame, with Shift 10', 'Ctrl + Up, Ctrl + Down': 'Bring the layer forward or send it back', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
+    S: 'Split at the playhead', C: 'Crop the clip', T: 'Add a text', V: 'Select', P: 'Pen. Tab and the arrows draw without a mouse', R: 'Add a shape or a blur box', 'Arrows on a crop handle': 'Move the edge, with Shift in larger steps', 'Alt while dragging': 'Do not snap', Delete: 'Delete the selected clip', 'Ctrl + Left, Ctrl + Right': 'Move the selected clip. In a layer: one frame, with Shift 10', 'Ctrl + Up, Ctrl + Down': 'Bring the layer forward or send it back', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
     'Left, Right on a trim handle': 'Trim one frame, with Shift 10 frames', 'Arrows on the frame in the picture': 'Move or resize the clip', H: 'Move the view while zoomed in', 'Ctrl + wheel on the picture': 'Shrink or enlarge the view', 'Arrows on a panel edge': 'Resize it, with Shift in larger steps', Esc: 'Stop a drag, close menus and dialogs',
 }));
 
@@ -1212,6 +1215,8 @@ const MENUS = {
                 { label: 'Send the layer back', keys: 'Ctrl+Down', action: () => editor.moveSelectedLayer(1), disabled: !editor.selected },
             ] : []),
             { label: 'Add a text', keys: 'T', action: () => editor.addText(), disabled: editor.empty },
+            { label: 'Add a shape or a blur box', keys: 'R', action: () => tools.choose('shape'), disabled: !tools.canDraw },
+            { label: 'Draw with the pen', keys: 'P', action: () => tools.choose('pen'), disabled: !tools.canDraw },
             { label: 'Add layer', action: () => timeline.openLayerMenu($('layerBtn')) },
             null,
         ] : []),
@@ -1284,7 +1289,13 @@ function editorKey(e) {
     if (e.ctrlKey || e.metaKey) action = { z: e.shiftKey ? 'redo' : 'undo', y: 'redo', arrowleft: 'left', arrowright: 'right', ...(editor.layered && { arrowup: 'front', arrowdown: 'back' }) }[e.key.toLowerCase()];
     else if (e.key === ' ') action = !e.target.closest('button, summary, input:not([type="range"])') && 'toggle';
     else if (e.key.toLowerCase() === 's') action = 'split';
-    else if (e.key.toLowerCase() === 'h') return viewer.toggleHand();
+    else if (['v', 'p', 'r', 'h'].includes(e.key.toLowerCase())) {
+        const name = { v: 'select', p: 'pen', r: 'shape', h: 'hand' }[e.key.toLowerCase()];
+        const button = $('toolStrip').querySelector(`[data-tool="${name}"]`);
+        if (e.repeat || button.disabled || $('toolStrip').hidden) return;
+        e.preventDefault();
+        return tools.choose(name);
+    }
     else if (e.key.toLowerCase() === 'c' && !e.repeat && editor.ready) return cropper.toggle();
     else if (e.key.toLowerCase() === 't' && !e.repeat && editor.ready) {
         e.preventDefault(); // the box has the keyboard now, and must not get this letter

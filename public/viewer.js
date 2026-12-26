@@ -1,5 +1,5 @@
 /**
- * viewer.js - The bar above the picture. Zoom, Fit and Hand only change how the picture is shown here.
+ * viewer.js - The bar above the picture. Zoom and Fit, and the hand in the strip of tools, only change how the picture is shown here.
  * Ratio and Picture change the export: they belong to the project, and are one step for undo.
  */
 const viewer = {
@@ -49,6 +49,7 @@ const viewer = {
         $('viewHand').setAttribute('aria-pressed', this.hand && canMove);
         $('preview').classList.toggle('hand', this.hand && canMove);
         properties.renderBox();
+        tools.render();
     },
 
     step(direction) {
@@ -118,7 +119,7 @@ for (const name of ['ratio', 'picture']) $(name).addEventListener('change', () =
     editor.pick({ [name]: $(name).value });
     projectChanged(); // shows the old one again if it was not possible
 });
-for (const [id, action] of Object.entries({ viewOut: () => viewer.step(-1), viewIn: () => viewer.step(1), viewFit: () => viewer.fit(), viewHand: () => viewer.toggleHand() })) {
+for (const [id, action] of Object.entries({ viewOut: () => viewer.step(-1), viewIn: () => viewer.step(1), viewFit: () => viewer.fit() })) {
     $(id).addEventListener('click', () => {
         const button = document.activeElement;
         action();

@@ -19,6 +19,8 @@
  *          degrees to the right. Without them, all of the picture is seen. seen() is the only place that knows its new shape.
  *          A text has no mediaId. It has the settings of TEXT and STYLE, and counts thousandths of a second like a sound.
  *          How it looks is only decided in text.js, for the player and the export.
+ *          A shape and a drawing are made like a text: see STYLES_OF. Strokes of a drawing are [x, y, x, y, ...], from 0 to
+ *          SPAN across its own box. A shape that is a blur has no picture. It changes what lies below it, see placeBlur().
  *
  * Clips from different files are a join. Its timeline counts frames of the output, and a clip with
  * another frame rate repeats or leaves out pictures. placeClips() is the only place that decides which,
@@ -26,7 +28,7 @@
  */
 const VideoForgeProject = (() => {
     const { FONTS } = typeof module === 'undefined' ? VideoForgeFonts : require('./fonts');
-    const VERSION = 6; // 1: one video, without the facts from displayWidth on. 2: without ratio and picture. 3: only the main layer. 4: without crop and turn. 5: without text
+    const VERSION = 7; // 1: one video, without the facts from displayWidth on. 2: without ratio and picture. 3: only the main layer. 4: without crop and turn. 5: without text. 6: without shapes and drawings
     const RATIOS = { original: null, '16:9': 16 / 9, '1:1': 1, '9:16': 9 / 16, '2.35:1': 2.35 };
     const PICTURES = ['fit', 'fill', 'stretch'];
     const MAX_SIDE = 16384; // what the encoders can do
@@ -37,11 +39,14 @@ const VideoForgeProject = (() => {
         video: { x: [-200, 200, 66], y: [-200, 200, 6], w: [1, 400, 28], angle: [-180, 180, 0], round: [0, 100, 0], opacity: [0, 100, 100], volume: [0, 100, 0] },
         sound: { volume: [0, 100, 100], fadeIn: [0, 3600, 0], fadeOut: [0, 3600, 0] },
         text: { x: [-50, 150, 50], y: [-50, 150, 50], size: [1, 100, 12], angle: [-180, 180, 0], opacity: [0, 100, 100] },
+        // Also the middle. A blur box moves with its clip, so it can end up far outside. strength: only of a blur box
+        shape: { x: [-10000, 10000, 50], y: [-10000, 10000, 50], w: [0.1, 10000, 30], h: [0.1, 10000, 30], angle: [-180, 180, 0], round: [0, 100, 0], opacity: [0, 100, 100], strength: [0, 100, 75] },
+        drawing: { x: [-10000, 10000, 50], y: [-10000, 10000, 50], w: [0.1, 10000, 30], h: [0.1, 10000, 30], angle: [-180, 180, 0], opacity: [0, 100, 100] },
     };
-    /** The four paints of a text: [smallest, largest, when it is added] of their numbers. A paint is null if there is none, and hidden with its eye. */
+    /** The four paints of a text, a shape and a drawing: [smallest, largest, when it is added] of their numbers. A paint is null if there is none, and hidden with its eye. */
     const PAINTS = {
         fill: { opacity: [0, 100, 100], turn: [0, 360, 180] }, // to: a second colour, or empty. turn: of the gradient, 180 is downwards
-        outline: { opacity: [0, 100, 100], width: [1, 30, 6] }, // width and soft are percent of the letters
+        outline: { opacity: [0, 100, 100], width: [1, 30, 6] }, // width and soft are percent of the letters. For shapes see shape.js
         shadow: { opacity: [0, 100, 80], soft: [0, 40, 8] },
         background: { opacity: [0, 100, 100] },
     };
@@ -49,10 +54,14 @@ const VideoForgeProject = (() => {
     const ALIGNS = ['left', 'centre', 'right'];
     const TEXT_KEYS = ['text', 'align', 'font', 'bold', 'italic', ...Object.keys(PAINTS)];
     const MAX_TEXT = 2000; // letters
+    const SHAPES = { box: 'Box', circle: 'Circle', arrow: 'Arrow', blur: 'Blur box' };
+    const SPAN = 10000;
+    const MAX_POINTS = 20000; // of all strokes of a drawing
     const TEXT_SECONDS = 5;
     const TEXT_START = 5e7; // the first frame of a new text, so its start can be pulled to the left too
-    /** What a text is cut from. It has no file. */
-    const TEXT_MEDIA = { id: undefined, kind: 'text', name: 'Text', fps: SOUND_FPS, frames: 1e8, duration: 1e11, hasSound: false, hdr: false };
+    /** What a text, a shape or a drawing is cut from. They have no file. */
+    const drawnMedia = (kind, name) => ({ id: undefined, kind, name, isDrawn: true, fps: SOUND_FPS, frames: 1e8, duration: 1e11, hasSound: false, hdr: false });
+    const DRAWN = { text: drawnMedia('text', 'Text'), shape: drawnMedia('shape', 'Shape'), drawing: drawnMedia('drawing', 'Drawing') };
 
     const paint = (kind, more = {}) => ({
         color: COLOURS[kind], ...Object.fromEntries(Object.entries(PAINTS[kind]).map(([key, [, , usual]]) => [key, usual])), ...(kind === 'fill' ? { to: '' } : {}), hidden: false, ...more,
@@ -95,9 +104,11 @@ const VideoForgeProject = (() => {
 
     // ─── Look things up ─────────────────────────────────────────────
     const mainLayer = (project) => project.layers.find(layer => layer.main);
-    const mediaOf = (project, item) => (typeof item.text === 'string' ? TEXT_MEDIA : project.media.find(media => media.id === item.mediaId));
-    /** What a clip is called: its file, or the first line of a text. */
-    const nameOf = (item, media) => (typeof item.text === 'string' ? item.text.trim().split('\n')[0].slice(0, 60).trim() || 'Empty text' : media.name);
+    const kindOf = (item) => (typeof item.text === 'string' ? 'text' : typeof item.shape === 'string' ? 'shape' : Array.isArray(item.strokes) ? 'drawing' : null);
+    const mediaOf = (project, item) => DRAWN[kindOf(item)] || project.media.find(media => media.id === item.mediaId);
+    const isBlur = (item) => item.shape === 'blur';
+    /** What a clip is called: its file, the first line of a text, or the kind of a shape. */
+    const nameOf = (item, media) => (typeof item.text === 'string' ? item.text.trim().split('\n')[0].slice(0, 60).trim() || 'Empty text' : SHAPES[item.shape] || media.name);
     const lengthOf = (item) => item.outFrame - item.inFrame;
     const totalFrames = (project) => layout(project).total;
     const duration = (project) => toMicroseconds(totalFrames(project), project.output.fps);
@@ -178,7 +189,7 @@ const VideoForgeProject = (() => {
      */
     function placeClips(project, clips, outputFps) {
         const output = placesOf(outputFps);
-        const rates = new Map([...new Set(clips.map(({ mediaId }) => mediaId))].map(id => [id, placesOf((id === undefined ? TEXT_MEDIA : project.media.find(media => media.id === id)).fps)]));
+        const rates = new Map([...new Set(clips.map(({ mediaId }) => mediaId))].map(id => [id, placesOf((id === undefined ? DRAWN.text : project.media.find(media => media.id === id)).fps)]));
         let base = output.num;
         for (const { num } of rates.values()) base = base / divisor(base, num) * num;
         base *= 2n; // so many parts of a second make everything a whole number
@@ -262,7 +273,13 @@ const VideoForgeProject = (() => {
     /** The videos that are seen above or below the main layer, front first. */
     const shownLayers = (project) => shownOf(project, 'video');
     /** The texts that are seen, front first. Nothing is seen of one without letters, or without any paint. */
-    const shownTexts = (project) => shownOf(project, 'text').filter(({ item }) => item.text.trim() && Object.keys(PAINTS).some(key => key !== 'shadow' && item[key] && !item[key].hidden && item[key].opacity > 0));
+    const shownTexts = (project) => shownOf(project, 'text').filter(({ item }) => item.text.trim() && hasPaint(item));
+    const hasPaint = (item) => Object.keys(PAINTS).some(key => key !== 'shadow' && item[key] && !item[key].hidden && item[key].opacity > 0);
+    /** Everything that is seen and is one drawn picture: texts, shapes and drawings, front first. */
+    const shownDrawn = (project) => [...shownTexts(project), ...['shape', 'drawing'].flatMap(type => shownOf(project, type)).filter(({ item }) => !isBlur(item) && hasPaint(item))]
+        .sort((a, b) => project.layers.indexOf(a.layer) - project.layers.indexOf(b.layer));
+    /** The blur boxes, front first. Nothing but the eye of its layer switches one off. */
+    const shownBlurs = (project) => placedLayers(project).filter(({ layer, item, start }) => layer.type === 'shape' && isBlur(item) && !layer.hidden && start < totalFrames(project));
 
     /**
      * Every sound of the result: [{ mediaId, in, out, start, length, early, volume: 0 to 1, fadeIn, fadeOut: in seconds, main }].
@@ -283,7 +300,7 @@ const VideoForgeProject = (() => {
     /** Is there anything besides the picture and the sound of the main layer? If not, the export does not know about layers. */
     function isLayered(project) {
         const { hidden, muted } = mainLayer(project);
-        return hidden || muted || shownLayers(project).length > 0 || shownTexts(project).length > 0 || heardSounds(project).some(({ main }) => !main);
+        return hidden || muted || shownLayers(project).length > 0 || shownDrawn(project).length > 0 || shownBlurs(project).length > 0 || heardSounds(project).some(({ main }) => !main);
     }
 
     /** Only the main layer, with nothing switched off: the page shows no layers then. */
@@ -301,6 +318,36 @@ const VideoForgeProject = (() => {
         return {
             width, height, x: Math.round(size.width * x / 100), y: Math.round(size.height * y / 100),
             angle, radius: round / 100 * Math.min(width, height) / 2, opacity: opacity / 100,
+        };
+    }
+
+    /**
+     * What a blur box hides in a frame, always rounded outwards: { left, top, width, height: in pixels of the frame, columns, rows:
+     * how many blocks it is averaged to, covers(x, y): is this pixel of the frame hidden? null if all of them are }, or null
+     * outside of the frame. frame.shown: as people see it, if its pixels are not square. The number of blocks is the same at every size, so the
+     * export never shows more than the player. They are measured from the box too, so enlarging the clip below shows nothing new.
+     */
+    function placeBlur(frame, { x, y, w, h, angle, strength }) {
+        const shown = frame.shown || frame;
+        const across = frame.width / shown.width;
+        const [middleX, middleY, halfX, halfY] = [shown.width * x / 100, shown.height * y / 100, shown.width * w / 200, shown.height * h / 200];
+        const [cos, sin] = [Math.cos(angle * Math.PI / 180), Math.sin(angle * Math.PI / 180)];
+        const [wide, high] = [Math.abs(halfX * cos) + Math.abs(halfY * sin), Math.abs(halfX * sin) + Math.abs(halfY * cos)];
+        const [from, to] = [[Math.max(0, middleX - wide), Math.max(0, middleY - high)], [Math.min(shown.width, middleX + wide), Math.min(shown.height, middleY + high)]];
+        if (to[0] <= from[0] || to[1] <= from[1]) return null;
+        const block = Math.max(2 * Math.min(halfX, halfY) / (10 - 0.08 * strength), Math.min(shown.width, shown.height) * (0.015 + 0.0003 * strength));
+        const count = (length) => Math.max(1, Math.floor(length / block + 1e-6));
+        const start = (place) => 2 * Math.floor(place / 2 + 1e-9); // the colours have half the size
+        const end = (place, size) => Math.min(size, 2 * Math.ceil(place / 2 - 1e-9));
+        const [left, top] = [start(from[0] * across), start(from[1])];
+        const isTurned = angle % 90 !== 0;
+        return {
+            left, top, width: end(to[0] * across, frame.width) - left, height: end(to[1], frame.height) - top, columns: count(to[0] - from[0]), rows: count(to[1] - from[1]),
+            corners: isTurned ? [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => [a * (halfX + 2 / across), b * (halfY + 2)]).map(([a, b]) => [(middleX + a * cos - b * sin) * across, middleY + a * sin + b * cos]) : null,
+            covers: isTurned ? (column, row) => {
+                const [dx, dy] = [(column + 0.5) / across - middleX, row + 0.5 - middleY];
+                return Math.abs(dx * cos + dy * sin) <= halfX + 2 / across && Math.abs(dy * cos - dx * sin) <= halfY + 2;
+            } : null,
         };
     }
 
@@ -472,7 +519,7 @@ const VideoForgeProject = (() => {
 
     /** A project of an older version, with what it did not know yet. */
     function upgrade(project) {
-        if (![1, 2, 3, 4, 5].includes(project.version)) return project;
+        if (![1, 2, 3, 4, 5, 6].includes(project.version)) return project;
         const picked = project.version === 1 ? { pickedSize: '', pickedFps: '' } : {};
         const shape = project.version >= 3 ? {} : { ratio: 'original', picture: 'fit' };
         const media = project.media.map(one => (project.version === 1 || one.kind === 'sound' ? asMedia(one, one.id) : one));
@@ -608,32 +655,185 @@ const VideoForgeProject = (() => {
     }
 
     /**
-     * Add a text at a frame of the output: in front, or in the layer of the text beside: an id, if there is room.
-     * The new clip is i{nextId}. words: what it says until the user types.
+     * Add a text, a shape or a drawing at a frame of the output: in front, or in the layer of the clip beside: an id, if there is
+     * room. The new clip is i{nextId}. style: see STYLES_OF. looks: some of LOOKS.
      */
-    function addText(project, words, place = 0, beside = null) {
+    function addDrawn(project, type, style, place = 0, beside = null, looks = {}) {
         const { fps } = project.output;
         const start = Math.max(0, Math.round(place));
-        const looks = Object.fromEntries(Object.entries(LOOKS.text).map(([key, [, , usual]]) => [key, usual]));
+        const all = Object.fromEntries(Object.entries(LOOKS[type]).map(([key, [least, most, usual]]) => [key, looks[key] === undefined ? usual : rounded(Math.max(least, Math.min(most, looks[key])))]));
         const item = {
             id: `i${project.nextId}`, inFrame: TEXT_START, outFrame: TEXT_START + TEXT_SECONDS * 1000, start: toMicroseconds(start, fps), in: 0, out: 0,
-            text: words, align: 'centre', ...STYLES.clean.style, ...looks,
+            ...style, ...all,
         };
+        if (!STYLES_OF[type].isValid(item)) return refuse(project, 'This cannot be drawn.');
         const next = { ...project, nextId: project.nextId + 2 };
-        const layer = project.layers.find(({ type, locked, hidden, items }) => type === 'text' && !locked && !hidden && items.some(({ id }) => id === beside));
+        const layer = project.layers.find(({ type: own, locked, hidden, items }) => own === type && !locked && !hidden && items.some(({ id }) => id === beside));
         const { length } = placeClips(project, [item], fps).clips[0];
         const isFree = layer && placedLayers(project).every(one => one.layer !== layer || one.start >= start + length || one.start + one.length <= start);
         if (isFree) return { project: replaceLayer(next, layer, { ...layer, items: [...layer.items, item].sort((a, b) => a.start - b.start) }), problem: null };
-        const added = { id: `l${project.nextId + 1}`, type: 'text', main: false, name: 'Text', muted: false, hidden: false, locked: false, items: [item] };
+        const added = { id: `l${project.nextId + 1}`, type, main: false, name: nameOf(item, DRAWN[type]).slice(0, 60), muted: false, hidden: false, locked: false, items: [item] };
         return { project: settle({ ...next, layers: [added, ...project.layers] }), problem: null };
     }
 
-    /** Change the words or the style of a text, see TEXT_KEYS. */
-    function setText(project, itemId, changes) {
+    /** words: what it says until the user types. */
+    function addText(project, words, place, beside) {
+        const { project: next, problem } = addDrawn(project, 'text', { text: words, align: 'centre', ...STYLES.clean.style }, place, beside);
+        return { project: { ...next, layers: next.layers.map(layer => (project.layers.some(({ id }) => id === layer.id) ? layer : { ...layer, name: 'Text' })) }, problem };
+    }
+
+    /** shape: one of SHAPES. looks: x, y, w, h and angle. A box and a circle are only a line at first, so they do not hide what they show. */
+    function addShape(project, shape, looks, place, beside) {
+        const line = paint('outline', { color: COLOURS.background, width: 5 });
+        return addDrawn(project, 'shape', { shape, fill: shape === 'arrow' ? paint('fill', { color: COLOURS.background }) : null, outline: ['box', 'circle'].includes(shape) ? line : null, shadow: null }, place, beside, looks);
+    }
+
+    // ─── Drawings ───────────────────────────────────────────────────
+    const spin = (x, y, angle) => {
+        const [cos, sin] = [Math.cos(angle * Math.PI / 180), Math.sin(angle * Math.PI / 180)];
+        return [x * cos - y * sin, x * sin + y * cos];
+    };
+    const pairs = (points) => Array.from({ length: points.length / 2 }, (_, i) => [points[2 * i], points[2 * i + 1]]);
+
+    /** Strokes in a box that fits around them: { strokes, x, y, w, h }. strokes: [[[x, y], ...]] in pixels from the point middle, before they are turned. */
+    function boxed(strokes, middle, angle, frame) {
+        const all = strokes.flat();
+        const ends = [0, 1].map(i => all.reduce(([least, most], point) => [Math.min(least, point[i]), Math.max(most, point[i])], [Infinity, -Infinity]));
+        const [centre, size] = [ends.map(([least, most]) => (least + most) / 2), ends.map(([least, most], i) => Math.max(most - least, [frame.width, frame.height][i] / 200))];
+        const [dx, dy] = spin(...centre, angle);
+        return {
+            strokes: strokes.map(points => points.flatMap(point => point.map((value, i) => Math.round(((value - centre[i]) / size[i] + 0.5) * SPAN)))),
+            x: (middle[0] + dx) / frame.width * 100, y: (middle[1] + dy) / frame.height * 100, w: size[0] / frame.width * 100, h: size[1] / frame.height * 100,
+        };
+    }
+
+    /**
+     * Add a line of the pen: to the drawing itemId, or as a new one at a frame of the output. points: [x, y, x, y, ...] in percent of the
+     * frame. Everything that was drawn stays where it is.
+     */
+    function addStroke(project, points, { itemId = null, place = 0, frame = frameSize(project) } = {}) {
+        if (points.length < 2 || points.length % 2 || !points.every(Number.isFinite)) return refuse(project, 'This is not a line.');
+        const drawn = pairs(points).map(([x, y]) => [x / 100 * frame.width, y / 100 * frame.height]);
+        if (itemId === null) {
+            const { strokes, ...looks } = boxed([drawn.map(([x, y]) => [x - frame.width / 2, y - frame.height / 2])], [frame.width / 2, frame.height / 2], 0, frame);
+            return addDrawn(project, 'drawing', { strokes, outline: paint('outline', { color: COLOURS.background, width: 5 }), shadow: null }, place, null, looks);
+        }
+        const { problem, layer, item } = editable(project, itemId);
+        if (problem) return refuse(project, problem);
+        if (layer.type !== 'drawing') return refuse(project, 'This is not a drawing.');
+        const middle = [item.x / 100 * frame.width, item.y / 100 * frame.height];
+        const size = [item.w / 100 * frame.width, item.h / 100 * frame.height];
+        const old = item.strokes.map(stroke => pairs(stroke).map(point => point.map((value, i) => (value / SPAN - 0.5) * size[i])));
+        const { strokes, ...looks } = boxed([...old, drawn.map(([x, y]) => spin(x - middle[0], y - middle[1], -item.angle))], middle, item.angle, frame);
+        const changed = { ...item, strokes, ...Object.fromEntries(Object.entries(looks).map(([key, value]) => [key, rounded(value)])) };
+        if (!STYLES_OF.drawing.isValid(changed)) return refuse(project, 'This drawing is full. Start another one.');
+        return { project: replaceLayer(project, layer, { ...layer, items: layer.items.map(other => (other === item ? changed : other)) }), problem: null };
+    }
+
+    // ─── Blur boxes stay on their clips ─────────────────────────────
+    /** From the whole picture of a clip, 0 to 1 each way, to pixels of the frame: { to(x, y), from(x, y), holds(x, y): is this pixel of the frame in it? } */
+    function lensOf(project, { layer, item, media }, frame) {
+        const { crop, turn = 0 } = item;
+        const cut = crop ? { x: crop.x / media.width, y: crop.y / media.height, width: crop.width / media.width, height: crop.height / media.height } : wholeOf({ width: 1, height: 1 });
+        const box = layer.main ? place(frame, seen(media, item), project.output.picture) : placeLayer(frame, media, item);
+        const angle = layer.main ? 0 : item.angle;
+        const middle = [box.x + box.width / 2, box.y + box.height / 2];
+        const isAcross = turn === 90 || turn === 270;
+        const size = isAcross ? [box.height, box.width] : [box.width, box.height]; // before it was turned
+        const inside = (x, y) => {
+            const [dx, dy] = spin(x - middle[0], y - middle[1], -angle - turn);
+            return [dx / size[0] + 0.5, dy / size[1] + 0.5];
+        };
+        return {
+            to(x, y) {
+                const [dx, dy] = spin(((x - cut.x) / cut.width - 0.5) * size[0], ((y - cut.y) / cut.height - 0.5) * size[1], angle + turn);
+                return [middle[0] + dx, middle[1] + dy];
+            },
+            from(x, y) {
+                const [u, v] = inside(x, y);
+                return [cut.x + u * cut.width, cut.y + v * cut.height];
+            },
+            holds: (x, y) => inside(x, y).every(value => value > -1e-6 && value < 1 + 1e-6),
+        };
+    }
+
+    /** The clips that a blur box lies on, at its middle and its corners, at any time: a list of ids. */
+    function underBlur(project, { layer, item, start, length }) {
+        const frame = frameSize(project);
+        const main = mainLayer(project);
+        const end = Math.min(totalFrames(project), start + length);
+        const below = [
+            ...shownLayers(project).map(one => ({ ...one, order: project.layers.indexOf(one.layer) })),
+            ...(main.hidden ? [] : layout(project).clips.map(({ clip, ...one }) => ({ ...one, layer: main, item: clip, media: mediaOf(project, clip), order: project.layers.indexOf(main) }))),
+        ].filter(one => one.order > project.layers.findIndex(({ id }) => id === layer.id) && one.start < end && one.start + one.length > start).sort((a, b) => a.order - b.order);
+        const lenses = new Map(below.map(one => [one, lensOf(project, one, frame)]));
+        const [halfX, halfY] = [frame.width * item.w / 200, frame.height * item.h / 200];
+        const points = [[0, 0], [-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => spin(a * halfX * 0.999, b * halfY * 0.999, item.angle))
+            .map(([x, y]) => [Math.max(0, Math.min(frame.width, frame.width * item.x / 100 + x)), Math.max(0, Math.min(frame.height, frame.height * item.y / 100 + y))]);
+        const times = new Set([start, ...below.map(one => one.start), ...below.map(one => one.start + one.length)].filter(time => time >= start && time < end));
+        const found = new Set();
+        for (const time of times) {
+            const now = below.filter(one => one.start <= time && one.start + one.length > time);
+            for (const point of points) {
+                const one = now.find(other => lenses.get(other).holds(...point));
+                if (one) found.add(one.item.id);
+            }
+        }
+        return [...found];
+    }
+
+    /**
+     * After an edit that changes where a clip is in the picture: its blur boxes move with it, also in a locked layer, because what they
+     * hide must stay hidden. Returns { project, check: a box lies on several clips, so the user has to look at it }.
+     * grows: a box on several clips becomes large enough for all of them. If not, it stays.
+     */
+    function moveBlurs(before, after, grows = true) {
+        const boxes = shownBlurs({ ...before, layers: before.layers.map(layer => ({ ...layer, hidden: layer.main ? layer.hidden : false })) });
+        const [old, now] = [frameSize(before), frameSize(after)];
+        const moved = new Map();
+        let check = false;
+        for (const box of boxes) {
+            const { item } = box;
+            if (find(after, item.id)?.item !== item && JSON.stringify(find(after, item.id)?.item) !== JSON.stringify(item)) continue;
+            const under = underBlur(before, box).filter(id => find(after, id));
+            const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => spin(a * old.width * item.w / 200, b * old.height * item.h / 200, item.angle)).map(([x, y]) => [old.width * item.x / 100 + x, old.height * item.y / 100 + y]);
+            const places = under.map((id) => {
+                const [from, to] = [lensOf(before, find(before, id), old), lensOf(after, find(after, id), now)];
+                return corners.map(point => to.to(...from.from(...point)));
+            });
+            const isStill = (place) => place.every(([x, y], i) => Math.abs(x / now.width - corners[i][0] / old.width) < 1e-4 && Math.abs(y / now.height - corners[i][1] / old.height) < 1e-4);
+            if (places.every(isStill)) continue;
+            if (under.length > 1) check = true;
+            if (under.length > 1 && !grows) continue;
+            // As it lies on the first clip, and large enough for all
+            const [[ax, ay], [bx, by]] = places[0];
+            const turned = Math.atan2(by - ay, bx - ax) * 180 / Math.PI;
+            const straight = Math.round(turned / 90) * 90;
+            const angle = Math.abs(turned - straight) < 0.01 ? 0 : turned;
+            const flat = places.flat().map(([x, y]) => spin(x, y, -angle));
+            const ends = [0, 1].map(i => [Math.min(...flat.map(point => point[i])), Math.max(...flat.map(point => point[i]))]);
+            const [x, y] = spin((ends[0][0] + ends[0][1]) / 2, (ends[1][0] + ends[1][1]) / 2, angle);
+            const looks = { x: x / now.width * 100, y: y / now.height * 100, w: (ends[0][1] - ends[0][0]) / now.width * 100 + 0.02, h: (ends[1][1] - ends[1][0]) / now.height * 100 + 0.02, angle };
+            moved.set(item.id, Object.fromEntries(Object.entries(looks).map(([key, value]) => [key, rounded(Math.max(LOOKS.shape[key][0], Math.min(LOOKS.shape[key][1], value)))])));
+        }
+        if (!moved.size) return { project: after, check };
+        return { project: settle({ ...after, layers: after.layers.map(layer => (layer.type === 'shape' ? { ...layer, items: layer.items.map(item => (moved.has(item.id) ? { ...item, ...moved.get(item.id) } : item)) } : layer)) }), check };
+    }
+
+    /** An edit that takes the blur boxes along: { project, problem, check }. */
+    const withBlurs = (edit, grows) => (project, ...more) => {
+        const result = edit(project, ...more);
+        if (result.project === project || !project.layers.some(({ items }) => items.some(isBlur))) return result;
+        return { ...result, ...moveBlurs(project, result.project, grows) };
+    };
+
+    /** Change the words or the style of a text, a shape or a drawing, see STYLES_OF. */
+    function setStyle(project, itemId, changes) {
         const { problem, layer, item } = editable(project, itemId);
         if (problem) return refuse(project, problem);
         const changed = { ...item, ...changes };
-        if (layer.type !== 'text' || !Object.keys(changes).every(key => TEXT_KEYS.includes(key)) || !isStyled(changed)) return refuse(project, 'This text cannot be changed like this.');
+        const kind = STYLES_OF[layer.type];
+        if (!kind || !Object.keys(changes).every(key => kind.keys.includes(key)) || !kind.isValid(changed)) return refuse(project, `This ${layer.type} cannot be changed like this.`);
         if (JSON.stringify(changed) === JSON.stringify(item)) return refuse(project, null);
         return { project: replaceLayer(project, layer, { ...layer, items: layer.items.map(other => (other === item ? changed : other)) }), problem: null };
     }
@@ -650,6 +850,19 @@ const VideoForgeProject = (() => {
     const isStyled = ({ text, align, font, bold, italic, ...rest }) => typeof text === 'string' && text.length <= MAX_TEXT && ALIGNS.includes(align) && typeof font === 'string' && Object.hasOwn(FONTS, font)
         && typeof bold === 'boolean' && typeof italic === 'boolean' && Object.keys(PAINTS).every(kind => isPaint(kind, rest[kind]));
 
+    const isStroke = (points) => Array.isArray(points) && points.length >= 2 && points.length % 2 === 0 && points.every(value => Number.isInteger(value) && value >= 0 && value <= SPAN);
+    /** What a text, a shape and a drawing have besides the settings of LOOKS. */
+    const STYLES_OF = {
+        text: { keys: TEXT_KEYS, isValid: isStyled },
+        shape: { keys: ['shape', 'fill', 'outline', 'shadow'], isValid: item => typeof item.shape === 'string' && Object.hasOwn(SHAPES, item.shape) && ['fill', 'outline', 'shadow'].every(kind => isPaint(kind, item[kind])) },
+        drawing: {
+            keys: ['strokes', 'outline', 'shadow'],
+            isValid: ({ strokes, outline, shadow }) => Array.isArray(strokes) && strokes.length > 0 && strokes.length <= MAX_POINTS && strokes.reduce((sum, points) => sum + (points?.length || 0) / 2, 0) <= MAX_POINTS
+                && strokes.every(isStroke) && outline !== null && isPaint('outline', outline) && isPaint('shadow', shadow),
+        },
+    };
+    const rounded = (value) => Math.round(value * 100) / 100;
+
     /** Change settings of a clip, see LOOKS. Values are moved into what is possible. */
     function setLook(project, itemId, looks) {
         const { problem, layer, item } = editable(project, itemId);
@@ -658,7 +871,7 @@ const VideoForgeProject = (() => {
         for (const [key, value] of Object.entries(looks)) {
             const limit = !layer.main && LOOKS[layer.type]?.[key];
             if (!limit || !Number.isFinite(value)) return refuse(project, 'This clip does not have this setting.');
-            changed[key] = Math.round(Math.max(limit[0], Math.min(limit[1], value)) * 100) / 100;
+            changed[key] = rounded(Math.max(limit[0], Math.min(limit[1], value)));
         }
         if (Object.keys(looks).every(key => changed[key] === item[key])) return refuse(project, null);
         return { project: replaceLayer(project, layer, { ...layer, items: layer.items.map(other => (other === item ? changed : other)) }), problem: null };
@@ -735,7 +948,8 @@ const VideoForgeProject = (() => {
     const showOnly = (project, mediaId) => insert(replaceLayer(project, mainLayer(project), { ...mainLayer(project), items: [] }), mediaId);
 
     /** Take a file and all its clips out. */
-    const removeMedia = (project, mediaId) => settle({
+    const removeMedia = (project, mediaId) => withBlurs(() => ({ project: settle(withoutMedia(project, mediaId)) }))(project).project;
+    const withoutMedia = (project, mediaId) => ({
         ...project, media: project.media.filter(({ id }) => id !== mediaId),
         layers: project.layers.map(layer => ({ ...layer, items: layer.items.filter(item => item.mediaId !== mediaId) })).filter(layer => layer.main || layer.items.length),
     });
@@ -866,18 +1080,18 @@ const VideoForgeProject = (() => {
         if (other) return `This version cannot export the layer ${other.name}.`;
         if (outsideOf(project).length) return 'A clip lies after the end of its video. Trim or delete it first.';
         if (!main.items.length) return 'The timeline is empty, so there is nothing to export.';
-        const extra = project.layers.flatMap(layer => layer.items.flatMap(item => Object.keys(item).filter(key => !ITEM_KEYS.includes(key) && !(layer.type === 'video' && ['crop', 'turn'].includes(key)) && (layer.main || !(LOOKS[layer.type][key] || (layer.type === 'text' && TEXT_KEYS.includes(key))))))).at(0);
+        const extra = project.layers.flatMap(layer => layer.items.flatMap(item => Object.keys(item).filter(key => !ITEM_KEYS.includes(key) && !(layer.type === 'video' && ['crop', 'turn'].includes(key)) && (layer.main || !(LOOKS[layer.type][key] || STYLES_OF[layer.type]?.keys.includes(key)))))).at(0);
         if (extra) return `This version cannot export the clip setting ${extra}.`;
         const wanted = outputFor(project);
         if (['width', 'height', 'fps'].some(key => project.output[key] !== wanted[key])) return 'This version cannot change the size or frame rate of a project.';
         if (isLayered(project)) {
-            const shown = target ? [...shownLayers(project), ...shownTexts(project)] : [];
-            if (target && main.hidden && !shown.length) return 'Every video layer is hidden, so there is nothing to see. Show one of them, or export only the sound.';
+            const shown = target ? [...shownLayers(project), ...shownDrawn(project), ...shownBlurs(project)] : [];
+            if (target && main.hidden && !shown.some(({ item }) => !isBlur(item))) return 'Every video layer is hidden, so there is nothing to see. Show one of them, or export only the sound.';
             if (!target && !heardSounds(project).length) return 'Every sound is muted, so there is nothing to export.';
             const bright = shown.length && [...usedMedia(project), ...shown.map(({ media }) => media)].find(media => media.hdr);
-            if (bright) return `${bright.name} is an HDR video. This version cannot combine HDR with a video or a text on top.`;
+            if (bright) return `${bright.name} is an HDR video. This version cannot combine HDR with something on top.`;
             const flash = shown.find(({ length }) => !length);
-            if (flash) return `${flash.item.text ? 'A text' : `A clip of ${flash.media.name}`} is too short for the frame rate of the export. Make it longer or delete it.`;
+            if (flash) return `${flash.media.isDrawn ? `The ${flash.media.kind} ${nameOf(flash.item, flash.media)}` : `A clip of ${flash.media.name}`} is too short for the frame rate of the export. Make it longer or delete it.`;
         }
         if (!isJoin(project) && !(target && (isFramed(project, target) || main.hidden))) return null;
         const { width, height } = frameSize(project, target || {});
@@ -936,8 +1150,9 @@ const VideoForgeProject = (() => {
         for (const item of items) {
             if (!isText(item.id)) return 'A clip in the project is not valid.';
             const layer = layers.find(({ items: own }) => own.includes(item));
-            if (!LOOKS[layer.type]) continue; // a shape, which exportProblem() refuses
-            if (layer.type === 'text' ? item.mediaId !== undefined || !isStyled(item) : item.text !== undefined) return 'A text in the project is not valid.';
+            if (!LOOKS[layer.type]) continue; // of a kind that exportProblem() refuses
+            const own = STYLES_OF[layer.type];
+            if (own ? item.mediaId !== undefined || !own.isValid(item) : ['text', 'shape', 'strokes'].some(key => item[key] !== undefined)) return `${own ? `A ${layer.type}` : 'A clip'} in the project is not valid.`;
             const source = mediaOf(project, item);
             if (!source || source.kind !== layer.type) return 'A clip in the project has no video.';
             if (!layer.main && (!Number.isInteger(item.start) || item.start < 0 || item.start > 1e13)) return 'A clip in the project has no place in the timeline.';
@@ -953,9 +1168,9 @@ const VideoForgeProject = (() => {
     const normalize = (project) => settle(project);
 
     return {
-        VERSION, RATIOS, PICTURES, LAYER_TYPES, LOOKS, PAINTS, ALIGNS, STYLES, TEXT_KEYS, MAX_TEXT, SOUND_FPS, paint, shownTexts, addText, setText, nameOf, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, placedLayers, endOf, pastEnd, shownLayers, heardSounds, isLayered, isPlain,
-        seen, isCut, viewOf, sameView, turnRect, fitCrop, roomyCrop, shareOf, setCrop, shapes, isCropped, placeLayer, smallLayers, allUsed, moveTo, addLayer, setLook, setLayer, moveLayer, whyKeepMedia, totalFrames, duration, find, frameAt, layout, placeOfItem,
-        create, upgrade, trim, split, remove, move, insert, showOnly, removeMedia, pickOutput,
+        VERSION, RATIOS, PICTURES, LAYER_TYPES, LOOKS, PAINTS, ALIGNS, STYLES, TEXT_KEYS, MAX_TEXT, SOUND_FPS, SHAPES, SPAN, STYLES_OF, paint, isBlur, shownTexts, shownDrawn, shownBlurs, placeBlur, underBlur, addText, addShape, addStroke, setStyle, nameOf, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, placedLayers, endOf, pastEnd, shownLayers, heardSounds, isLayered, isPlain,
+        seen, isCut, viewOf, sameView, turnRect, fitCrop, roomyCrop, shareOf, setCrop: withBlurs(setCrop), shapes, isCropped, placeLayer, smallLayers, allUsed, moveTo, addLayer, setLook: withBlurs(setLook, false), setLayer, moveLayer, whyKeepMedia, totalFrames, duration, find, frameAt, layout, placeOfItem,
+        create, upgrade, trim, split, remove: withBlurs(remove), move: withBlurs(move), insert: withBlurs(insert), showOnly, removeMedia, pickOutput: withBlurs(pickOutput),
         createHistory, everywhere, addMedia, drag, commit, cancelDrag, undo, redo, renumber, outsideOf,
         usedMedia, isJoin, place, baseSize, frameSize, isFramed, soundFor, differences, keptParts, placedParts, isUnedited, isUntouched, exportProblem, validate, normalize,
     };

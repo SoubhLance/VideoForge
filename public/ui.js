@@ -73,6 +73,30 @@ function openPopup(anchor, node) {
     popup = { node, anchor };
 }
 
+/**
+ * Fit a long list to the room: below its button, or beside the panel if there is not enough. It never covers the nodes of clear.
+ * most: its height.
+ */
+function fitPopup(clear, most) {
+    if (!popup) return;
+    const { node, anchor } = popup;
+    const at = anchor.getBoundingClientRect();
+    const boxes = clear.filter(one => one.offsetParent).map(one => one.getBoundingClientRect());
+    node.style.maxHeight = `${most}px`;
+    const { width, height } = node.getBoundingClientRect();
+    const isAcross = (left, box) => box.left < left + width && box.right > left;
+    const left = Math.max(10, Math.min(at.left, innerWidth - width - 10));
+    const floor = Math.min(innerHeight - 10, ...boxes.filter(box => isAcross(left, box) && box.bottom > at.bottom).map(box => box.top - 6));
+    const room = floor - at.bottom - 4;
+    if (room >= Math.min(height, 160)) {
+        Object.assign(node.style, { left: `${left}px`, top: `${at.bottom + 4}px`, maxHeight: `${Math.min(most, room)}px` });
+        return;
+    }
+    const panel = (anchor.closest('.place') || anchor).getBoundingClientRect();
+    const beside = panel.left - width - 8 >= 10 ? panel.left - width - 8 : Math.min(innerWidth - width - 10, panel.right + 8);
+    Object.assign(node.style, { left: `${beside}px`, top: `${Math.max(10, Math.min(at.top, innerHeight - height - 10))}px` });
+}
+
 /** items: { label, action, keys: shortcut such as Ctrl+S, checked: one of several, ticked: on or off, disabled } or null for a line */
 function openMenu(anchor, items) {
     const menu = el('div', { role: 'menu' });

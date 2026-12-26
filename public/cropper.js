@@ -22,7 +22,7 @@ const cropper = {
         const target = editor.chosen || VideoForgeProject.frameAt(editor.project, editor.position);
         if (!target) return 'Click a clip first';
         const { layer, media } = VideoForgeProject.find(editor.project, target.item.id);
-        if (media?.kind !== 'video') return `A ${media?.kind === 'text' ? 'text' : 'sound'} cannot be cropped`;
+        if (media?.kind !== 'video') return `A ${media?.kind || 'sound'} cannot be cropped`;
         return layer.locked ? `The layer ${layer.name} is locked. Unlock it first.` : '';
     },
 

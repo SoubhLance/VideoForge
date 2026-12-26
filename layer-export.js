@@ -9,7 +9,8 @@
  * the pipe until their turn, so only one picture of each clip is in memory. If too many clips are seen
  * at once, the pictures of some are saved to the disk first. No program ever gets a list of all clips.
  *
- * Texts have no program. Each is one picture that the page has drawn, see text-export.js.
+ * Texts, shapes and drawings have no program. Each is one picture that the page has drawn, see text-export.js.
+ * A blur box hides what is below it, see blur.js.
  */
 const fs = require('fs');
 const path = require('path');
@@ -21,8 +22,9 @@ const { viewFilters } = require('./crop');
 const { pictureInput } = require('./cut-export');
 const { seenSize } = require('./cut-join');
 const { createTexts, planesOf } = require('./text-export');
+const { blurFilters, maskOf, blurInto } = require('./blur');
 
-// live: clips that are read at the same time. titles: texts that FFmpeg lays on the video itself, each is an input of its own. Changed by the tests
+// live: clips that are read at the same time. titles: texts, shapes and blur boxes that FFmpeg puts on the video itself. Changed by the tests
 const limits = { live: 8, reserveBytes: 2e9, titles: 32 };
 const MAX_TITLE_BYTES = 400e6; // of their pictures, which stay in memory
 const OPEN_BEFORE = 50; // frames before its first picture, so a program has time to start
@@ -187,15 +189,21 @@ function piecesOf({ project: edit, files }, frame, mainBoxes, isMainHidden) {
         .sort((a, b) => b.order - a.order || a.start - b.start); // the one in front is drawn last
 }
 
-/** The texts as pieces without a program: [{ id, picture, order, isBehind, start, end }]. pictures: Map of clip id → picture. */
-function textsOf({ project: edit, texts: pictures }, isMainHidden) {
+/** Texts, shapes and blur boxes as pieces without a program: [{ id, picture or blur, order, isBehind, start, end }]. pictures: Map of clip id → picture. */
+function textsOf({ project: edit, texts: pictures }, frame, isMainHidden) {
     const total = project.totalFrames(edit);
     const main = edit.layers.findIndex(layer => layer.main);
-    return project.shownTexts(edit).map(({ item: { id }, layer, start, length }) => {
-        if (!pictures?.has(id)) throw new Error('A text was not drawn for this export. Please start the export again.');
+    const place = ({ layer, start, length }) => {
         const order = edit.layers.indexOf(layer);
-        return { id, picture: pictures.get(id), order, isBehind: order > main && !isMainHidden, start, end: Math.min(total, start + length) };
-    }).filter(({ picture }) => picture !== null); // it lies outside of the frame
+        return { order, isBehind: order > main && !isMainHidden, start, end: Math.min(total, start + length) };
+    };
+    const drawn = project.shownDrawn(edit).map((one) => {
+        const { id } = one.item;
+        if (!pictures?.has(id)) throw new Error('A text or a shape was not drawn for this export. Please start the export again.');
+        return { id, picture: pictures.get(id), ...place(one) };
+    });
+    const blurs = project.shownBlurs(edit).map(one => ({ id: one.item.id, blur: project.placeBlur(frame, one.item), ...place(one) }));
+    return [...drawn, ...blurs].filter(({ picture, blur }) => picture || blur); // the others lie outside of the frame
 }
 
 /** Which pieces are saved to the disk first, so never too many are read at once. The smallest ones go there. */
@@ -221,7 +229,7 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
     const isMainHidden = project.mainLayer(layered.project).hidden;
     const pieces = piecesOf(layered, frame, mainBoxes, isMainHidden);
     const texts = createTexts(frame);
-    const all = [...pieces, ...textsOf(layered, isMainHidden)].sort((a, b) => b.order - a.order || a.start - b.start); // what is in front is drawn last
+    const all = [...pieces, ...textsOf(layered, frame, isMainHidden)].sort((a, b) => b.order - a.order || a.start - b.start); // what is in front is drawn last
     const sorted = [...pieces].sort((a, b) => a.start - b.start);
     const frameBytes = frame.width * frame.height * 3 / 2;
     const open = new Set();
@@ -351,9 +359,12 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
             const isText = !piece.parts;
             if (place < piece.start || place >= piece.end || (!isText && !open.has(piece))) continue;
             const picture = isText ? piece.picture : await pictureAt(piece);
-            if (picture && piece.isBehind) own ||= Buffer.from(target);
+            if ((picture || piece.blur) && piece.isBehind) own ||= Buffer.from(target);
             else if (own && !piece.isBehind) giveBack();
-            if (isText) waiting.push(piece);
+            if (piece.blur) {
+                drawTexts();
+                blurInto(target, frame, piece.blur);
+            } else if (isText) waiting.push(piece);
             else if (picture) {
                 drawTexts();
                 draw(target, frame, picture, piece.shape);
@@ -375,24 +386,29 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
     }
 
     /**
-     * Pictures in a pipe cost time for every frame, also for those with nothing on them. If there are only texts in
-     * front of the main video, the encoder lays them on it, and all other frames go through as they are.
+     * Pictures in a pipe cost time for every frame, also for those with nothing on them. If there are only texts,
+     * shapes and blur boxes in front of the main video, the encoder puts them on it, and all other frames go through as they are.
      * Returns null if that is not possible, or { inputs, filter(first): for a chain of filters, first: number of the first input }.
      */
     function titles(fps) {
         const own = all.filter(piece => !piece.parts);
-        const bytes = own.reduce((sum, { picture }) => sum + picture.width * picture.height * 5 / 2, 0);
+        const bytes = own.reduce((sum, { picture, blur }) => sum + (picture ? picture.width * picture.height * 5 / 2 : blur.covers ? blur.width * blur.height : 0), 0);
         if (pieces.length || isMainHidden || frame.range !== 'tv' || own.length > limits.titles || bytes > MAX_TITLE_BYTES || own.some(({ isBehind }) => isBehind)) return null;
         fs.mkdirSync(dir, { recursive: true });
-        const placed = own.map(({ picture, start, end }, i) => {
-            const { data, ...box } = planesOf(picture, frame);
+        let count = 0; // of inputs
+        const placed = own.map(({ picture, blur, start, end }, i) => {
+            const enable = `between(n,${start},${end - 1})`;
+            const { data, ...box } = picture ? planesOf(picture, frame) : { ...blur, data: blur.covers && maskOf(blur) };
+            if (!data) return { blur, enable };
             const file = path.join(dir, `text${i}.yuv`);
             fs.writeFileSync(file, data);
-            return { ...box, file, start, end };
+            return { ...box, blur, file, format: picture ? 'yuva420p' : 'gray', input: count++, enable };
         });
         return {
-            inputs: placed.flatMap(({ file, width, height }) => ['-f', 'rawvideo', '-pixel_format', 'yuva420p', '-video_size', `${width}x${height}`, '-framerate', fps, '-i', file]),
-            filter: first => ['format=yuv420p', ...placed.map(({ left, top, start, end }, i) => `null[under${i}];[under${i}][${first + i}:v:0]overlay=${left}:${top}:eval=init:format=yuv420:enable='between(n,${start},${end - 1})'`)].join(','),
+            inputs: placed.filter(({ file }) => file).flatMap(({ file, format, width, height }) => ['-f', 'rawvideo', '-pixel_format', format, '-video_size', `${width}x${height}`, '-framerate', fps, '-i', file]),
+            filter: first => ['format=yuv420p', ...placed.map(({ blur, left, top, input, enable }, i) => (blur
+                ? `null[under${i}];${blurFilters(blur, { from: `under${i}`, name: `soft${i}`, enable, mask: blur.covers ? first + input : null })}`
+                : `null[under${i}];[under${i}][${first + input}:v:0]overlay=${left}:${top}:eval=init:format=yuv420:enable='${enable}'`))].join(','),
         };
     }
 

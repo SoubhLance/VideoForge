@@ -8,7 +8,7 @@
  * layers can never be seen out of step, however slow the computer is.
  *
  * A clip is { id, url, source: like in cut-player.js, start, length, frameOf, placeOf, media, item, order, behind }.
- * A text is { start, length, item, order, behind }. It needs no player, because text.js draws it.
+ * A text, a shape and a blur box are { start, length, item, order, behind }. They need no player, because text.js and shape.js draw them.
  */
 class LayerPlayer {
     static KEPT = 8;      // pictures of a clip
@@ -20,7 +20,8 @@ class LayerPlayer {
 
     /** onProblem(source): a file cannot be shown. onLevel(level): see judge(). */
     constructor(canvas, { onProblem, onLevel = () => {} }) {
-        Object.assign(this, { canvas, onProblem, onLevel, clips: [], texts: [], slots: [], place: 0, fps: 25, playing: false });
+        Object.assign(this, { canvas, onProblem, onLevel, clips: [], texts: [], watch: null, slots: [], place: 0, fps: 25, playing: false });
+        // watch: { id, take(canvas) }: gets the picture just before the clip id is drawn on it, for the colour picker
         this.level = 0;                              // 0: full quality. 1: smaller pictures. 2: also every second one in front
         this.results = [];                           // of the last pictures: was everything in step?
         this.stats = { drawn: 0, held: 0, worst: 0 }; // worst: frames between a layer and the main video, of all that was shown
@@ -189,6 +190,11 @@ class LayerPlayer {
     draw(pen, found, behind) {
         for (const { clip, canvas, isText } of found.filter(one => one.clip.behind === behind).reverse()) {
             if (isText) {
+                if (this.watch?.id === clip.item.id) this.watch.take(this.canvas);
+                if (VideoForgeProject.isBlur(clip.item)) {
+                    VideoForgeShape.blur(pen, clip.item);
+                    continue;
+                }
                 const text = VideoForgeText.picture(clip.item, this.canvas);
                 if (text) pen.drawImage(text.canvas, text.left, text.top);
                 continue;

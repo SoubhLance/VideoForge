@@ -41,6 +41,9 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 - **Any Shape** — Choose a ratio such as 16:9, 1:1, 9:16 or 2.35:1, and if the picture gets black bars, loses its edges or is stretched. The preview shows the export, and undo works
 - **Layers** — Put videos and sounds on top of the main video with **Add layer**. Move, resize, turn, round and fade them, set their volume, and lock, hide or mute a layer. A video on top starts muted, and what goes on after the end of the main video is not exported
 - **Text** — Add titles with **Text** or `T`, in 17 fonts, also for Bengali and Hindi. Six looks give a quick start, and fill, outline, shadow and background can each be changed. A letter that no font has is shown as an empty box, never in another font of Windows. A title looks the same in the export as in the preview, also after AI upscaling
+- **Shapes and Pen** — Draw a box, a circle or an arrow, or use the pen, whose lines join one drawing. They move, resize, turn and lock like a title
+- **Blur Box** — Hides a face or a number plate below it. It also covers the first and the last frame of its clip, and moves along when the clip below is cropped or turned. It does not follow what moves inside the video
+- **Colours** — A picker with gradients, Hex, RGB, CSS, HSL and HSB, an eyedropper, the main colours of the video and your saved ones. For titles it says if the words are easy to read there, and **Fix it** corrects them
 - **Crop, Rotate and Black Borders** — Crop any clip with the handles, turn it in steps of 90 degrees, or let **Remove black borders** find the borders from several places in the clip. The crop is made before AI upscaling, so no time is spent on what is cut off
 - **Snapping** — Clips snap to the middle and the edges of the picture, and to the playhead and other clips in the timeline. Hold `Alt` to turn it off
 - **Movable Panels** — Drag Media, Export settings, Timeline and Queue to any side, make tabs, and resize them, by mouse or keyboard. View has the layouts Simple, Editing and Big timeline, and keeps one of your own
@@ -175,6 +178,7 @@ VideoForge/
 ├── ai-upscaler.js         # Real-ESRGAN integration — GPU check, chunked upscaling, time estimate
 ├── layer-export.js        # Draws the layers into the pictures of an export
 ├── text-export.js         # Lays the drawn texts on the pictures of an export
+├── blur.js                # Blurs the boxes in an export
 ├── crop.js                # Crops and turns clips, and finds black borders
 ├── layer-sound.js         # Mixes the sound of all layers for an export
 ├── sound-copy.js          # Decoded sound of a file, for the player and the mix
@@ -207,6 +211,12 @@ VideoForge/
 │   ├── layer-player.js    # Shows the layers while playing
 │   ├── text.js            # Draws a text, for the preview and the export
 │   ├── text-panel.js      # Words, looks, font and colours in the Properties panel
+│   ├── shape.js           # Draws shapes, pen drawings and blur boxes
+│   ├── tools.js           # The tools beside the picture, and the eyedropper
+│   ├── paint-panel.js     # Fill, outline, shadow and background in the Properties panel
+│   ├── picker.js          # The colour picker
+│   ├── colours.js         # Reads and writes colours
+│   ├── meter.js           # Finds out if a title is easy to read
 │   ├── fonts.js           # The fonts for texts, and the letters they have
 │   ├── cropper.js         # The crop bar and its frame
 │   ├── sound-player.js    # Plays the mixed sound of the layers
@@ -341,6 +351,7 @@ The server only accepts connections from this computer. In the desktop app, ever
 | `Ctrl + Left`, `Ctrl + Right` | Move the selected clip. In a layer: one frame, with `Shift` 10 frames |
 | `Ctrl + Up`, `Ctrl + Down` | Bring the layer forward, or send it back |
 | `T` | Add a text at the playhead. `Escape` ends typing |
+| `V`, `P`, `R` | Select, pen, and shape or blur box. The pen also draws with the arrow keys, `Enter` puts it down and lifts it |
 | `C` | Crop or turn the selected clip. `Escape` cancels |
 | Arrows on a crop handle | Move the edge by 2 pixels, with `Shift` by 20 |
 | `Alt` while dragging | Do not snap |

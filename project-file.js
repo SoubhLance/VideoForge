@@ -14,7 +14,7 @@ const projects = require('./public/project');
 const { writeSafely } = require('./storage');
 
 const ENDING = '.vforge';
-const VERSION = 6; // 1: one video. 2: no ratio and picture. 3: only the main layer. 4: no crop. 5: no text. Still opened, and only written again when the user saves
+const VERSION = 7; // 1: one video. 2: no ratio and picture. 3: only the main layer. 4: no crop. 5: no text. 6: no shapes. Still opened, and only written again when the user saves
 const MAX_BYTES = 20 * 1024 * 1024; // the largest project has about 2 MB
 const SETTINGS = {
     format: ['mp4', 'avi', 'mkv', 'mov', 'webm', 'flv', '3gp', 'mpeg', 'gif', 'mp3', 'wav', 'aac', 'flac'],
@@ -31,8 +31,10 @@ const FIELDS = {
     layer: ['id', 'type', 'main', 'name', 'muted', 'hidden', 'locked', 'items'],
     item: ['id', 'mediaId', 'inFrame', 'outFrame', 'start', 'in', 'out', 'crop', 'turn'],
     look: [...new Set(['video', 'sound'].flatMap(type => Object.keys(projects.LOOKS[type])))], // of a clip outside the main layer
-    text: ['id', 'inFrame', 'outFrame', 'start', 'in', 'out', ...projects.TEXT_KEYS, ...Object.keys(projects.LOOKS.text)],
 };
+
+/** Of the clips of texts, shapes and drawings. */
+const DRAWN_FIELDS = Object.fromEntries(Object.entries(projects.STYLES_OF).map(([type, { keys }]) => [type, ['id', 'inFrame', 'outFrame', 'start', 'in', 'out', ...keys, ...Object.keys(projects.LOOKS[type])]]));
 
 class ProjectError extends Error {} // its message is for the user
 
@@ -81,7 +83,7 @@ function check(data, extensions) {
     if ((Number.isInteger(versions[0]) && versions[0] > VERSION) || (Number.isInteger(versions[1]) && versions[1] > projects.VERSION)) {
         throw new ProjectError('This project was made with a newer VideoForge. Please update the app to open it. The file was not changed.');
     }
-    if (![1, 2, 3, 4, 5, VERSION].includes(versions[0])) throw new ProjectError('The version of this project file is not valid.');
+    if (![1, 2, 3, 4, 5, 6, VERSION].includes(versions[0])) throw new ProjectError('The version of this project file is not valid.');
     onlyKnown(data, FIELDS.file, 'its content');
     const { settings, outputName } = data;
     let { project } = data;
@@ -92,7 +94,7 @@ function check(data, extensions) {
         for (const entry of list) onlyKnown(entry, fields, what);
     }
     for (const { items, main, type } of project.layers) {
-        for (const item of Array.isArray(items) ? items : []) onlyKnown(item, main ? FIELDS.item : type === 'text' ? FIELDS.text : [...FIELDS.item, ...FIELDS.look], 'a clip');
+        for (const item of Array.isArray(items) ? items : []) onlyKnown(item, main ? FIELDS.item : DRAWN_FIELDS[type] || [...FIELDS.item, ...FIELDS.look], 'a clip');
     }
     if (project.media.every(isObject)) project = projects.upgrade(project);
     const problem = projects.validate(project, { allowOutside: true }); // see renumber() in project.js

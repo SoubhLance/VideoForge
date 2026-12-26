@@ -69,12 +69,19 @@
                         <option value="fit">Fit, black bars</option><option value="fill">Fill, cut the edges</option><option value="stretch">Stretch</option>
                     </select></label>
                     <div class="tools viewer-zoom" role="group" aria-label="View, not the video">
-                        <button type="button" class="tool" id="viewHand" aria-label="Move the view" aria-pressed="false" disabled><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 12V6.5a1.5 1.5 0 0 1 3 0V11V4.5a1.5 1.5 0 0 1 3 0V11V6a1.5 1.5 0 0 1 3 0v6V9a1.5 1.5 0 0 1 3 0v5a7 7 0 0 1-7 7c-3 0-4.5-1.5-6-4l-2.8-4.6a1.5 1.5 0 0 1 2.5-1.6z"></path></svg></button>
                         <button type="button" class="tool" id="viewOut" aria-label="Shrink the view" title="Shrink the view" disabled><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"></path></svg></button>
                         <span class="num" id="viewZoom" role="status" title="Zoom level"></span>
                         <button type="button" class="tool" id="viewIn" aria-label="Enlarge the view" title="Enlarge the view" disabled><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg></button>
                         <button type="button" class="tool" id="viewFit" aria-label="Fit" title="Fit: show the whole picture" disabled><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"></path></svg></button>
                     </div>
+                </div>
+            <div class="viewer-row">
+                <div class="tool-strip" id="toolStrip" role="toolbar" aria-orientation="vertical" aria-label="Tools" hidden>
+                    <button type="button" class="tool" data-tool="select" aria-label="Select" aria-pressed="true" title="Select (V)"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4l12 8-5.5 1.2L9.8 19z"></path></svg></button>
+                    <button type="button" class="tool" id="toolPen" data-tool="pen" aria-label="Pen" title="Pen (P)"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19l1.5-5L16 4.5l3.5 3.5L10 17.5zM14 6.5l3.5 3.5"></path></svg></button>
+                    <button type="button" class="tool" id="toolShape" data-tool="shape" aria-haspopup="menu" aria-label="Shape" title="Shape or blur box (R)"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v12H4z"></path></svg></button>
+                    <button type="button" class="tool" id="viewHand" data-tool="hand" aria-label="Move the view" aria-pressed="false" disabled><svg class="icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 12V6.5a1.5 1.5 0 0 1 3 0V11V4.5a1.5 1.5 0 0 1 3 0V11V6a1.5 1.5 0 0 1 3 0v6V9a1.5 1.5 0 0 1 3 0v5a7 7 0 0 1-7 7c-3 0-4.5-1.5-6-4l-2.8-4.6a1.5 1.5 0 0 1 2.5-1.6z"></path></svg></button>
+                    <button type="button" class="tool" data-tool="text" aria-label="Text" title="Add a text at the playhead (T)"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6V4h14v2M12 4v16M9 20h6"></path></svg></button>
                 </div>
             <section class="preview" id="preview" aria-label="Preview">
                 <input type="file" id="fileInput" hidden multiple accept=".dat,.mp4,.avi,.mkv,.mov,.flv,.webm,.mpeg,.mpg,.3gp,.vob,.mp3,.wav,.aac,.flac">
@@ -106,6 +113,8 @@
                 </div>
                 <div class="guide-line across" id="guideX" hidden></div>
                 <div class="guide-line" id="guideY" hidden></div>
+                <div class="aim" id="aim" role="application" tabindex="0" hidden></div>
+                <div class="loupe" id="loupe" aria-hidden="true" hidden><canvas id="loupePicture" width="90" height="90"></canvas><span id="loupeText"></span></div>
                 <div class="crop-stage" id="cropStage" role="group" aria-label="Crop" hidden>
                     <div class="crop-area" id="cropArea">
                         <canvas id="cropPicture" role="img" aria-label="The whole picture of the clip"></canvas>
@@ -148,6 +157,8 @@
                     <button type="button" id="compareBtn">Preview upscale</button>
                 </div>
             </section>
+                <div class="picker" id="picker" role="dialog" hidden></div>
+            </div>
             </div>
             <section class="panel page" id="page" tabindex="-1" hidden></section>
             <div class="panel queue-page" id="queuePage" hidden><h2>Queue</h2></div>
@@ -170,7 +181,6 @@
                         <button type="button" class="tool" id="splitBtn" title="Split at the playhead (S)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M8 7H4v10h4M16 7h4v10h-4"></path></svg>Split</button>
                         <button type="button" class="tool" id="deleteBtn" title="Delete the clip (Delete)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"></path></svg>Delete</button>
                         <button type="button" class="tool" id="cropBtn" aria-pressed="false" title="Crop or turn the clip (C)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2v15h15M2 7h15v15"></path></svg>Crop</button>
-                        <button type="button" class="tool" id="textBtn" title="Add a text at the playhead (T)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6V4h14v2M12 4v16M9 20h6"></path></svg>Text</button>
                     </div>
                     <div class="tools" id="layerTools" hidden>
                         <span class="tools-line" aria-hidden="true"></span>
@@ -255,7 +265,8 @@
                             <div class="scales" role="group" aria-label="Lines"><button type="button" data-align="left">Left</button><button type="button" data-align="centre">Centre</button><button type="button" data-align="right">Right</button></div>
                         </div>
                     </div>
-                    <div class="prop-align" id="propAlign" role="group" aria-label="Move to" data-for="video text">
+                    <div class="scales" id="shapeKinds" role="group" aria-label="Kind of shape" data-for="shape blur"><button type="button" data-shape="box">Box</button><button type="button" data-shape="circle">Circle</button><button type="button" data-shape="arrow">Arrow</button><button type="button" data-shape="blur">Blur</button></div>
+                    <div class="prop-align" id="propAlign" role="group" aria-label="Move to" data-for="video text shape blur drawing">
                     <button type="button" class="tool" data-place="left" aria-label="Left" title="Left"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M8 7h10v4H8zM8 14h6v4H8z"></path></svg></button>
                     <button type="button" class="tool" data-place="centre" aria-label="Centre" title="Centre"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M7 7h10v4H7zM9 14h6v4H9z"></path></svg></button>
                     <button type="button" class="tool" data-place="right" aria-label="Right" title="Right"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v16M6 7h10v4H6zM10 14h6v4h-6z"></path></svg></button>
@@ -267,7 +278,13 @@
                     <div class="props two" data-for="video"><label class="prop"><span>Turn</span><input type="text" data-look="angle" aria-label="Turn, in degrees" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Round</span><input type="text" data-look="round" aria-label="Round corners, 0 to 100" autocomplete="off" spellcheck="false"></label></div>
                     <div class="props three" data-for="text"><label class="prop"><span>X</span><input type="text" data-look="x" aria-label="Middle of the text from the left, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Y</span><input type="text" data-look="y" aria-label="Middle of the text from the top, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Size</span><input type="text" data-look="size" aria-label="Size of the letters, in percent of the picture" autocomplete="off" spellcheck="false"></label></div>
                     <div class="props two" data-for="text"><label class="prop"><span>Turn</span><input type="text" data-look="angle" aria-label="Turn, in degrees" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Opacity</span><input type="text" data-look="opacity" aria-label="Opacity, in percent" autocomplete="off" spellcheck="false"></label></div>
-                    <div id="textPaints" data-for="text"></div>
+                    <div class="props three" data-for="shape blur drawing"><label class="prop"><span>X</span><input type="text" data-look="x" aria-label="Middle from the left, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Y</span><input type="text" data-look="y" aria-label="Middle from the top, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>W</span><input type="text" data-look="w" aria-label="Width, in percent" autocomplete="off" spellcheck="false"></label></div>
+                    <div class="props three" data-for="shape"><label class="prop"><span>H</span><input type="text" data-look="h" aria-label="Height, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Turn</span><input type="text" data-look="angle" aria-label="Turn, in degrees" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Round</span><input type="text" data-look="round" aria-label="Round corners, 0 to 100" autocomplete="off" spellcheck="false"></label></div>
+                    <div class="props two" data-for="blur drawing"><label class="prop"><span>H</span><input type="text" data-look="h" aria-label="Height, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Turn</span><input type="text" data-look="angle" aria-label="Turn, in degrees" autocomplete="off" spellcheck="false"></label></div>
+                    <div class="props" data-for="shape drawing"><label class="prop"><span>Opacity</span><input type="text" data-look="opacity" aria-label="Opacity, in percent" autocomplete="off" spellcheck="false"></label></div>
+                    <div class="props" data-for="blur"><label class="prop"><span>Strength</span><input type="text" data-look="strength" aria-label="Strength of the blur, 0 to 100" autocomplete="off" spellcheck="false"></label></div>
+                    <p class="small mute" data-for="blur">It hides what is below it. Check the whole scene, because the box does not follow what moves.</p>
+                    <div id="paints" data-for="text shape drawing"></div>
                     <div class="props" data-for="video"><label class="prop"><span>Opacity</span><input type="text" data-look="opacity" aria-label="Opacity, in percent" autocomplete="off" spellcheck="false"></label></div>
                     <div class="prop-places" data-for="video">
                         <h2>Place it</h2>
@@ -412,7 +429,10 @@
     <script src="player.js"></script>
     <script src="fonts.js"></script>
     <script src="project.js"></script>
+    <script src="shape.js"></script>
     <script src="text.js"></script>
+    <script src="colours.js"></script>
+    <script src="meter.js"></script>
     <script src="mix.js"></script>
     <script src="layer-player.js"></script>
     <script src="sound-player.js"></script>
@@ -424,7 +444,10 @@
     <script src="media.js"></script>
     <script src="viewer.js"></script>
     <script src="properties.js"></script>
+    <script src="paint-panel.js"></script>
+    <script src="picker.js"></script>
     <script src="text-panel.js"></script>
+    <script src="tools.js"></script>
     <script src="cropper.js"></script>
     <script src="panels.js"></script>
     <script src="app.js"></script>

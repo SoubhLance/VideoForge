@@ -191,7 +191,7 @@ test('what this version cannot render is refused, never left out', () => {
     assert.equal(P.exportProblem(withLayer({ muted: true })), null);
     assert.match(P.exportProblem(withLayer({ muted: true }), null), /muted/);
     assert.match(P.exportProblem(withLayer({ items: [{ ...layer.items[0], glow: {} }] })), /glow/);
-    assert.match(P.exportProblem({ ...project, layers: [{ ...layer, id: 't', type: 'shape', main: false, name: 'Title', items: [{ id: 'x' }] }, layer] }), /Title/);
+    assert.match(P.exportProblem({ ...project, layers: [{ ...layer, id: 't', type: 'sticker', main: false, name: 'Title', items: [{ id: 'x' }] }, layer] }), /Title/);
     assert.match(P.exportProblem({ ...project, output: { ...project.output, width: 100 } }), /size/);
     assert.equal(P.exportProblem(joined({ fps: '30/1' })), null);
     assert.match(P.exportProblem(joined({ hdr: true })), /b\.mp4 is an HDR video/);

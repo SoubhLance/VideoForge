@@ -392,7 +392,7 @@ const editor = {
             const source = this.sourceOf(item.mediaId, item, null);
             return { id: item.id, url: source.url, source, start, length, frameOf, placeOf, media, item, ...depthOf(layer) };
         });
-        const texts = VideoForgeProject.shownTexts(project).map(({ layer, item, start, length }) => ({ start, length, item, ...depthOf(layer) }));
+        const texts = [...VideoForgeProject.shownDrawn(project), ...VideoForgeProject.shownBlurs(project)].map(({ layer, item, start, length }) => ({ start, length, item, ...depthOf(layer) }));
         this.loadFonts(texts.map(({ item }) => item));
         const sounds = VideoForgeProject.heardSounds(project);
         const isMixed = this.hearsLayers && sounds.every(({ mediaId }) => this.fileOf(mediaId)?.copied === 'ready');
@@ -569,13 +569,17 @@ const editor = {
 
     /** Do an edit of project.js as one step. Says why if it is not possible. */
     apply(edit, position) {
-        const { project, problem } = edit;
+        const { project, problem, check } = edit;
         if (problem) showToast(problem);
         if (project === this.project) return false;
         this.change(VideoForgeProject.commit(this.history, project), position);
+        if (check) this.askForCheck();
         this.tellPastEnd();
         return true;
     },
+
+    /** Nobody but the user knows what a blur box has to hide. */
+    askForCheck() { showToast('A blur box lies on several clips that moved differently. Please check that it still hides everything it should.', false, 9000); },
 
     /** Editing needs the numbered frames. Says so if they are not there yet. */
     canEdit() {
@@ -707,18 +711,32 @@ const editor = {
     },
 
     // ─── Texts ──────────────────────────────────────────────────────
-    /** A new text at the playhead, which the user can type over at once. Adding and typing are one step. */
-    addText() {
-        if (!this.canEdit()) return;
-        if (this.empty) return showToast('Add a video to the timeline first.');
+    /**
+     * Begin with something new at the playhead: tryChange() adds it, and endChange() ends the step. It is selected at once.
+     * Returns its place in frames, or null if nothing can be added. isQuiet: the panels wait until the end, because a new row in
+     * the timeline would move the picture under the pointer.
+     */
+    startNew(more = {}) {
+        if (!this.canEdit()) return null;
+        if (this.empty) {
+            showToast('Add a video to the timeline first.');
+            return null;
+        }
         this.pause();
         const isAtEnd = this.finished || this.position >= this.frames - 1; // it would be seen in one frame only
         const place = isAtEnd ? Math.max(0, this.frames - Math.round(5 * this.fps())) : this.position;
-        const beside = this.selected;
         const { project } = this;
-        this.selected = `i${project.nextId}`;
-        this.changing = { id: this.selected, typing: true, start: project };
-        this.tryChange(() => VideoForgeProject.addText(project, 'Your text', place, beside));
+        this.changing = { id: `i${project.nextId}`, start: project, before: this.selected, ...more };
+        this.selected = this.changing.id;
+        return place;
+    },
+
+    /** A new text, which the user can type over at once. Adding and typing are one step. */
+    addText() {
+        const beside = this.selected;
+        const place = this.startNew({ typing: true });
+        if (place === null) return;
+        this.tryChange(project => VideoForgeProject.addText(project, 'Your text', place, beside));
         timeline.grown();
         timeline.reveal(this.selected);
         panels.bring('properties');
@@ -732,7 +750,7 @@ const editor = {
             this.changing.typing = true;
         }
         const { id } = this.changing;
-        this.tryChange(project => VideoForgeProject.setText(project, id, { text }), { isStep: true });
+        this.tryChange(project => VideoForgeProject.setStyle(project, id, { text }), { isStep: true });
     },
 
     endTyping() { if (this.changing?.typing) this.endChange(); },
@@ -754,20 +772,22 @@ const editor = {
 
     /** edit: gets the project from the start of the drag. isPlace: the clip moves in time, so its picture comes at the end. */
     tryChange(edit, { isPlace = false, isStep = false } = {}) {
-        const { project, problem } = edit(isStep ? this.project : this.changing.start);
+        const { project, problem, check } = edit(isStep ? this.project : this.changing.start);
         if (problem) showToast(problem);
+        this.changing.check = Boolean(check) || (isStep && this.changing.check);
         if (project === this.project) return;
         this.history = VideoForgeProject.drag(this.history, project);
         if (!isPlace && player.edited) {
             this.setLayers();
             if (!this.playing && this.frames) this.cut.show(this.position);
         }
-        this.onChange();
+        if (this.changing.isQuiet) properties.renderBox();
+        else this.onChange();
     },
 
     endChange(keep = true) {
         if (!this.changing) return;
-        const { start, typing, id } = this.changing;
+        const { start, typing, id, check, before: selected } = this.changing;
         const typed = typing && keep && VideoForgeProject.find(this.project, id);
         if (typed && !typed.item.text.trim()) { // nobody wants a text without words, and it is not worth a step of its own
             if (VideoForgeProject.find(start, id)) this.tryChange(project => VideoForgeProject.remove(project, id), { isStep: true });
@@ -777,8 +797,10 @@ const editor = {
         const before = this.history.dragStart ? start : this.project;
         const history = keep ? VideoForgeProject.commit(this.history) : VideoForgeProject.cancelDrag(this.history);
         this.history = { ...history, present: before }; // so change() sees all of the difference
+        if (selected && !VideoForgeProject.find(history.present, id)) this.selected = selected; // nothing new was kept
         this.change(history);
         if (keep) this.tellPastEnd();
+        if (keep && check) this.askForCheck();
     },
 
     /** Move the selected clip of a layer by frames of the timeline. Holding the key is one step. */

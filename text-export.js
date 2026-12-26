@@ -4,7 +4,7 @@
  * The page draws every text with public/text.js, in the final size, and sends it as pixels: red, green, blue
  * and how solid it is. Here they become a list of the pixels that change, with what stays of the video and
  * what is added. So a frame costs only as much as its letters, and several texts can become one list.
- * If nothing but texts lies on the video, FFmpeg gets them as pictures and lays them on itself.
+ * Shapes and drawings are the same. If nothing but these lies on the video, FFmpeg gets them as pictures and lays them on itself.
  */
 const zlib = require('zlib');
 

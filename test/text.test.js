@@ -58,7 +58,7 @@ test('looks change the style, never the words, the size or the place', () => {
     const { id, project } = titled();
     const placed = P.setLook(project, id, { x: 20, y: 70, size: 30, angle: 9, opacity: 60 }).project;
     for (const { style } of Object.values(P.STYLES)) {
-        const next = P.setText(placed, id, style).project;
+        const next = P.setStyle(placed, id, style).project;
         assert.equal(P.validate(next), null);
         for (const key of ['text', 'align', 'x', 'y', 'size', 'angle', 'opacity', 'start', 'inFrame', 'outFrame']) assert.equal(itemOf(next, id)[key], itemOf(placed, id)[key]);
     }
@@ -69,9 +69,9 @@ test('what is not seen is not exported', () => {
     const { id, project } = titled();
     const seen = (next) => P.shownTexts(next).length;
     assert.equal(seen(project), 1);
-    assert.equal(seen(P.setText(project, id, { text: ' \n ' }).project), 0);
-    assert.equal(P.isUnedited(P.setText(project, id, { text: '' }).project), true);
-    assert.equal(seen(P.setText(project, id, { fill: { ...itemOf(project, id).fill, hidden: true } }).project), 0);
+    assert.equal(seen(P.setStyle(project, id, { text: ' \n ' }).project), 0);
+    assert.equal(P.isUnedited(P.setStyle(project, id, { text: '' }).project), true);
+    assert.equal(seen(P.setStyle(project, id, { fill: { ...itemOf(project, id).fill, hidden: true } }).project), 0);
     assert.equal(seen(P.setLayer(project, project.layers[0].id, { hidden: true }).project), 0);
 });
 
@@ -86,7 +86,7 @@ test('a text from outside is checked', () => {
     for (const more of bad) {
         const changed = { ...project, layers: project.layers.map(layer => (layer.main ? layer : { ...layer, items: layer.items.map(item => ({ ...item, ...more })) })) };
         assert.ok(P.validate(changed), JSON.stringify(more));
-        if (!['size', 'x'].includes(Object.keys(more)[0])) assert.ok(P.setText(project, id, more).problem, JSON.stringify(more));
+        if (!['size', 'x'].includes(Object.keys(more)[0])) assert.ok(P.setStyle(project, id, more).problem, JSON.stringify(more));
     }
     // Words in the main video, or a text without its settings
     const main = P.mainLayer(project);
@@ -99,12 +99,12 @@ test('a project file keeps texts, and refuses what it does not know', () => {
     const settings = { format: 'mp4', scale: 'off', model: 'recommended', look: 'sharp', encoder: 'gpu', resolution: 'source', quality: 'high', deinterlace: false, noise: false, sharpen: false };
     const data = (next) => JSON.parse(projectFile.toText({ project: next, settings, outputName: 'a' }));
     assert.deepEqual(projectFile.check(data(known), ['.mp4']).project.layers, project.layers);
-    assert.equal(data(known).version, 6);
+    assert.equal(data(known).version, P.VERSION);
     const strange = structuredClone(known);
     strange.layers[0].items[0].style = 'color: red';
     assert.throws(() => projectFile.check(data(strange), ['.mp4']), /does not know: style/);
     const older = { ...data({ ...known, layers: [P.mainLayer(known)], version: 5 }), version: 5 };
-    assert.equal(projectFile.check(older, ['.mp4']).project.version, 6);
+    assert.equal(projectFile.check(older, ['.mp4']).project.version, P.VERSION);
 });
 
 // ─── Fonts ──────────────────────────────────────────────────────────
@@ -278,6 +278,6 @@ test('nothing is exported until every text is drawn in the right size', async ()
     // Without texts, nothing is asked
     const plain = await server.api('/api/convert', { ...body, format: 'mp3', project });
     assert.equal((await server.waitFor(plain.id, ['done', 'error'])).status, 'done');
-    const empty = await server.api('/api/convert', { ...body, project: P.setText(project, id, { text: '' }).project });
+    const empty = await server.api('/api/convert', { ...body, project: P.setStyle(project, id, { text: '' }).project });
     assert.equal((await server.waitFor(empty.id, ['done', 'error'])).status, 'done');
 });

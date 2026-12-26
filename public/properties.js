@@ -4,7 +4,7 @@
  */
 const properties = {
     /** key → [unit, size of one step with a key, pixels to drag for one step] */
-    FIELDS: { x: ['%', 1, 3], y: ['%', 1, 3], w: ['%', 1, 3], size: ['%', 1, 4], angle: ['°', 1, 2], round: ['', 1, 2], opacity: ['%', 1, 2], fadeIn: [' s', 0.1, 6], fadeOut: [' s', 0.1, 6] },
+    FIELDS: { x: ['%', 1, 3], y: ['%', 1, 3], w: ['%', 1, 3], h: ['%', 1, 3], strength: ['', 1, 2], size: ['%', 1, 4], angle: ['°', 1, 2], round: ['', 1, 2], opacity: ['%', 1, 2], fadeIn: [' s', 0.1, 6], fadeOut: [' s', 0.1, 6] },
 
     get placed() {
         const { chosen } = editor;
@@ -20,7 +20,7 @@ const properties = {
 
     /** Where a clip is in a picture of this size, in pixels: like placeLayer() in project.js. Null while the font of a text is loading. */
     boxOf(size, media, item) {
-        if (media.kind !== 'text') return VideoForgeProject.placeLayer(size, media, item);
+        if (!media.isDrawn) return VideoForgeProject.placeLayer(size, media, item);
         if (!VideoForgeText.isLoaded(item)) return null;
         const { x, y, width, height, angle } = VideoForgeText.layout(item, size);
         return { width, height, x: x - width / 2, y: y - height / 2, angle };
@@ -29,7 +29,7 @@ const properties = {
     /** What a button of the panel sets. */
     placeFor(name) {
         const { item, media } = editor.chosen;
-        if (media.kind === 'text') {
+        if (media.isDrawn) {
             const frame = editor.frame();
             const box = this.boxOf(frame, media, item);
             if (!box) return {};
@@ -60,7 +60,7 @@ const properties = {
         if (isShown) {
             const { layer, item, media } = chosen;
             const { layers } = editor.project;
-            const kind = layer.main ? 'main' : layer.type;
+            const kind = layer.main ? 'main' : VideoForgeProject.isBlur(item) ? 'blur' : layer.type;
             $('propName').textContent = $('propName').title = VideoForgeProject.nameOf(item, media);
             $('propUp').disabled = layer.locked || layers[0] === layer;
             $('propDown').disabled = layer.locked || layers.at(-1) === layer;
@@ -82,6 +82,7 @@ const properties = {
                 $('propMuted').hidden = !$('propMuted').textContent;
             }
             if (kind === 'text') textPanel.render();
+            for (const button of $('shapeKinds').children) button.setAttribute('aria-pressed', button.dataset.shape === item.shape);
             if (kind === 'video') {
                 for (const button of $('propPlaces').children) {
                     const looks = this.placeFor(button.dataset.place);
@@ -89,7 +90,17 @@ const properties = {
                 }
             }
         }
+        paintPanel.render();
         this.renderBox();
+    },
+
+    /** Another kind of shape. One that was a blur box needs something to be seen. */
+    setShape(shape) {
+        const { item } = editor.chosen;
+        if (!editor.canEdit() || item.shape === shape) return;
+        const isSeen = item.fill || item.outline;
+        const usual = shape === 'arrow' ? { fill: VideoForgeProject.paint('fill', { color: '#f9b17a' }) } : { outline: VideoForgeProject.paint('outline', { color: '#f9b17a', width: 5 }) };
+        editor.apply(VideoForgeProject.setStyle(editor.project, item.id, { shape, ...(shape === 'blur' || isSeen ? {} : usual) }));
     },
 
     // ─── The frame in the picture ───────────────────────────────────
@@ -105,7 +116,7 @@ const properties = {
     renderBox() {
         const { placed } = this;
         const { view } = this;
-        const isSeen = placed && view && !editor.cropping && editor.ready && player.edited && ['video', 'text'].includes(placed.layer.type) && !placed.layer.hidden && editor.position >= placed.start && editor.position < placed.start + placed.length;
+        const isSeen = placed && view && !editor.cropping && editor.ready && player.edited && placed.layer.type !== 'sound' && !placed.layer.hidden && editor.position >= placed.start && editor.position < placed.start + placed.length;
         const place = isSeen && this.boxOf(view.picture, placed.media, placed.item);
         const box = $('layerBox');
         if (!isSeen && box.contains(document.activeElement)) $('playhead').focus();
@@ -125,14 +136,17 @@ const properties = {
         const [px, py] = [(clientX - box.left - view.left) / view.zoom, (clientY - box.top - view.top) / view.zoom];
         const { project, position } = editor;
         const main = project.layers.findIndex(layer => layer.main);
-        const shown = [...VideoForgeProject.shownLayers(project), ...VideoForgeProject.shownTexts(project)].sort((a, b) => project.layers.indexOf(a.layer) - project.layers.indexOf(b.layer));
+        const shown = [...VideoForgeProject.shownLayers(project), ...VideoForgeProject.shownDrawn(project), ...VideoForgeProject.shownBlurs(project)].sort((a, b) => project.layers.indexOf(a.layer) - project.layers.indexOf(b.layer));
         return shown.find((one) => {
             if (position < one.start || position >= one.start + one.length || (project.layers.indexOf(one.layer) > main && !project.layers[main].hidden)) return false;
             const place = this.boxOf(view.picture, one.media, one.item);
             if (!place) return false;
             const { width, height, x, y, angle } = place;
             const inside = this.turned(px - x - width / 2, py - y - height / 2, -angle);
-            return Math.abs(inside.x) <= width / 2 && Math.abs(inside.y) <= height / 2;
+            const isIn = (less) => Math.abs(inside.x) <= width / 2 - less && Math.abs(inside.y) <= height / 2 - less;
+            // In the middle of a shape that is only a line, what is below it is meant
+            const isLine = ['box', 'circle'].includes(one.item.shape) && !(one.item.fill && !one.item.fill.hidden && one.item.fill.opacity);
+            return isIn(-5 / view.zoom) && !(isLine && isIn(12 / view.zoom));
         }) || null;
     },
 
@@ -170,6 +184,11 @@ const properties = {
         const [sx, sy] = corner;
         const x = this.nearestLine([sx > 0 ? left + wide : left], picture.width, reach);
         const y = this.nearestLine([sy > 0 ? top + high : top], picture.height, reach);
+        if (media.isDrawn) { // each side for itself
+            this.showGuides(x?.at ?? null, y?.at ?? null);
+            const part = (one, all, sign, size, name, middle) => (one && all + sign * one.by > 0 ? { [name]: (all + sign * one.by) / size * 100, [middle]: looks[middle] + one.by / 2 / size * 100 } : {});
+            return { ...looks, ...part(x, wide, sx, picture.width, 'w', 'x'), ...part(y, high, sy, picture.height, 'h', 'y') };
+        }
         const useX = x && (!y || Math.abs(x.by) <= Math.abs(y.by * wide / high));
         if (!x && !y) this.showGuides(null, null);
         if (!x && !y) return looks;
@@ -193,8 +212,8 @@ const properties = {
         if (y !== null && view) $('guideY').style.transform = `translateY(${Math.max(0, Math.min($('preview').clientHeight - 1, view.top + y * view.zoom))}px)`;
     },
 
-    /** Move (no corner) or resize the clip. dx, dy: in pixels of the picture. The opposite corner stays. */
-    dragged({ item, media }, corner, dx, dy) {
+    /** Move (no corner) or resize the clip. dx, dy: in pixels of the picture. The opposite corner stays. isEven: keep the shape of a shape. */
+    dragged({ item, media }, corner, dx, dy, isEven = false) {
         const { picture } = this.view;
         if (!corner) return { x: item.x + dx / picture.width * 100, y: item.y + dy / picture.height * 100 };
         const [sx, sy] = corner;
@@ -202,6 +221,15 @@ const properties = {
             const box = this.boxOf(picture, media, item);
             const inside = this.turned(dx, dy, -item.angle);
             return { size: item.size * Math.max(0.05, 1 + sx * inside.x / box.width + sy * inside.y / box.height) };
+        }
+        if (media.isDrawn) {
+            const { width: wide, height: high } = this.boxOf(picture, media, item);
+            const { x, y } = this.turned(dx, dy, -item.angle);
+            const least = Math.min(picture.width, picture.height) * 0.01;
+            let [w, h] = [Math.max(least, wide + sx * x), Math.max(least, high + sy * y)];
+            if (isEven) [w, h] = [wide, high].map(length => length * Math.max(w / wide, h / high));
+            const by = this.turned(sx * (w - wide) / 2, sy * (h - high) / 2, item.angle);
+            return { w: w / picture.width * 100, h: h / picture.height * 100, x: item.x + by.x / picture.width * 100, y: item.y + by.y / picture.height * 100 };
         }
         const width = picture.width * item.w / 100;
         const seen = VideoForgeProject.seen(media, item);
@@ -223,13 +251,13 @@ const properties = {
         const target = $('preview');
         target.setPointerCapture(e.pointerId);
         let isMoving = false;
-        const move = ({ clientX, clientY, altKey }) => {
+        const move = ({ clientX, clientY, altKey, shiftKey }) => {
             const [dx, dy] = [clientX - e.clientX, clientY - e.clientY];
             if (!isMoving && Math.hypot(dx, dy) < 4) return;
             if (!isMoving && !editor.startChange()) return end(false);
             isMoving = true;
-            let looks = this.dragged(found, corner, dx / view.zoom, dy / view.zoom);
-            if (altKey) this.showGuides(null, null);
+            let looks = this.dragged(found, corner, dx / view.zoom, dy / view.zoom, shiftKey);
+            if (altKey || (corner && shiftKey)) this.showGuides(null, null);
             else looks = this.snapped(found, corner, looks);
             editor.tryChange(project => VideoForgeProject.setLook(project, found.item.id, looks));
         };
@@ -341,6 +369,11 @@ $('propUnlock').addEventListener('click', () => {
 for (const id of ['propAlign', 'propPlaces']) $(id).addEventListener('click', (e) => {
     const button = e.target.closest('[data-place]');
     if (button) properties.set(properties.placeFor(button.dataset.place));
+});
+
+$('shapeKinds').addEventListener('click', (e) => {
+    const { shape } = e.target.closest('button')?.dataset || {};
+    if (shape) properties.setShape(shape);
 });
 
 // ─── In the picture ─────────────────────────────────────────────────
