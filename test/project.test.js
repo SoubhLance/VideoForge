@@ -79,6 +79,24 @@ test('delete closes the gap, and the last clip can be deleted', () => {
     assert.match(P.exportProblem(project), /empty/);
 });
 
+test('move gives a clip another place, and nothing else changes', () => {
+    const project = [100, 200, 300].reduce((all, frame) => P.split(all, items(all).at(-1).id, frame).project, P.create(media()));
+    const order = (result) => items(result).map(({ id }) => id).join(' ');
+    assert.equal(order(project), 'i3 i4 i5 i6');
+    for (const [id, index, expected] of [['i3', 1, 'i4 i3 i5 i6'], ['i3', 3, 'i4 i5 i6 i3'], ['i6', 0, 'i6 i3 i4 i5'], ['i5', 1, 'i3 i5 i4 i6'], ['i4', 99, 'i3 i5 i6 i4'], ['i5', -4, 'i5 i3 i4 i6']]) {
+        const moved = edit('move', project, id, index);
+        assert.equal(order(moved), expected);
+        assert.equal(P.totalFrames(moved), 1000);
+        assert.equal(P.isUnedited(moved), false);
+        const back = edit('move', moved, id, items(project).findIndex(item => item.id === id));
+        assert.deepEqual(back, project);
+        assert.equal(P.isUnedited(back), true); // so the export is the one without any edit
+    }
+    assert.deepEqual(P.move(project, 'i4', 1), { project, problem: null }); // it is there already
+    for (const args of [['i4', 1.5], ['i4', '0'], ['i4', NaN], ['nothing', 0]]) assert.ok(P.move(project, ...args).problem);
+    assert.deepEqual(P.keptParts(edit('move', project, 'i6', 1)).map(part => [part.in, part.out]), [[0, 100], [300, 1000], [100, 300]]);
+});
+
 test('a locked layer refuses every edit', () => {
     const project = P.create(media());
     const locked = { ...project, layers: [{ ...project.layers[0], locked: true }] };

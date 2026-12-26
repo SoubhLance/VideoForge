@@ -384,7 +384,7 @@ function projectChanged() {
 function cutText() {
     const whole = editor.video.frames;
     const cut = whole - editor.frames;
-    if (!cut) return 'Clips were changed, nothing is cut out';
+    if (!cut) return 'Clips moved, nothing cut out';
     const seconds = editor.seconds(cut);
     return `${seconds < 1 ? `${cut} ${cut === 1 ? 'frame' : 'frames'}` : formatClock(seconds)} cut out of ${formatClock(editor.seconds(whole))}`;
 }
@@ -906,7 +906,7 @@ function browseFolders() {
 // ─── Help ───────────────────────────────────────────────────────────
 function openGuide() {
     const texts = {
-        'How do I cut a video?': 'Click a clip in the timeline and drag its ends, or move the playhead and press Split. Delete removes the selected clip and closes the gap. Undo brings everything back, and the original file is never changed.',
+        'How do I cut a video?': 'Click a clip in the timeline and drag its ends, or move the playhead and press Split. Delete removes the selected clip and closes the gap. Drag a clip to give it another place. Undo brings everything back, and the original file is never changed.',
         'Why do DAT and VOB files not open in my editor?': 'Newer editors dropped these old MPEG formats. Export to MP4 and the file opens normally. The preset "Premiere and After Effects" is made for this.',
         'How does AI upscale work?': 'Real-ESRGAN enlarges every frame on your graphics card and adds detail. Press "Preview upscale" to compare one frame before you start a long export.',
         'When should I deinterlace?': 'When moving edges show thin horizontal lines, as on many VHS tapes, VCDs and DVDs.',
@@ -918,8 +918,8 @@ function openGuide() {
 
 const openShortcuts = () => openDialog('Keyboard shortcuts', factList({
     'Ctrl + O': 'Import', 'Ctrl + E': 'Export', 'Ctrl + N': 'Clear workspace', Space: 'Play or pause', 'Left, Right': 'Move one frame', 'Home, End': 'Go to the start or the end',
-    S: 'Split at the playhead', Delete: 'Delete the selected clip', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
-    'Left, Right on a trim handle': 'Trim one frame, with Shift 10 frames', Esc: 'Stop a trim, close menus and dialogs',
+    S: 'Split at the playhead', Delete: 'Delete the selected clip', 'Ctrl + Left, Ctrl + Right': 'Move the selected clip', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
+    'Left, Right on a trim handle': 'Trim one frame, with Shift 10 frames', Esc: 'Stop a drag, close menus and dialogs',
 }));
 
 $('aboutClose').addEventListener('click', () => $('about').close());
@@ -954,6 +954,8 @@ const MENUS = {
             { label: 'Redo', action: () => editor.redo(), disabled: !editor.canRedo },
             { label: 'Split at the playhead', action: () => editor.split(), disabled: editor.empty },
             { label: 'Delete the clip', action: () => editor.remove(), disabled: !editor.selected },
+            { label: 'Move the clip left', action: () => editor.moveSelected(-1), disabled: !editor.selected || editor.clips.length < 2 },
+            { label: 'Move the clip right', action: () => editor.moveSelected(1), disabled: !editor.selected || editor.clips.length < 2 },
             null,
         ] : []),
         { label: 'Reset export settings', action: resetSettings },
@@ -1013,7 +1015,7 @@ function editorKey(e) {
     const inBox = e.target.closest('input:not([type="checkbox"]):not([type="range"]), select, textarea');
     if (inBox || e.altKey) return;
     let action;
-    if (e.ctrlKey || e.metaKey) action = { z: e.shiftKey ? 'redo' : 'undo', y: 'redo' }[e.key.toLowerCase()];
+    if (e.ctrlKey || e.metaKey) action = { z: e.shiftKey ? 'redo' : 'undo', y: 'redo', arrowleft: 'left', arrowright: 'right' }[e.key.toLowerCase()];
     else if (e.key === ' ') action = !e.target.closest('button, summary, input:not([type="range"])') && 'toggle';
     else if (e.key.toLowerCase() === 's') action = 'split';
     else if (e.key === 'Delete') action = 'remove';
@@ -1021,6 +1023,7 @@ function editorKey(e) {
     if (!action || !file) return;
     e.preventDefault();
     if (action === 'toggle') return player.toggle();
+    if (action === 'left' || action === 'right') return editor.moveSelected(action === 'left' ? -1 : 1);
     if (['split', 'remove', 'undo', 'redo'].includes(action)) {
         if (!e.repeat) editor[action]();
         return;

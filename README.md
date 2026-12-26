@@ -36,7 +36,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 ## Features
 
 - **Format Conversion** — MP4, AVI, MKV, MOV, WebM, FLV, 3GP, MPEG, GIF, and audio extraction (MP3, WAV, AAC, FLAC), including legacy DAT (VCD) and VOB (DVD) sources
-- **Cut Before Exporting** — Trim, split and delete parts on the timeline, with undo. The export has exactly the frames that the preview shows, and the original file is never changed
+- **Cut Before Exporting** — Trim, split, delete and rearrange parts on the timeline, with undo. The export has exactly the frames that the preview shows, and the original file is never changed
 - **AI Upscaling** — Neural super-resolution via Real-ESRGAN (2×, 4×, with three models)
 - **Enhancement Filters** — FFmpeg-powered noise reduction (`hqdn3d`) and edge sharpening (`unsharp`)
 - **Deinterlacing** — YADIF filter for fixing interlacing artifacts on old DAT/VOB/VHS-sourced video
@@ -303,10 +303,11 @@ The server only accepts connections from this computer. In the desktop app, ever
 | `Home`, `End` | Go to the start or the end |
 | `S` | Split at the playhead |
 | `Delete` | Delete the selected clip and close the gap |
+| `Ctrl + Left`, `Ctrl + Right` | Move the selected clip |
 | `Ctrl + Z` | Undo |
 | `Ctrl + Y`, `Ctrl + Shift + Z` | Redo |
 | `Left`, `Right` on a trim handle | Trim one frame, with `Shift` 10 frames |
-| `Escape` | Give up a trim, close menus/dialogs |
+| `Escape` | Give up a drag, close menus/dialogs |
 
 ---
 

@@ -13,6 +13,7 @@ const editor = {
     history: null,
     selected: null,   // id of a clip
     trimming: null,   // { id, edge } while an end of a clip is moved
+    moving: false,    // while a clip is dragged to another place
     cut: null,        // CutPlayer, made for the first file that needs it
     finished: false,  // played to the end, so the next play starts from the beginning
     failures: 0,      // of the player, for this file
@@ -50,7 +51,7 @@ const editor = {
     close() {
         if (['waiting', 'running'].includes(this.state)) this.cancel().catch(() => {});
         this.leavePlayer();
-        Object.assign(this, { id: null, name: '', video: null, history: null, selected: null, trimming: null, finished: false, failures: 0 });
+        Object.assign(this, { id: null, name: '', video: null, history: null, selected: null, trimming: null, moving: false, finished: false, failures: 0 });
         this.setState('none');
     },
 
@@ -211,7 +212,8 @@ const editor = {
 
     /** Editing needs the numbered frames. Says so if they are not there yet. */
     canEdit() {
-        if (this.ready && !this.trimming) {
+        if (this.trimming || this.moving) return false; // a drag comes first
+        if (this.ready) {
             this.takeOver();
             return true;
         }
@@ -242,6 +244,28 @@ const editor = {
         const at = this.position;
         const length = item.outFrame - item.inFrame;
         this.apply(VideoForgeProject.remove(this.project, item.id), at < start ? at : Math.max(start, at - length));
+    },
+
+    /** Put a clip at another place. The playhead stays on the picture that it shows. */
+    move(id, index) {
+        if (!this.canEdit()) return;
+        const { project, problem } = VideoForgeProject.move(this.project, id, index);
+        const shown = VideoForgeProject.frameAt(this.project, this.position);
+        const { item } = VideoForgeProject.find(project, shown.item.id);
+        const before = VideoForgeProject.mainLayer(project).items;
+        const start = before.slice(0, before.indexOf(item)).reduce((sum, { inFrame, outFrame }) => sum + outFrame - inFrame, 0);
+        this.apply({ project, problem }, start + shown.frame - item.inFrame);
+    },
+
+    /** One place to the left (-1) or right (1), for the keyboard. */
+    moveSelected(step) {
+        if (!this.canEdit()) return;
+        if (!this.selected) return showToast('Click a clip first, then move it.');
+        const index = this.clips.findIndex(({ id }) => id === this.selected);
+        const place = index + step;
+        if (place < 0 || place >= this.clips.length) return showToast(this.clips.length === 1 ? 'There is only one clip.' : `This is already the ${step < 0 ? 'first' : 'last'} clip.`);
+        this.move(this.selected, place);
+        timeline.moved(this.selected);
     },
 
     undo() { if (this.canEdit() && this.canUndo) this.change(VideoForgeProject.undo(this.history)); },

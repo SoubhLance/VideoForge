@@ -1,7 +1,7 @@
 /** Safety stop for programs that hang, and temporary files after success, failure, cancel and a crash. */
 const { test, before, after, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
-const { spawnSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { startServer, isRunning, root, hangWhen } = require('./helpers');
@@ -44,8 +44,8 @@ function assertClean() {
     assert.deepEqual([...cutFolders(), ...parts(server.exportDir), ...parts(path.join(work, 'previews'))], []);
     assert.deepEqual(server.spawned.filter(({ pid, exitCode, signalCode }) => pid && exitCode === null && signalCode === null && isRunning(pid)).map(({ spawnargs }) => spawnargs.join(' ')), []);
 }
-async function until(check) {
-    for (const end = Date.now() + 20000; Date.now() < end;) {
+async function until(check, timeoutMs = 20000) {
+    for (const end = Date.now() + timeoutMs; Date.now() < end;) {
         const value = await check();
         if (value) return value;
         await new Promise(resolve => setTimeout(resolve, 10));
@@ -62,6 +62,14 @@ async function cutOf({ info }, from = 100, to = 200) {
     let project = P.create({ ...info, name: 'disc.mpg', path: clip });
     project = P.trim(project, 'i3', 'in', from).project;
     return P.trim(project, 'i3', 'out', to).project;
+}
+
+function movedOf(info, parts) {
+    const project = P.create({ ...info, name: 'disc.mpg', path: clip });
+    const [item] = project.layers[0].items;
+    project.layers[0].items = parts.map(([inFrame, outFrame], i) => ({ ...item, id: `i${3 + i}`, inFrame, outFrame }));
+    project.nextId = 3 + parts.length;
+    return P.normalize(project);
 }
 
 test('a start deletes what a crash left, and nothing else', () => {
@@ -130,14 +138,16 @@ const HANGS = {
     'sound of a cut': { when: (name, args) => args.includes('nut') && args.includes('pcm_s16le') },
     'second step of the sound': { when: (name, args) => args.includes('nut') && args.includes('s16le') && args.at(-1) === 'pipe:1' },
     'picture of a cut': { when: (name, args) => isExport(args) },
+    'reader of moved clips': { moved: true, when: (name, args) => args.includes('rawvideo') && args.at(-1) === 'pipe:1' },
+    'encoder of moved clips': { moved: true, when: (name, args) => isExport(args) },
     'Real-ESRGAN': { ai: true, when: (name) => name.startsWith('realesrgan') },
     'frame reader of the AI': { ai: true, when: (name, args) => args.includes('image2pipe') && args.includes('-compression_level') },
     'encoder of the AI': { ai: true, when: (name, args) => isExport(args) },
 };
-for (const [what, { plain, ai, when }] of Object.entries(HANGS)) {
+for (const [what, { plain, moved, ai, when }] of Object.entries(HANGS)) {
     test(`a hang is stopped, cleaned up and explained: ${what}`, async () => {
         const opened = await open();
-        const project = plain ? undefined : await cutOf(opened);
+        const project = plain ? undefined : moved ? movedOf(opened.info, [[300, 320], [100, 120], [10, 30]]) : await cutOf(opened);
         const options = { encoder: 'cpu', project, newJob: true, ...(ai ? { upscale: true, upscaleMode: '2x', aiModel: 'animation' } : {}) };
         Object.assign(control.limits, { stallMs: ai ? 60000 : 800, aiStallMs: ai ? 1500 : 60000 }); // AI has its own limit
         hangWhen(when);
@@ -154,6 +164,29 @@ for (const [what, { plain, ai, when }] of Object.entries(HANGS)) {
         assertClean();
     });
 }
+
+test('a long way to a moved clip is progress, not a hang', async () => {
+    const long = path.join(root, 'long.mpg'); // a disc is read from its start again, here for longer than the limit
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=25:d=120', '-c:v', 'mpeg2video', '-b:v', '12M', '-f', 'vob', long]);
+    const { id } = server.app.importFile(long);
+    await server.api(`/api/edit/${id}`, {});
+    const info = await until(async () => { const state = await server.api(`/api/edit/${id}`); return state.state === 'ready' && state; }, 60000);
+    const project = movedOf(info, [[2950, 2960], [2900, 2910]]);
+    for (const options of [{}, { upscale: true, upscaleMode: '2x', aiModel: 'animation' }]) {
+        Object.assign(control.limits, { stallMs: 1300, aiStallMs: 1300 });
+        const seen = new Set();
+        const job = await server.convert(id, { encoder: 'cpu', project, newJob: true, ...options });
+        const end = await until(async () => {
+            const { status, stage } = server.app.jobs.get(job.id);
+            seen.add(stage);
+            return ['done', 'error'].includes(status) && server.app.jobs.get(job.id);
+        });
+        assert.equal(end.status, 'done', end.error);
+        assert.ok([...seen].some(stage => /Reading to the next clip/.test(stage)), [...seen].join());
+        Object.assign(control.limits, limits);
+    }
+    assertClean();
+});
 
 test('a hang while a file is prepared for editing is stopped as well', async () => {
     const copy = path.join(root, 'other.mpg');

@@ -4,17 +4,26 @@
  * Pictures are chosen by the numbers from frame-map.js, and sound by the samples that belong to
  * them. A clip is { in, out } in frames, and out is not part of it. FFmpeg gets its filters from
  * a file, so the number of clips does not change the length of the command.
+ *
+ * Clips in the order of the source are read by the FFmpeg that also writes the export. Clips that
+ * were moved need more readings. All of them in one FFmpeg would take several GB of memory, so
+ * each reading is an FFmpeg of its own, and their pictures go to the encoder one after the other.
  */
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { PassThrough } = require('stream');
 const control = require('./job-control');
 const { discardPart } = require('./storage');
-const { run, lastError } = require('./ai-upscaler');
+const { run, stop, lastError, probeColours } = require('./ai-upscaler');
 const { inputArgs, grid, readBoth, sampleAt, secondsAt, parseRate } = require('./frame-map');
 const { saveSound, soundInput } = require('./cut-sound');
 const { encoderOptions } = require('./encoders');
 
 const SEEK_BEFORE = 5; // seconds in front of the first clip, enough for every picture to be complete
+const REPORT_EVERY = 25; // frames between two signs of life of a reading that starts again
+const FAR = 60; // seconds between two clips that are worth a reading of their own, see planOf()
+const isSmall = ({ width, height }) => width * height <= 720 * 576; // as on a disc
 const COPIES = { front: 3, back: 1 }; // see isolateParts()
 const MPEG_RATES = [24000 / 1001, 24, 25, 30000 / 1001, 30, 50, 60000 / 1001, 60];
 
@@ -97,12 +106,16 @@ function isolateParts(perClip, clips, fps) {
 }
 
 /** The kept pictures: FFmpeg options up to a stream called [v]. filters: see splitFilters() in server.js. */
-function pictureInput(job, map, clips, { filters: { perClip = [], after = [] } = {}, dir }) {
+function pictureInput(job, map, clips, { filters: { perClip = [], after = [] } = {}, dir, every = 1 }) {
     const { source } = map;
     const passes = readings(job, map, clips);
+    // Several readings of a small picture at the same time are a third faster if each has only a few threads
+    const threads = every > 1 && !source.oneThread && isSmall(source) ? ['-threads', '2'] : [];
     const lines = passes.map(({ clips: pass, from }, i) => {
         const kept = anyOf(pass.map(clip => `between(n,${clip.in - from},${clip.out - from - 1})`));
-        return `[${i}:V:0]${['showinfo=checksum=0', ...grid(source, from), `trim=end_frame=${pass.at(-1).out - from}`, `select='${kept}'`, evenTimes(source.fps)].join(',')}[q${i}]`;
+        // Naming every frame costs a third of the speed, so a reading that starts again names only some
+        const signs = every === 1 ? ['showinfo=checksum=0'] : [`split[r${i}][s${i}];[s${i}]select='not(mod(n,${every}))',showinfo=checksum=0,nullsink;[r${i}]null`];
+        return `[${i}:V:0]${[...signs, ...grid(source, from), `trim=end_frame=${pass.at(-1).out - from}`, `select='${kept}'`, evenTimes(source.fps)].join(',')}[q${i}]`;
     });
     const isolated = perClip.length ? isolateParts(perClip, clips, source.fps) : [];
     lines.push(`${passes.map((_, i) => `[q${i}]`).join('')}concat=n=${passes.length}:v=1:a=0,${[evenTimes(source.fps), ...isolated, ...(isolated.length ? [evenTimes(source.fps)] : []), `fps=${source.fps}`, ...after].join(',')}[v]`);
@@ -111,10 +124,104 @@ function pictureInput(job, map, clips, { filters: { perClip = [], after = [] } =
     const graph = path.join(dir, 'picture.txt');
     fs.writeFileSync(graph, lines.join(';\n'));
     return {
-        inputs: passes.flatMap(({ input }) => input), count: passes.length,
+        inputs: passes.flatMap(({ input }) => [...threads, ...input]), count: passes.length,
         outputs: passes.flatMap(({ end }, i) => readBoth(source, { picture: true }, end, i)),
         graph: ['-/filter_complex', graph],
     };
+}
+
+// ─── Clips that were moved ──────────────────────────────────────────
+/** One FFmpeg for each reading. What they send, put together, is the whole result. */
+function startReading(job, map, pass, i, { ffmpegPath, dir, filters, every }, output, stdio) {
+    const { inputs, outputs, graph } = pictureInput(job, map, pass, { filters, every, dir: path.join(dir, `part${i}`) });
+    return run(job, ffmpegPath, ['-hide_banner', '-nostats', '-v', 'level+info', '-nostdin', ...inputs, ...outputs, ...graph, '-map', '[v]', ...output, 'pipe:1'], { stdio });
+}
+
+/**
+ * Which clips are read together, and how many readings may start before their turn.
+ * A disc is read from its start every time. A reading that has sent its first clip waits for its
+ * turn, and only then goes on to the next one. So clips that are far apart get their own readings,
+ * which find their place at the same time. Not too many, because all of that is read again.
+ */
+function planOf(map, clips) {
+    const { num, den } = map.source;
+    const passes = passesOf(clips);
+    const ahead = map.direct || !isSmall(map.source) ? 1 : Math.max(1, Math.min(4, Math.floor(os.cpus().length / 4)));
+    if (passes.length === 1 || map.direct) return { passes, ahead };
+    const gaps = passes.flatMap(pass => pass.slice(1).map((clip, i) => ({ clip, frames: clip.in - pass[i].out })))
+        .filter(({ frames }) => frames > FAR * num / den).sort((a, b) => b.frames - a.frames);
+    const starts = new Set(gaps.slice(0, Math.max(0, 2 * (ahead + 1) - passes.length)).map(({ clip }) => clip));
+    const plan = [];
+    for (const pass of passes) {
+        pass.forEach((clip, i) => { if (!i || starts.has(clip)) plan.push([clip]); else plan.at(-1).push(clip); });
+    }
+    return { passes: plan, ahead };
+}
+
+/**
+ * Readings that start later and are asked for one after the other: yields { reader, pictures, length }.
+ * A disc has to be read from its start every time. So the next readings already begin, go to
+ * their first picture and wait there. A waiting FFmpeg needs no processor.
+ */
+async function* inTurn(job, map, clips, options, output, onStart = () => {}) {
+    const { passes, ahead } = planOf(map, clips);
+    const every = passes.length > 1 ? REPORT_EVERY : 1;
+    const waiting = [];
+    let next = 0;
+    try {
+        while (next < passes.length || waiting.length) {
+            for (; next < passes.length && waiting.length <= ahead; next++) {
+                const reader = startReading(job, map, passes[next], next, { ...options, every }, output, ['ignore', 'pipe', 'pipe']);
+                onStart(reader, every);
+                // Node drops what a program wrote if it ends before anybody listens, as with a very short clip
+                const pictures = reader.proc.stdout.pipe(new PassThrough());
+                waiting.push({ reader, pictures, length: lengthOf(passes[next]) });
+            }
+            yield waiting[0];
+            waiting.shift();
+        }
+    } finally {
+        await Promise.all(waiting.map(({ reader }) => stop(reader)));
+    }
+}
+
+/** What an FFmpeg has to know about pictures that come without any header. */
+async function describeRaw(job, { source }, perClip) {
+    const { format, range, space, primaries, transfer, fields, shape } = await probeColours(job.inputPath);
+    const params = { range, colorspace: space, color_primaries: primaries, color_trc: transfer, field_mode: perClip.some(filter => filter.startsWith('yadif')) ? 'prog' : fields };
+    // A new resolution belongs to these filters if noise reduction comes after it. See videoFilters() in server.js.
+    const [, width, height] = perClip.join().match(/pad=(\d+):(\d+)/) || [null, source.width, source.height];
+    const pixel = width !== source.width ? '1/1' : shape && `${shape[0] * height}/${shape[1] * width}`;
+    const known = Object.entries(params).filter(([, value]) => value).map(([name, value]) => `${name}=${value}`);
+    return {
+        format,
+        input: ['-f', 'rawvideo', '-pixel_format', format, '-video_size', `${width}x${height}`, '-framerate', source.fps, '-i', 'pipe:0'],
+        filters: [known.length && `setparams=${known.join(':')}`, pixel && `setsar=r=${pixel}:max=10000`, `fps=${source.fps}`].filter(Boolean),
+    };
+}
+
+/** Send the pictures of all readings to the encoder. Stops when the encoder ends. */
+async function sendReadings(job, readings, writer) {
+    const { stdin } = writer.proc;
+    stdin.on('error', () => {}); // its exit code says why
+    let ended = false;
+    writer.done.then(() => { ended = true; });
+    let frameBytes = 0;
+    for await (const { reader, pictures, length } of readings) {
+        let bytes = 0;
+        for await (const data of pictures) {
+            if (ended) return;
+            bytes += data.length;
+            if (!stdin.write(data)) await Promise.race([new Promise(resolve => stdin.once('drain', resolve)), writer.done]);
+        }
+        const code = await reader.done;
+        if (ended) return;
+        control.throwIfCancelled(job);
+        if (code !== 0) throw new Error(`Reading the video failed: ${reader.startError?.message || lastError(reader.output) || `exit code ${code}`}`);
+        frameBytes ||= bytes / length;
+        if (!bytes || bytes !== length * frameBytes) throw new Error(`Reading the video failed: ${bytes} bytes were found for ${length} frames.`);
+    }
+    stdin.end();
 }
 
 /** The sound of the kept parts in one file of plain samples. Null if there is none. */
@@ -123,13 +230,13 @@ async function cutSound(job, map, clips, { ffmpegPath, dir, watch }) {
     if (!source.hasAudio) return null;
     fs.mkdirSync(dir, { recursive: true });
     let done = 0; // frames of the result so far
-    const parts = readings(job, map, clips).map(({ clips: pass, from, ...part }) => ({
-        ...part,
-        ranges: pass.map((clip) => {
-            const before = done;
-            done += clip.out - clip.in;
-            return { first: sampleAt(source, clip.in) - sampleAt(source, from), length: sampleAt(source, done) - sampleAt(source, before) };
-        }),
+    const placed = clips.map((clip) => {
+        const at = sampleAt(source, done);
+        done += clip.out - clip.in;
+        return { ...clip, at, length: sampleAt(source, done) - at };
+    }).sort((a, b) => a.in - b.in); // read in the order of the source, whatever was moved
+    const parts = readings(job, map, placed).map(({ clips: pass, from, ...part }) => ({
+        ...part, ranges: pass.map(clip => ({ first: sampleAt(source, clip.in) - sampleAt(source, from), length: clip.length, at: clip.at })),
     }));
     return saveSound(job, ffmpegPath, source, parts, path.join(dir, 'sound.pcm'), watch);
 }
@@ -143,15 +250,20 @@ function expectedFrames(format, { num, den }, total) {
 /**
  * An export without AI.
  * options: { ffmpegPath, format, settings, encoders: best first, filters: { perClip, after }, dir, partPath, watch,
- *            onEncoder(name), onProgress(seconds of the result, all seconds) }
+ *            onEncoder(name), onProgress({ seconds: of the result, share: 0 to 1, skipping: reads what is not kept }) }
  */
 async function exportCut(job, map, clips, options) {
     const { ffmpegPath, format, settings, encoders, partPath, dir, watch = control.noWatch } = options;
     const hasPicture = format === 'gif' || Boolean(settings.vcodec);
     const sound = format === 'gif' ? null : await cutSound(job, map, clips, options);
     if (!hasPicture && !sound) throw new Error('This file has no sound to export.');
-    const picture = hasPicture ? pictureInput(job, map, clips, options) : { inputs: [], count: 0, outputs: [], graph: [] };
+    const { filters: { perClip = [], after = [] } = {} } = options;
+    const { passes } = planOf(map, clips);
+    const raw = hasPicture && passes.length > 1 ? await describeRaw(job, map, perClip) : null;
+    const picture = raw ? { inputs: raw.input, count: 1, outputs: [], graph: ['-filter_complex', `[0:v:0]${[...raw.filters, ...after].join(',')}[v]`] }
+        : hasPicture ? pictureInput(job, map, clips, options) : { inputs: [], count: 0, outputs: [], graph: [] };
     const total = lengthOf(clips);
+    const work = hasPicture ? passes.reduce((sum, pass) => sum + pass.at(-1).out - firstFrame(map, pass[0]), 0) : 0; // frames to read
     const expected = hasPicture ? expectedFrames(format, map.source, total) : null;
 
     for (const [i, encoder] of encoders.entries()) {
@@ -167,18 +279,44 @@ async function exportCut(job, map, clips, options) {
         }
         const writer = run(job, ffmpegPath, ['-y', '-hide_banner', '-nostats', '-nostdin', '-v', 'level+info', '-progress', 'pipe:1',
             ...picture.inputs, ...(sound ? soundInput(map.source, sound) : []), ...picture.outputs, ...picture.graph,
-            ...output, ...settings.extraArgs, partPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+            ...output, ...settings.extraArgs, partPath], { stdio: [raw ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
         let written = 0;
         let read = 0;
+        let seconds = 0;
+        let last = { written: 0, at: Date.now(), shown: 0 };
         // Every frame that is read is named there, also the removed ones in front of a part
-        writer.proc.stderr.on('data', () => watch.progress('read', ++read));
+        const report = () => {
+            const now = Date.now();
+            if (written !== last.written) last = { ...last, written, at: now };
+            if (now - last.shown < 250) return;
+            last.shown = now;
+            const share = hasPicture ? (Math.min(read, work) + Math.min(written, total)) / (work + total) : seconds / secondsAt(map.source, total);
+            options.onProgress?.({ seconds, share, skipping: read < work && written < total && now - last.at > 1000 });
+        };
+        const countRead = (data) => {
+            read += (String(data).split('pts_time:').length - 1) * (raw ? REPORT_EVERY : 1);
+            watch.progress('read', {});
+            report();
+        };
+        (raw ? null : writer.proc.stderr)?.on('data', countRead);
         writer.proc.stdout.on('data', (data) => {
             for (const [, name, value] of String(data).matchAll(/^(frame|out_time_us|total_size)=\s*(\d+)/gm)) {
                 watch.progress(name, value);
                 if (name === 'frame') written = Number(value);
-                if (name === 'out_time_us') options.onProgress?.(Number(value) / 1e6, secondsAt(map.source, total));
+                if (name === 'out_time_us') seconds = Number(value) / 1e6;
             }
+            report();
         });
+        if (raw) {
+            const readers = inTurn(job, map, clips, { ...options, filters: { perClip, after: [`format=${raw.format}`] } }, ['-c:v', 'rawvideo', '-f', 'rawvideo'],
+                reader => reader.proc.stderr.on('data', countRead));
+            try {
+                await sendReadings(job, readers, writer);
+            } catch (err) {
+                await stop(writer);
+                throw err;
+            }
+        }
         const code = await writer.done;
         control.throwIfCancelled(job);
         if (code === 0) {
@@ -192,13 +330,11 @@ async function exportCut(job, map, clips, options) {
     }
 }
 
-/** Start an FFmpeg that sends only the kept pictures as PNG. */
-function startKeptReader(job, map, clips, { ffmpegPath, dir, deinterlace, denoise }) {
+/** The kept pictures as PNG, from one FFmpeg after the other. See inTurn(). */
+function readKept(job, map, clips, { ffmpegPath, dir, deinterlace, denoise }, onStart) {
     const perClip = [deinterlace && 'yadif=0:-1:0', denoise && 'hqdn3d=2:1.5:3:3'].filter(Boolean);
     const after = [`scale=in_color_matrix=${map.source.matrix}:flags=lanczos+accurate_rnd+full_chroma_int`, 'format=rgb24'];
-    const { inputs, outputs, graph } = pictureInput(job, map, clips, { filters: { perClip, after }, dir });
-    return run(job, ffmpegPath, ['-hide_banner', '-nostats', '-v', 'level+info', '-nostdin', ...inputs, ...outputs, ...graph, '-map', '[v]',
-        '-c:v', 'png', '-compression_level', '1', '-f', 'image2pipe', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    return inTurn(job, map, clips, { ffmpegPath, dir, filters: { perClip, after } }, ['-c:v', 'png', '-compression_level', '1', '-f', 'image2pipe'], onStart);
 }
 
 /** What processVideoWithAI needs to know about an edited video. */
@@ -207,7 +343,7 @@ async function aiCut(job, map, clips, options) {
     return {
         source: map.source, total: lengthOf(clips), damaged: keptDamage(map, clips),
         sound: sound && soundInput(map.source, sound),
-        startReader: () => startKeptReader(job, map, clips, options),
+        readers: onStart => readKept(job, map, clips, options, onStart),
     };
 }
 
@@ -222,4 +358,4 @@ function keptDamage({ source, damaged = [] }, clips) {
     });
 }
 
-module.exports = { passesOf, lengthOf, exportCut, cutSound, startKeptReader, aiCut, keptDamage };
+module.exports = { passesOf, lengthOf, exportCut, cutSound, aiCut, keptDamage };

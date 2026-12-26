@@ -95,6 +95,7 @@
                         <button type="button" class="tool" id="zoomInBtn" aria-label="Zoom in" title="Zoom in"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16 16l4 4M8 11h6M11 8v6"></path></svg></button>
                     </div>
                 </div>
+                <div class="only-read" id="moveText" role="status"></div>
                 <div class="tracks">
                     <div class="track-name"><svg class="icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM10 9l5 3-5 3z"></path></svg><span id="trackName">Video</span></div>
                     <div class="tl-view" id="tlView">
@@ -102,6 +103,7 @@
                             <div class="ruler num" id="ruler" aria-hidden="true"></div>
                             <div class="lane" id="lane"></div>
                             <canvas class="wave" id="wave" aria-hidden="true" hidden></canvas>
+                            <div class="landing" id="landing" aria-hidden="true" hidden></div>
                             <div class="trim" id="trimIn" role="slider" tabindex="0" aria-label="Start of the clip" aria-valuemin="0" hidden></div>
                             <div class="trim" id="trimOut" role="slider" tabindex="0" aria-label="End of the clip" aria-valuemin="0" hidden></div>
                             <div class="playhead" id="playhead" role="slider" tabindex="0" aria-label="Playhead" aria-valuemin="0" hidden></div>
@@ -198,10 +200,9 @@
 
             <div class="settings-foot">
                 <div class="save-to">
-                    <div><div class="small">Save to</div><div class="save-path" id="savePath">…</div></div>
+                    <div><div class="small">Save to</div><div class="save-path" id="savePath">…</div><div class="small num" id="cutNote" hidden></div></div>
                     <button type="button" class="btn" id="changeFolder">Change</button>
                 </div>
-                <div class="small num cut-note" id="cutNote" hidden></div>
                 <button type="button" class="export" id="exportBtn" disabled>Export</button>
             </div>
         </aside>

@@ -1109,7 +1109,11 @@ async function runCut(job, { clips, map }, options) {
                 job.progress = 0;
                 job.speed = job.eta = null;
             },
-            onProgress: (done, all) => showProgress(job, done, 100 * done / all),
+            onProgress({ seconds, share, skipping }) {
+                job.stage = skipping ? 'Reading to the next clip' : 'Encoding';
+                showProgress(job, seconds, 100 * share);
+                if (skipping) job.speed = null; // the page shows the text then, not a speed
+            },
         });
     } finally {
         watch.end();

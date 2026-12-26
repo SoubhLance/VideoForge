@@ -62,6 +62,14 @@ function keep(project, parts) {
     return project;
 }
 
+/** Keep these parts and put them in this order. */
+function arrange(project, parts) {
+    project = keep(project, parts);
+    parts.forEach(([from], index) => { project = P.move(project, P.mainLayer(project).items.find(({ inFrame }) => inFrame === from).id, index).project; });
+    assert.deepEqual(P.mainLayer(project).items.map(({ inFrame, outFrame }) => [inFrame, outFrame]), parts);
+    return project;
+}
+
 async function exportProject({ id }, project, options = {}) {
     const started = await server.convert(id, { newJob: true, encoder: 'cpu', ...options, project });
     const job = await server.waitFor(started.id, ['done', 'error'], 60000);
@@ -113,6 +121,65 @@ for (const [name, [title, parts]] of Object.entries(CASES)) {
         check(job, opened, parts);
     });
 }
+
+const MOVED = { // the first one goes back three times, and its parts lie on both sides of the restart
+    vcd: [[430, 500], [20, 90], [290, 320], [120, 121], [0, 15]], dvd: [[500, 580], [0, 40], [333, 395]],
+    fps50: [[450, 500], [200, 301], [11, 77]], variable: [[300, 390], [30, 100], [190, 230]], silent: [[250, 300], [100, 101], [11, 77]],
+};
+for (const [name, parts] of Object.entries(MOVED)) {
+    test(`moved clips are exported in their new order: ${CASES[name][0]}`, async () => {
+        const opened = await open(clips[name]);
+        const project = arrange(opened.project, parts);
+        check(await exportProject(opened, project, { format: 'mp4' }), opened, parts);
+        check(await exportProject(opened, project, { upscale: true, upscaleMode: '2x', aiModel: 'animation', deinterlace: true, denoise: true }), opened, parts);
+    });
+}
+
+test('no FFmpeg opens a file many times for moved clips', async () => {
+    const opened = await open(clips.vcd);
+    const parts = Array.from({ length: 20 }, (_, i) => [(19 - i) * 20, (19 - i) * 20 + 10]);
+    const from = server.spawned.length;
+    const job = await exportProject(opened, arrange(opened.project, parts));
+    check(job, opened, parts);
+    const inputs = server.spawned.slice(from).map(({ spawnargs }) => spawnargs.filter(arg => arg === '-i').length);
+    assert.ok(Math.max(...inputs) <= 2, inputs.join());
+});
+
+test('a clip that is moved and moved back gives the export from before', async () => {
+    const opened = await open(clips.dvd);
+    const before = keep(opened.project, CASES.dvd[1]);
+    const id = P.mainLayer(before).items[0].id;
+    const back = P.move(P.move(before, id, 2).project, id, 0).project;
+    const run = async (project) => {
+        const from = server.spawned.length;
+        const job = await exportProject(opened, project);
+        const commands = server.spawned.slice(from).map(({ spawnargs }) => spawnargs.map(arg => path.basename(String(arg)).replace(/^.*\.part.*$/, 'part').replace(/disc_\d+|restart_\d+/, 'name')).join(' '));
+        return { commands, sums: pictureSums(job.outputPath) };
+    };
+    assert.deepEqual(await run(back), await run(before));
+});
+
+test('every format takes moved clips, also after the GPU failed', async () => {
+    const opened = await open(clips.vcd);
+    const parts = [[290, 320], [20, 60]];
+    const project = arrange(opened.project, parts);
+    const shown = readFrames(opened.video);
+    const expected = parts.flatMap(([from, to]) => shown.slice(from, to));
+    for (const format of ['avi', 'mkv', 'mov', 'webm', 'flv', '3gp', 'mpeg']) {
+        assert.deepEqual(readFrames((await exportProject(opened, project, { format, quality: 'low' })).outputPath), expected, format);
+    }
+    for (const format of ['mp3', 'gif']) await exportProject(opened, project, { format });
+    if (!status.encoders.includes('NVENC H.264')) return;
+    check(await exportProject(opened, project, { encoder: 'gpu' }), opened, parts);
+    breakEncoder('h264_nvenc');
+    try {
+        const job = await exportProject(opened, project, { encoder: 'gpu' });
+        assert.equal(job.encoder, 'CPU H.264');
+        check(job, opened, parts);
+    } finally {
+        breakEncoder();
+    }
+});
 
 test('both discs get a copy, because their clock restarts', async () => {
     for (const name of ['vcd', 'dvd']) assert.equal((await open(clips[name])).info.direct, false);
@@ -208,6 +275,32 @@ test('deinterlacing and noise reduction show nothing of a removed part', async (
         for (const opened of twins) sums.push(pictureSums((await exportProject(opened, keep(opened.project, parts), options)).outputPath));
         assert.equal(sums[0].length, 57);
         assert.deepEqual(sums[0], sums[1], JSON.stringify(options));
+    }
+});
+
+test('filters carry nothing from one moved part into the next', async () => {
+    const [a, b, c] = [[20, 45], [60, 61], [100, 130]];
+    const twins = await Promise.all(makeTwins([a, b, c]).map(open));
+    const [opened] = twins;
+    const ai = { upscale: true, upscaleMode: '2x', aiModel: 'animation', deinterlace: true, denoise: true };
+    const { map } = server.app.jobs.get(opened.id).edit;
+    const settings = { vcodec: 'libx264', acodec: 'aac', crf: 0, preset: 'ultrafast', extraArgs: [] }; // lossless
+    const sums = async (parts, perClip) => {
+        const partPath = file('moved.mkv');
+        await exportCut({ inputPath: file('twin0.mkv'), inputExt: '.mkv' }, map, parts.map(([from, to]) => ({ in: from, out: to })),
+            { ffmpegPath: 'ffmpeg', format: 'mkv', settings, encoders: ['libx264'], filters: { perClip, after: [] }, dir: file('moved'), partPath });
+        return pictureSums(partPath);
+    };
+    for (const perClip of [[], ['yadif=0:-1:0'], ['hqdn3d=4:3:6:4.5'], ['yadif=0:-1:0', 'hqdn3d=2:1.5:3:3']]) {
+        const alone = [];
+        for (const part of [c, a, b]) alone.push(...await sums([part], perClip));
+        assert.deepEqual(await sums([c, a, b], perClip), alone, perClip.join());
+    }
+    for (const options of [...FILTERS, ai]) {
+        const results = []; // the removed parts are not in it either
+        for (const twin of twins) results.push(pictureSums((await exportProject(twin, arrange(twin.project, [c, a, b]), options)).outputPath));
+        assert.equal(results[0].length, 56);
+        assert.deepEqual(results[0], results[1], JSON.stringify(options));
     }
 });
 

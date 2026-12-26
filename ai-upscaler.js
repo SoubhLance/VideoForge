@@ -218,6 +218,31 @@ function describeSource(metadata) {
     };
 }
 
+const FIELDS = { progressive: 'prog', tt: 'tff', bt: 'tff', bb: 'bff', tb: 'bff' }; // the field that is shown first
+
+/** How the pictures are stored: what FFmpeg would know by itself if it opened the file. Null for what is not known. */
+function probeColours(inputPath) {
+    return new Promise((resolve, reject) => {
+        ffmpeg.ffprobe(inputPath, (err, metadata) => {
+            const video = metadata?.streams.find(s => s.codec_type === 'video' && !s.disposition?.attached_pic);
+            if (!video) return reject(new Error(`Could not read the video: ${err?.message || 'no picture'}`));
+            const known = value => (value && !['unknown', 'unspecified', 'reserved'].includes(value) ? value : null);
+            const [wide, high] = (video.sample_aspect_ratio || '0:1').split(':').map(Number);
+            const rotation = Number(video.side_data_list?.find(d => d.rotation !== undefined)?.rotation ?? video.rotation ?? 0);
+            const shape = [wide * video.width, high * video.height];
+            if (Math.abs(rotation) % 180 === 90) shape.reverse(); // FFmpeg turns the picture while reading
+            const format = video.pix_fmt || 'yuv420p';
+            resolve({
+                format: format === 'pal8' ? 'rgb24' : format.replace(/^yuvj/, 'yuv'),
+                range: format.startsWith('yuvj') ? 'pc' : known(video.color_range),
+                space: known(video.color_space), primaries: known(video.color_primaries), transfer: known(video.color_transfer),
+                fields: FIELDS[video.field_order] || null,
+                shape: wide > 0 && high > 0 ? shape : null, // of the whole picture: [width, height]
+            });
+        });
+    });
+}
+
 function probeSource(inputPath) {
     return new Promise((resolve, reject) => {
         ffmpeg.ffprobe(inputPath, (err, metadata) => {
@@ -599,19 +624,27 @@ async function* watched(frames, watch) {
 }
 
 /** Only the kept frames of a cut, see cut-export.js. A missing one would move everything after it. */
-async function* readKeptFrames(job, { total, startReader: start }, session, watch) {
-    const reader = start();
-    session.processes.push(reader);
-    reader.proc.stderr.on('data', () => watch.progress('skipping', {})); // it names every frame, also the removed ones
+async function* readKeptFrames(job, { total, readers }, session, watch) {
     let count = 0;
-    for await (const png of readPngs(reader.proc.stdout)) {
-        count++;
-        yield { png, repeat: 1 };
+    session.read = 0;
+    const started = (reader, every) => {
+        session.processes.push(reader);
+        reader.proc.stderr.on('data', (data) => { // it names the frames, also the removed ones
+            session.read += (String(data).split('pts_time:').length - 1) * every;
+            session.readAt = Date.now();
+            watch.progress('skipping', {});
+        });
+    };
+    for await (const { reader, pictures } of readers(started)) {
+        for await (const png of readPngs(pictures)) {
+            count++;
+            yield { png, repeat: 1 };
+        }
+        const code = await reader.done;
+        if (session.closed) return;
+        control.throwIfCancelled(job);
+        if (code !== 0) throw new Error(`Reading the video failed: ${reader.startError?.message || lastError(reader.output) || `exit code ${code}`}`);
     }
-    const code = await reader.done;
-    if (session.closed) return;
-    control.throwIfCancelled(job);
-    if (code !== 0) throw new Error(`Reading the video failed: ${reader.startError?.message || lastError(reader.output) || `exit code ${code}`}`);
     if (count !== total) throw new Error(`Reading the video failed: ${count} of ${total} frames were found.`);
 }
 
@@ -642,12 +675,20 @@ async function readChunk(frames, dir, firstFrame, count) {
 }
 
 /** Real-ESRGAN prints no frame numbers, so count its files for the progress. */
-function watchProgress(job, state, total) {
+function watchProgress(job, state, total, session) {
+    let moved = { done: 0, at: Date.now() };
     const timer = setInterval(async () => {
         const current = state.chunk ? await fs.promises.readdir(state.chunk.outDir).catch(() => []) : [];
         const done = state.finished + (state.chunk ? Math.min(current.length, state.chunk.names.length) : 0);
         if (state.stopped) return;
         state.onFrames?.(done);
+        if (done !== moved.done) moved = { done, at: Date.now() };
+        // The GPU has nothing to do while FFmpeg goes to a clip that is far away in the file
+        if (!state.chunk && Date.now() - moved.at > 1000 && Date.now() - session.readAt < 1000) {
+            job.stage = `Reading to the next clip, ${session.read.toLocaleString('en')} frames read`; // it moves, so nobody thinks it hangs
+            job.speed = job.eta = null;
+            return;
+        }
         if (done === 0) return;
         // Loading the model is slow, so measure from the first finished frame
         state.first ??= { done, at: Date.now() };
@@ -704,7 +745,7 @@ async function processVideoWithAI(job, options) {
 
         // While the GPU works on one chunk, the next is read and the previous is encoded
         const state = { finished: 0, chunk: null, level: 0, onOutput: () => watch.progress('enhancing', {}), onFrames: done => watch.progress('enhanced', done) };
-        stopWatching = watchProgress(job, state, source.frames);
+        stopWatching = watchProgress(job, state, source.frames, session);
         next = read(0);
         let writing = Promise.resolve();
         for (let index = 1; ; index++) {
@@ -845,6 +886,6 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
 
 module.exports = {
     checkAIAvailability, findUpscaler, processVideoWithAI, estimateTime, upscaleFrame,
-    sourceArgs, clockArgs, skipWrongTimes, hasSteadyClock, clockFix, toNumber, probeSource, run, stop, lastLine, lastError, HARMLESS, DamageLog,
+    sourceArgs, clockArgs, skipWrongTimes, hasSteadyClock, clockFix, toNumber, probeSource, probeColours, run, stop, lastLine, lastError, HARMLESS, DamageLog,
     parseGpus, gpuRank, pickFrameRate, describeSource, outputSize, upscalerSettings, measureSpeed, MODELS, limits, TEMP_DIR,
 };

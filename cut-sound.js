@@ -27,21 +27,21 @@ function checkSpace(dir, bytes) {
 }
 
 /**
- * parts: [{ input: options up to the file, start, end: seconds, ranges: [{ first, length }] in samples, in order }].
- * Without ranges the whole sound is saved. Checks that not one sample is missing.
+ * parts: [{ input: options up to the file, start, end: seconds, ranges: [{ first, length, at }] in samples }].
+ * The ranges of a part go forward in the source. at: the place in the result, so clips that were
+ * moved do not need another reading. Without ranges the whole sound is saved. Checks that not one
+ * sample is missing.
  */
 async function saveSound(job, ffmpegPath, source, parts, file, watch = control.noWatch) {
     const wanted = parts.reduce((sum, { ranges = [] }) => sum + ranges.reduce((all, { length }) => all + length, 0), 0) * 2 * source.channels;
     checkSpace(path.dirname(file), wanted);
-    const out = fs.createWriteStream(file);
-    const failed = new Promise((resolve, reject) => out.on('error', reject));
-    failed.catch(() => {});
+    const out = await fs.promises.open(file, 'w');
     const frameBytes = 2 * source.channels; // s16
-    const write = async (data) => {
-        written += data.length;
-        if (!out.write(data)) await Promise.race([new Promise(resolve => out.once('drain', resolve)), failed]);
-    };
     let written = 0;
+    const write = async (data, at) => {
+        for (let done = 0; done < data.length;) done += (await out.write(data, done, data.length - done, at + done)).bytesWritten;
+        written += data.length;
+    };
     try {
         for (const [i, { input, start = 0, end = 0, ranges }] of parts.entries()) {
             control.throwIfCancelled(job);
@@ -56,12 +56,13 @@ async function saveSound(job, ffmpegPath, source, parts, file, watch = control.n
             counter.done.then(() => { ended = true; });
             const readerFailed = reader.done.then(code => code !== 0 && !ended); // later it is only stopped
             try {
-                const left = (ranges || [{ first: 0, length: Infinity }]).map(({ first, length }) => ({ from: first * frameBytes, to: (first + length) * frameBytes }));
+                const left = (ranges || [{ first: 0, length: Infinity, at: 0 }]).map(({ first, length, at }) => ({ from: first * frameBytes, to: (first + length) * frameBytes, move: (at - first) * frameBytes }));
                 let at = 0; // bytes read so far
                 for await (const data of counter.proc.stdout) {
                     while (left.length && left[0].from < at + data.length) {
                         const to = Math.min(left[0].to, at + data.length);
-                        await write(data.subarray(Math.max(0, left[0].from - at), to - at));
+                        const from = Math.max(left[0].from, at);
+                        await write(data.subarray(from - at, to - at), from + left[0].move);
                         if (to < left[0].to) {
                             left[0].from = to;
                             break;
@@ -73,8 +74,8 @@ async function saveSound(job, ffmpegPath, source, parts, file, watch = control.n
                     if (!left.length) break; // the rest is not needed
                 }
                 // The sound can end before the picture. The missing part is silent.
-                for (const { from, to } of ranges ? left : []) {
-                    for (let missing = to - from; missing > 0; missing -= SILENCE.length) await write(SILENCE.subarray(0, Math.min(missing, SILENCE.length)));
+                for (const { from, to, move } of ranges ? left : []) {
+                    for (let place = from; place < to; place += SILENCE.length) await write(SILENCE.subarray(0, Math.min(to - place, SILENCE.length)), place + move);
                 }
                 if (left.length && await counter.done !== 0) throw new Error(`Reading the sound failed: ${counter.startError?.message || lastLine(counter.output)}`);
                 if (reader.proc.exitCode !== null && await readerFailed) throw new Error(`Reading the sound failed: ${reader.startError?.message || lastLine(reader.output)}`);
@@ -83,9 +84,8 @@ async function saveSound(job, ffmpegPath, source, parts, file, watch = control.n
             }
         }
     } finally {
-        await Promise.race([new Promise(resolve => out.end(resolve)), failed]).catch(() => {});
+        await out.close();
     }
-    if (out.errored) throw out.errored;
     if (wanted && written !== wanted) throw new Error(`The sound is not complete: ${written} of ${wanted} bytes.`);
     return file;
 }

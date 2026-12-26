@@ -129,6 +129,18 @@ const VideoForgeProject = (() => {
         return { project: replaceLayer(project, layer, { ...layer, items: layer.items.filter(other => other !== item) }), problem: null };
     }
 
+    /** Give a clip another place in its layer. index: its place when it is done, 0 is the first. */
+    function move(project, itemId, index) {
+        const { problem, layer, index: old, item } = editable(project, itemId);
+        if (problem) return refuse(project, problem);
+        if (!Number.isInteger(index)) return refuse(project, 'This is not a place in the timeline.');
+        const place = Math.max(0, Math.min(layer.items.length - 1, index));
+        if (place === old) return refuse(project, null);
+        const items = layer.items.filter(other => other !== item);
+        items.splice(place, 0, item);
+        return { project: replaceLayer(project, layer, { ...layer, items }), problem: null };
+    }
+
     // ─── Undo and redo ──────────────────────────────────────────────
     // { past, present, future, dragStart }. dragStart: the project before a drag that has not ended.
     const createHistory = (project) => ({ past: [], present: project, future: [], dragStart: null });
@@ -244,7 +256,7 @@ const VideoForgeProject = (() => {
 
     return {
         VERSION, LAYER_TYPES, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, totalFrames, duration, find, frameAt,
-        create, trim, split, remove, createHistory, drag, commit, cancelDrag, undo, redo,
+        create, trim, split, remove, move, createHistory, drag, commit, cancelDrag, undo, redo,
         keptParts, isUnedited, exportProblem, validate, normalize,
     };
 })();

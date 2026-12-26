@@ -5,6 +5,8 @@
  *
  * All places are in seconds, and "scale" is pixels for one second. Only what is in view is made.
  */
+const MOVE_DISTANCE = 6; // pixels until a press on a clip is a drag. A hand that shakes stays below.
+const MOVE_EDGE = 32;    // pixels from the side of the view where a dragged clip scrolls it
 const TIMELINE_SIDE = 8; // room beside the first and the last frame for the handle of the playhead. Also in styles.css.
 
 const timeline = {
@@ -13,6 +15,7 @@ const timeline = {
     fitFor: 0,      // seconds that fill the view then. An edit does not change the scale.
     drag: null,     // { move(clientX), end(keep) } while the pointer is down
     pointer: 0,     // last clientX of the drag
+    clickedAt: null, // clientX of the last click on a clip, until the pointer leaves that place
     planned: false,
     room: 0,        // width of everything in pixels, or 0 if it fits
     clips: new Map(), // id → { node, pictures, damage }
@@ -174,6 +177,7 @@ const timeline = {
     },
 
     renderClips(list) {
+        const focused = document.activeElement;
         const gone = new Set(this.clips.keys());
         const view = [$('tlView').scrollLeft - 200, $('tlView').scrollLeft + this.width + 200];
         const wanted = [];
@@ -195,6 +199,7 @@ const timeline = {
             }
             entry.name.textContent = editor.name;
             entry.length.textContent = length;
+            node.title = editor.project && list.length > 1 ? 'Drag to move. Ctrl+Left and Ctrl+Right also move the selected clip.' : '';
             // The name stays in view when the start of the clip is not
             const hidden = Math.max(0, $('tlView').scrollLeft - TIMELINE_SIDE - left);
             entry.label.style.transform = `translateX(${Math.max(0, Math.min(hidden, width - 200))}px)`;
@@ -205,6 +210,7 @@ const timeline = {
             this.renderDamage(entry, clip);
             wanted.push(...this.placePictures(entry, clip, left, width, view));
         }
+        if (focused !== document.activeElement && focused.isConnected && focused.closest('.clip')) focused.focus(); // it was put at another place
         for (const id of gone) {
             const { node } = this.clips.get(id);
             if (node.contains(document.activeElement)) $('playhead').focus({ focusVisible: true });
@@ -377,7 +383,8 @@ const timeline = {
         const scroll = () => {
             if (this.drag !== drag) return;
             const box = view.getBoundingClientRect();
-            const over = Math.min(0, this.pointer - box.left) + Math.max(0, this.pointer - box.right);
+            const edge = drag.edge?.() ?? 0;
+            const over = Math.min(0, this.pointer - box.left - edge) + Math.max(0, this.pointer - box.right + edge);
             if (over) {
                 const before = view.scrollLeft;
                 view.scrollLeft += Math.max(-40, Math.min(40, over / 3));
@@ -415,6 +422,73 @@ const timeline = {
                 else if (wasPlaying) editor.toggle();
             },
         });
+    },
+
+    /** Is the pointer on the line of the playhead? Then a drag moves it, also in front of a clip.
+     *  Not after a click on a clip put it there: the next drag from the same place is for the clip. */
+    isAtPlayhead(clientX) { return this.clickedAt === null && Math.abs(this.timeAtFree(clientX) * this.scale - $('tlView').getBoundingClientRect().left - TIMELINE_SIDE - this.time * this.scale) <= 5; },
+
+    /** Drag a clip to another place, or just click it to put the playhead there. */
+    dragClip(e, id) {
+        const { x: startX, y: startY } = { x: e.clientX, y: e.clientY };
+        const list = this.list();
+        const index = list.findIndex(clip => clip.id === id);
+        const { node } = this.clips.get(id);
+        const from = this.timeAtFree(startX);
+        let place = index;
+        let ghost = null;
+        const begin = () => {
+            editor.moving = true;
+            ghost = node.cloneNode(true); // the clip itself stays where it is until the end
+            ghost.classList.add('ghost');
+            ghost.removeAttribute('tabindex');
+            ghost.removeAttribute('role');
+            ghost.setAttribute('aria-hidden', 'true');
+            delete ghost.dataset.clip;
+            $('tlInner').append(ghost);
+            node.classList.add('leaving');
+            $('tlView').classList.add('moving');
+        };
+        this.startDrag(e, {
+            edge: () => (ghost ? MOVE_EDGE : 0),
+            move: (clientX, clientY = startY) => {
+                if (!ghost && Math.hypot(clientX - startX, clientY - startY) < MOVE_DISTANCE) return;
+                if (!ghost) begin();
+                ghost.style.transform = `translateX(${(list[index].start + this.timeAtFree(clientX) - from) * this.scale}px)`;
+                // It lands at the border between two clips that is nearest to the pointer
+                const time = this.timeAt(clientX);
+                const borders = [...list.map(clip => clip.start), this.total];
+                const border = borders.reduce((best, at, i) => (Math.abs(at - time) < Math.abs(borders[best] - time) ? i : best), 0);
+                place = border > index ? border - 1 : border;
+                $('landing').hidden = place === index;
+                $('landing').style.transform = `translateX(${borders[border] * this.scale}px)`;
+            },
+            end: (keep) => {
+                editor.moving = false;
+                ghost?.remove();
+                node.classList.remove('leaving');
+                $('tlView').classList.remove('moving');
+                $('landing').hidden = true;
+                if (!keep) return;
+                if (ghost) return editor.move(id, place);
+                const { playing } = editor;
+                this.clickedAt = startX;
+                editor.pause();
+                editor.seek(Math.min(editor.frames - 1, Math.floor(this.timeAt(startX) * this.fps + 0.001)));
+                if (playing) editor.toggle();
+            },
+        });
+    },
+
+    /** After a move with the keyboard: bring the clip into view, and say where it is. */
+    moved(id) {
+        this.render();
+        const list = this.list();
+        const place = list.findIndex(clip => clip.id === id);
+        const view = $('tlView');
+        const [left, right] = [list[place].start * this.scale, (list[place].start + list[place].length) * this.scale];
+        if (right < view.scrollLeft + 40 || left > view.scrollLeft + this.width - 40) view.scrollLeft = left - 40;
+        $('moveText').textContent = `Clip ${place + 1} of ${list.length}`;
     },
 
     dragHandle(e, edge) {
@@ -498,13 +572,19 @@ $('tlView').addEventListener('pointerdown', (e) => {
     const handle = e.target.closest('.trim');
     if (handle) return timeline.dragHandle(e, handle === $('trimIn') ? 'in' : 'out');
     const clip = e.target.closest('.clip');
+    const canMove = clip && editor.ready && editor.clips.length > 1 && !timeline.isAtPlayhead(e.clientX);
     if (editor.ready) editor.select(clip?.dataset.clip ?? null);
-    timeline.dragPlayhead(e);
+    if (canMove) timeline.dragClip(e, clip.dataset.clip);
+    else timeline.dragPlayhead(e);
 });
 $('tlView').addEventListener('pointermove', (e) => {
-    if (!timeline.drag) return;
+    if (!timeline.drag) {
+        if (Math.abs(e.clientX - timeline.clickedAt) > MOVE_DISTANCE) timeline.clickedAt = null;
+        $('tlView').classList.toggle('at-playhead', editor.ready && editor.clips.length > 1 && timeline.isAtPlayhead(e.clientX));
+        return;
+    }
     timeline.pointer = e.clientX;
-    timeline.drag.move(e.clientX);
+    timeline.drag.move(e.clientX, e.clientY);
 });
 $('tlView').addEventListener('pointerup', () => timeline.endDrag());
 $('tlView').addEventListener('pointercancel', () => timeline.endDrag(false));

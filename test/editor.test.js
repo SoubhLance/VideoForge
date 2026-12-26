@@ -26,9 +26,10 @@ class StandInPlayer {
 async function openEditor(answers = [READY], info = { video: {} }) {
     const toasts = [];
     const sent = [];
+    const timeline = { moved() {} };
     const player = { edited: null, playing: () => false, time: () => 0, unload() {} };
     const page = vm.createContext({
-        VideoForgeProject, CutPlayer: StandInPlayer, player, setTimeout, $: () => ({ hidden: true }),
+        VideoForgeProject, CutPlayer: StandInPlayer, player, timeline, setTimeout, $: () => ({ hidden: true }),
         video: { pause() {}, addEventListener() {} }, showToast: text => toasts.push(text),
         getJson: async (url, body) => {
             sent.push([url, body]);
@@ -93,6 +94,41 @@ test('split, delete and undo keep the playhead at a sensible place', async () =>
     assert.deepEqual([clips(), editor.edited], [[[0, 1000]], false]);
     editor.redo();
     assert.equal(editor.clips.length, 2);
+});
+
+test('a move is one step, and the playhead stays on its picture', async () => {
+    const { editor, player, clips, toasts } = await openEditor();
+    for (const frame of [100, 300]) { editor.seek(frame); editor.split(); }
+    const [first, second, third] = editor.clips.map(clip => clip.id);
+    assert.equal(editor.edited, false);
+    const steps = editor.history.past.length;
+    editor.seek(120); // in the second clip
+    editor.select(first);
+    editor.move(first, 2);
+    assert.deepEqual([clips(), editor.position, editor.selected], [[[100, 300], [300, 1000], [0, 100]], 20, first]);
+    assert.deepEqual([editor.history.past.length, editor.edited, editor.kept], [steps + 1, true, 1]);
+    editor.move(first, 2); // the same place is no step
+    assert.equal(editor.history.past.length, steps + 1);
+    editor.undo();
+    assert.deepEqual([clips(), editor.edited], [[[0, 100], [100, 300], [300, 1000]], false]);
+
+    editor.select(second);
+    editor.moveSelected(1);
+    assert.deepEqual(clips(), [[0, 100], [300, 1000], [100, 300]]);
+    editor.moveSelected(1);
+    assert.match(toasts.at(-1), /already the last clip/);
+    editor.moveSelected(-1);
+    assert.deepEqual([clips(), editor.edited, editor.history.past.length], [[[0, 100], [100, 300], [300, 1000]], false, steps + 2]);
+    editor.select(null);
+    editor.moveSelected(-1);
+    assert.match(toasts.at(-1), /Click a clip/);
+
+    editor.moving = true; // while the mouse holds a clip, no key changes the timeline
+    editor.select(third);
+    editor.remove();
+    editor.split();
+    editor.undo();
+    assert.deepEqual([clips(), editor.history.past.length], [[[0, 100], [100, 300], [300, 1000]], steps + 2]);
 });
 
 test('a split does not stop playback, and play on the last frame starts over', async () => {
