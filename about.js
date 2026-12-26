@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const paths = require('./paths');
+const { FONTS } = require('./public/fonts');
 const { version, releaseName } = require('./package.json');
 
 /** First output of a program, or an empty text. */
@@ -23,6 +24,7 @@ async function licenses(ffmpegPath) {
             : `https://ffmpeg.org\n\n${await ask(ffmpegPath, ['-hide_banner', '-L']) || 'FFmpeg was not found.'}`],
         ['Real-ESRGAN', models ? read(models) : 'The license file is missing.'],
         ['Hanken Grotesk (font)', read(path.join(__dirname, 'public', 'fonts', 'OFL-LICENSE.txt'))],
+        ...Object.entries(FONTS).filter(([key]) => key !== 'hankengrotesk').map(([key, { name }]) => [`${name} (font)`, read(path.join(__dirname, 'public', 'fonts', 'text', `${key}-OFL.txt`))]),
     ];
     return parts.map(([name, text]) => `${name}\n\n${text}`).join('\n\n\n');
 }

@@ -631,8 +631,37 @@ async function startExport() {
     }
 }
 
+/**
+ * Texts are drawn here, in the size that the server asks for, and with the same code as in the player. Then the
+ * export does not need the page any more. Throws if a font is missing.
+ */
+async function drawTexts(project, { frame, ids }) {
+    const texts = {};
+    for (const id of ids) {
+        const { item } = VideoForgeProject.find(project, id);
+        await VideoForgeText.load(item);
+        const drawn = VideoForgeText.draw(item, frame);
+        if (!drawn) {
+            texts[id] = null; // it lies outside
+            continue;
+        }
+        const { canvas: { width, height }, left, top } = drawn;
+        const pixels = drawn.canvas.getContext('2d').getImageData(0, 0, width, height).data;
+        const data = await new Response(new Blob([pixels]).stream().pipeThrough(new CompressionStream('gzip'))).blob();
+        const place = new URLSearchParams({ left, top, width, height, frameWidth: frame.width, frameHeight: frame.height });
+        const res = await fetch(`/api/texts?${place}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: data });
+        const answer = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(answer.error || 'A text could not be drawn for the export.');
+        texts[id] = answer.id;
+    }
+    return texts;
+}
+
 async function sendExport(job) {
-    const { id, outputFileName } = await getJson('/api/convert', job.body);
+    let answer = await getJson('/api/convert', job.body);
+    if (answer.draw) answer = await getJson('/api/convert', { ...job.body, texts: await drawTexts(job.body.project, answer.draw) });
+    if (!answer.id) throw new Error('The texts could not be drawn for the export. Please try again.');
+    const { id, outputFileName } = answer;
     exported.add(job.fileId);
     addJobRow(id, { ...job, name: outputFileName });
 }
@@ -1111,6 +1140,7 @@ function openGuide() {
         'How do I cut a video?': 'Click a clip in the timeline and drag its ends, or move the playhead and press Split. Delete removes the selected clip and closes the gap. Drag a clip to give it another place. Undo brings everything back, and the original file is never changed.',
         'How do I join videos?': 'Import another video. It waits in Media, which you can turn on and off under View. Press + to add it to the end of the timeline, or drag it to a place. The first clip sets the size and the frame rate. Clips with another shape get black bars, and clips without sound are silent.',
         'How do I put a video or music on top?': 'Move the playhead to the place and press Add layer. Each layer has a row of its own, and the first row is in front. Drag a clip to another time, drag its ends to trim it, and drag the name of a layer up or down to change what is in front. The eye hides, the speaker mutes and the lock protects a layer. Properties has the place, size, opacity and volume. A video on top starts muted. What goes on after the end of the main video is not exported.',
+        'How do I add a title?': 'Move the playhead and press Text. The new title lasts 5 seconds, and you can type at once. Press Enter for another line. Properties has six looks, the fonts, the colours, an outline, a shadow and a background. Drag the title in the picture to move it, or a corner to resize it. In the timeline, drag its ends to change when it is seen. Letters that the chosen font does not have come from another font of the app, also Bengali and Hindi.',
         'How do I make a tall or square video?': 'Choose a Ratio above the picture, such as 9:16. Picture decides if the video gets black bars, loses its edges or is stretched. The size of the export is shown next to it. The zoom buttons on the right only change your view.',
         'How do I crop or turn a video?': 'Click a clip and press Crop. Drag the edges, or press Remove black borders to find them. Rotate turns the picture by 90 degrees. Done keeps the crop, and Escape leaves everything as it was. The first clip decides the size of the export while Ratio is Original.',
         'How do I move the panels?': 'Drag the name of a panel to a side, or onto another panel to make tabs. Drag the edges to resize. The three dots do the same with the keyboard. View has ready layouts, keeps your own one, and Reset layout brings everything back.',
@@ -1127,19 +1157,20 @@ function openGuide() {
 const openShortcuts = () => openDialog('Keyboard shortcuts', factList({
     'Ctrl + O': 'Import, also several files', 'Ctrl + E': 'Export',
     ...(window.videoforge ? { 'Ctrl + N': 'New project', 'Ctrl + Shift + O': 'Open project', 'Ctrl + S': 'Save', 'Ctrl + Shift + S': 'Save as' } : { 'Ctrl + N': 'Clear workspace' }), Space: 'Play or pause', 'Left, Right': 'Move one frame', 'Home, End': 'Go to the start or the end',
-    S: 'Split at the playhead', C: 'Crop the clip', 'Arrows on a crop handle': 'Move the edge, with Shift in larger steps', 'Alt while dragging': 'Do not snap', Delete: 'Delete the selected clip', 'Ctrl + Left, Ctrl + Right': 'Move the selected clip. In a layer: one frame, with Shift 10', 'Ctrl + Up, Ctrl + Down': 'Bring the layer forward or send it back', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
+    S: 'Split at the playhead', C: 'Crop the clip', T: 'Add a text', 'Arrows on a crop handle': 'Move the edge, with Shift in larger steps', 'Alt while dragging': 'Do not snap', Delete: 'Delete the selected clip', 'Ctrl + Left, Ctrl + Right': 'Move the selected clip. In a layer: one frame, with Shift 10', 'Ctrl + Up, Ctrl + Down': 'Bring the layer forward or send it back', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
     'Left, Right on a trim handle': 'Trim one frame, with Shift 10 frames', 'Arrows on the frame in the picture': 'Move or resize the clip', H: 'Move the view while zoomed in', 'Ctrl + wheel on the picture': 'Shrink or enlarge the view', 'Arrows on a panel edge': 'Resize it, with Shift in larger steps', Esc: 'Stop a drag, close menus and dialogs',
 }));
 
 $('aboutClose').addEventListener('click', () => $('about').close());
 closeOnOutsideClick($('about'));
-$('licensesBtn').addEventListener('click', async () => {
+async function openLicenses() {
     try {
         openDialog('Licenses', el('pre', { textContent: await (await request('/api/licenses')).text() }), { width: 720 });
     } catch (err) {
         showError(err.message);
     }
-});
+}
+$('licensesBtn').addEventListener('click', openLicenses);
 $('systemInfoBtn').addEventListener('click', async () => {
     try {
         await copyText(await (await request('/api/system-info')).text(), 'System info copied');
@@ -1180,6 +1211,7 @@ const MENUS = {
                 { label: 'Bring the layer forward', keys: 'Ctrl+Up', action: () => editor.moveSelectedLayer(-1), disabled: !editor.selected },
                 { label: 'Send the layer back', keys: 'Ctrl+Down', action: () => editor.moveSelectedLayer(1), disabled: !editor.selected },
             ] : []),
+            { label: 'Add a text', keys: 'T', action: () => editor.addText(), disabled: editor.empty },
             { label: 'Add layer', action: () => timeline.openLayerMenu($('layerBtn')) },
             null,
         ] : []),
@@ -1190,6 +1222,7 @@ const MENUS = {
     help: () => [
         { label: 'Guide', action: openGuide },
         { label: 'Keyboard shortcuts', action: openShortcuts },
+        { label: 'Licenses', action: openLicenses },
         null,
         { label: 'About VideoForge', action: () => $('about').showModal() },
     ],
@@ -1253,7 +1286,10 @@ function editorKey(e) {
     else if (e.key.toLowerCase() === 's') action = 'split';
     else if (e.key.toLowerCase() === 'h') return viewer.toggleHand();
     else if (e.key.toLowerCase() === 'c' && !e.repeat && editor.ready) return cropper.toggle();
-    else if (e.key === 'Delete') action = 'remove';
+    else if (e.key.toLowerCase() === 't' && !e.repeat && editor.ready) {
+        e.preventDefault(); // the box has the keyboard now, and must not get this letter
+        return editor.addText();
+    } else if (e.key === 'Delete') action = 'remove';
     else if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key) && !e.target.closest('input[type="range"]')) action = e.key;
     if (!action || !editor.files.length) return;
     e.preventDefault();

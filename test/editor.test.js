@@ -30,7 +30,7 @@ async function openEditor(answers = [READY], info = { video: {} }) {
     const timeline = { moved() {}, grown() {}, reveal() {}, said() {} };
     const player = { edited: null, playing: () => false, time: () => 0, unload() {} };
     const page = vm.createContext({
-        VideoForgeProject, CutPlayer: StandInPlayer, panels: { bring() {}, render() {} }, player, timeline, setTimeout, $: () => ({ hidden: true }),
+        VideoForgeProject, CutPlayer: StandInPlayer, VideoForgeText: { keep() {}, isLoaded: () => true }, textPanel: { type() {}, render() {} }, panels: { bring() {}, render() {} }, player, timeline, setTimeout, $: () => ({ hidden: true }),
         video: { pause() {}, addEventListener() {} }, showToast: text => toasts.push(text),
         getJson: async (url, body) => {
             sent.push([url, body]);
@@ -43,6 +43,33 @@ async function openEditor(answers = [READY], info = { video: {} }) {
     const clips = () => editor.clips.map(clip => [clip.inFrame, clip.outFrame]);
     return { editor, player, toasts, sent, clips, page };
 }
+
+test('a new text and its words are one step, and an empty one leaves with it', async () => {
+    const { editor } = await openEditor();
+    const words = () => editor.project.layers.filter(({ type }) => type === 'text').flatMap(({ items }) => items.map(({ text }) => text));
+    const steps = () => editor.history.past.length;
+    editor.seek(40);
+    editor.addText();
+    for (const text of ['S', 'Su', 'Summer']) editor.type(text);
+    editor.endTyping();
+    assert.deepEqual([words(), steps(), editor.position], [['Summer'], 1, 40]);
+    editor.type('Summer!');
+    editor.type('Summer!!');
+    editor.endTyping();
+    assert.deepEqual([words(), steps()], [['Summer!!'], 2]);
+    editor.type(' ');
+    editor.endTyping();
+    assert.deepEqual([words(), steps()], [[], 3]);
+    editor.undo();
+    assert.deepEqual(words(), ['Summer!!']);
+    editor.undo();
+    editor.undo();
+    assert.deepEqual([words(), editor.edited, steps()], [[], false, 0]);
+    editor.addText(); // and nothing is typed
+    editor.type('');
+    editor.endTyping();
+    assert.deepEqual([words(), steps(), editor.edited], [[], 0, false]);
+});
 
 test('a drag of a trim handle is one step, and shows the edge', async () => {
     const { editor, clips } = await openEditor();

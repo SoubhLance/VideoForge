@@ -191,7 +191,7 @@ test('what this version cannot render is refused, never left out', () => {
     assert.equal(P.exportProblem(withLayer({ muted: true })), null);
     assert.match(P.exportProblem(withLayer({ muted: true }), null), /muted/);
     assert.match(P.exportProblem(withLayer({ items: [{ ...layer.items[0], glow: {} }] })), /glow/);
-    assert.match(P.exportProblem({ ...project, layers: [{ ...layer, id: 't', type: 'text', main: false, name: 'Title', items: [{ id: 'x' }] }, layer] }), /Title/);
+    assert.match(P.exportProblem({ ...project, layers: [{ ...layer, id: 't', type: 'shape', main: false, name: 'Title', items: [{ id: 'x' }] }, layer] }), /Title/);
     assert.match(P.exportProblem({ ...project, output: { ...project.output, width: 100 } }), /size/);
     assert.equal(P.exportProblem(joined({ fps: '30/1' })), null);
     assert.match(P.exportProblem(joined({ hdr: true })), /b\.mp4 is an HDR video/);
@@ -333,7 +333,7 @@ test('a project of the version before gets what it did not know', () => {
 
 test('the same file works in the page', () => {
     const context = vm.createContext({});
-    vm.runInContext(`${fs.readFileSync(path.join(__dirname, '../public/project.js'), 'utf8')}\nthis.result = VideoForgeProject.VERSION;`, context);
+    vm.runInContext(`${['fonts', 'project'].map(name => fs.readFileSync(path.join(__dirname, `../public/${name}.js`), 'utf8')).join('\n')}\nthis.result = VideoForgeProject.VERSION;`, context);
     assert.equal(context.result, P.VERSION);
 });
 
@@ -439,7 +439,7 @@ test('a clip on top has the same place in every size, and old projects still ope
     for (const key of ['x', 'y', 'width', 'height', 'radius']) assert.ok(Math.abs(large[key] / 4 - small[key]) <= 0.51, key);
     assert.deepEqual([large.angle, large.opacity, large.radius], [20, 0.4, large.height / 4]);
     const now = P.create(media());
-    for (const version of [1, 2, 3, 4]) {
+    for (const version of [1, 2, 3, 4, 5]) {
         const old = structuredClone(now);
         old.version = version;
         if (version < 3) { delete old.output.ratio; delete old.output.picture; }

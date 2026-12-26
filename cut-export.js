@@ -291,11 +291,14 @@ async function exportCut(job, map, clips, options) {
     const isLayered = hasPicture && Boolean(options.layersFor);
     const last = isLayered && format !== 'gif' ? after.filter(filter => filter.startsWith('setparams=')) : after; // for the finished picture
     const own = isLayered && format !== 'gif' ? after : []; // for the main video, before anything lies on it
-    const raw = hasPicture && (passes.length > 1 || isLayered) ? await describeRaw(job, map, [...perClip, ...own], isLayered ? found => (found === 'yuvj420p' ? found : 'yuv420p') : undefined) : null;
-    const layers = isLayered ? options.layersFor(frameOf(map.source, raw, [...perClip, ...own]), [{ start: 0, length: lengthOf(clips), box: boxIn(map.source, raw) }]) : null;
+    const described = hasPicture && (passes.length > 1 || isLayered) ? await describeRaw(job, map, [...perClip, ...own], isLayered ? found => (found === 'yuvj420p' ? found : 'yuv420p') : undefined) : null;
+    const layers = isLayered ? options.layersFor(frameOf(map.source, described, [...perClip, ...own]), [{ start: 0, length: lengthOf(clips), box: boxIn(map.source, described) }]) : null;
+    const titles = layers?.titles(map.source.fps); // the encoder can do these itself
+    const raw = titles && passes.length === 1 ? null : described;
     await layers?.prepare();
-    const picture = raw ? { inputs: raw.input, count: 1, outputs: [], graph: ['-filter_complex', `[0:v:0]${[...raw.filters, ...last].join(',')}[v]`] }
-        : hasPicture ? pictureInput(job, map, clips, options) : { inputs: [], count: 0, outputs: [], graph: [] };
+    const onTop = count => (titles ? [titles.filter(count + (sound ? 1 : 0))] : []);
+    const picture = raw ? { inputs: raw.input, count: 1, outputs: [], graph: ['-filter_complex', `[0:v:0]${[...raw.filters, ...onTop(1), ...last].join(',')}[v]`] }
+        : hasPicture ? pictureInput(job, map, clips, titles ? { ...options, filters: { perClip, after: [...own, ...onTop(1), ...last] } } : options) : { inputs: [], count: 0, outputs: [], graph: [] };
     const total = lengthOf(clips);
     const work = hasPicture ? passes.reduce((sum, pass) => sum + pass.at(-1).out - firstFrame(map, pass[0]), 0) : 0; // frames to read
     const expected = hasPicture ? expectedFrames(format, map.source, total) : null;
@@ -312,7 +315,7 @@ async function exportCut(job, map, clips, options) {
             if (sound && format !== '3gp') output.push('-b:a', settings.audioBitrate);
         }
         const writer = run(job, ffmpegPath, ['-y', '-hide_banner', '-nostats', '-nostdin', '-v', 'level+info', '-progress', 'pipe:1',
-            ...picture.inputs, ...(sound ? soundInput(mixed?.format || map.source, sound) : []), ...picture.outputs, ...picture.graph,
+            ...picture.inputs, ...(sound ? soundInput(mixed?.format || map.source, sound) : []), ...(titles?.inputs || []), ...picture.outputs, ...picture.graph,
             ...output, ...settings.extraArgs, partPath], { stdio: [raw ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
         let written = 0;
         let read = 0;
@@ -345,7 +348,7 @@ async function exportCut(job, map, clips, options) {
             const readers = inTurn(job, map, clips, { ...options, filters: { perClip, after: [...own, `format=${raw.format}`] } }, ['-c:v', 'rawvideo', '-f', 'rawvideo'],
                 (reader, every) => reader.proc.stderr.on('data', data => countRead(data, every)));
             try {
-                await sendReadings(job, readers, writer, layers);
+                await sendReadings(job, readers, writer, titles ? null : layers);
             } catch (err) {
                 await stop(writer);
                 throw err;

@@ -23,6 +23,7 @@ const layerSound = require('./layer-sound');
 const { prepareSound } = require('./sound-copy');
 const projects = require('./public/project');
 const about = require('./about');
+const textExport = require('./text-export');
 const unfinished = require('./unfinished');
 
 // Prevent server crashes from unhandled errors
@@ -597,7 +598,7 @@ function readLayers(project, jobOf) {
     });
     return {
         known, layers: {
-            project: known, sounds: projects.heardSounds(known), sound: projects.soundFor(known), hasPictures: projects.mainLayer(known).hidden || projects.shownLayers(known).length > 0,
+            project: known, sounds: projects.heardSounds(known), sound: projects.soundFor(known), hasPictures: projects.mainLayer(known).hidden || projects.shownLayers(known).length > 0 || projects.shownTexts(known).length > 0,
             files: new Map([...files].map(([id, { job: { inputPath, inputExt, originalName }, map }]) => [id, { file: { inputPath, inputExt, originalName }, map }])),
         },
     };
@@ -631,6 +632,48 @@ function readJoin(project, jobOf, target) {
             files: new Map([...found].map(([id, { inputPath, inputExt, originalName, edit }]) => [id, { file: { inputPath, inputExt, originalName }, map: edit.map }])),
         },
     };
+}
+
+// ─── Texts ──────────────────────────────────────────────────────────
+const drawnTexts = textExport.createStore();
+
+/** One text as the page has drawn it: packed pixels. Resolves to its id, which /api/convert gets. */
+app.post('/api/texts', express.raw({ type: 'application/octet-stream', limit: '256mb' }), (req, res) => {
+    try {
+        res.json({ id: drawnTexts.add(textExport.readPicture(req.body, req.query)) });
+    } catch (err) {
+        res.status(400).json({ error: err.message });
+    }
+});
+
+/** The pixels of the finished pictures: { width, height, shown: as people see it, if its pixels are not square }. cut: of readProject(). */
+function pixelsOf({ join, map: { source } = {} }, { resolution, scale, useAI }) {
+    if (join) return join.size;
+    if (useAI) return aiUpscaler.outputSize(source, scale, resolution).frame;
+    if (resolution !== 'source') {
+        const [width, height] = resolution.split('x').map(Number);
+        return { width, height };
+    }
+    const { width, height, shape } = source;
+    const shown = Math.round(height * shape);
+    return { width, height, ...(shape && shown !== width ? { shown: { width: shown, height } } : {}) };
+}
+
+/**
+ * The pictures of all texts that are seen: { texts: Map of clip id → picture, or null if it lies outside }, or { draw }: what
+ * the page has to draw first. drawn: { clip id: id of its picture, or null }.
+ */
+function readTexts({ layers }, drawn, frame) {
+    const shown = layers ? projects.shownTexts(layers.project).map(({ item }) => item.id) : [];
+    if (!shown.length) return {};
+    const texts = new Map();
+    for (const id of shown) {
+        const picture = drawn?.[id] === null ? null : drawnTexts.get(drawn?.[id]);
+        if (picture === undefined || (picture && (picture.frameWidth !== frame.width || picture.frameHeight !== frame.height))) return { draw: { frame, ids: shown } };
+        texts.set(id, picture);
+    }
+    drawnTexts.remove(shown.map(id => drawn[id]));
+    return { texts };
 }
 
 // ─── Cache (uploads and temp files, never exports) ──────────────────
@@ -1073,7 +1116,8 @@ app.post('/api/convert', (req, res) => {
         sharpen = false, // together with 'denoise'
         outputDir = null,
         project = null, // what the user cut, see public/project.js
-        files = null // of a project with several videos: { media id: id of the imported file }
+        files = null, // of a project with several videos: { media id: id of the imported file }
+        texts = null // see readTexts()
     } = req.body;
 
     // Validate parameters
@@ -1116,6 +1160,11 @@ app.post('/api/convert', (req, res) => {
     const target = isAudioOnly ? null : { resolution: format === 'gif' ? 'source' : resolution, scale: useAI ? AI_SCALES[upscaleMode] : 1 };
     const cut = readProject(project, job, files, target);
     if (cut.error) return res.status(cut.status).json({ error: cut.error });
+    if (target && cut.layers?.hasPictures) {
+        const found = readTexts(cut, texts, pixelsOf(cut, { ...target, useAI }));
+        if (found.draw) return res.json({ draw: found.draw });
+        cut.layers.texts = found.texts;
+    }
 
     const defaultBaseName = path.basename(job.originalName, path.extname(job.originalName));
     const finalBaseName = sanitizeFilename(outputName, defaultBaseName);
@@ -1328,7 +1377,7 @@ async function checkFiles(files) {
 /** What the export has to know about layers: { mixed, layersFor } for exportCut(), exportJoin() and the AI. Empty without any. */
 function layerOptions(job, layers, common, options) {
     if (!layers) return {};
-    const { project, files, sounds, sound, hasPictures } = layers;
+    const { project, files, texts, sounds, sound, hasPictures } = layers;
     const { fps } = project.output;
     const total = projects.totalFrames(project);
     const isOwnSound = sounds.every(({ main }) => main) && !projects.mainLayer(project).muted;
@@ -1337,7 +1386,7 @@ function layerOptions(job, layers, common, options) {
     const filters = options.useAI ? { perClip: [options.deinterlace && 'yadif=0:-1:0'].filter(Boolean), after: [] } : clean;
     return {
         ...(isOwnSound ? {} : { mixed: { format: sound, make: () => layerSound.mixSound(job, { sounds, files, fps, total, sound }, common) } }),
-        ...(hasPictures ? { layersFor: (frame, boxes, more = {}) => layerExport.createLayers(job, { project, files }, frame, boxes, { ...common, filters, ...more }) } : {}),
+        ...(hasPictures ? { layersFor: (frame, boxes, more = {}) => layerExport.createLayers(job, { project, files, texts }, frame, boxes, { ...common, filters, ...more }) } : {}),
     };
 }
 

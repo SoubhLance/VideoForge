@@ -17,22 +17,60 @@
  *          they also have the settings of LOOKS. What lies after the end of the main layer stays, but is not exported.
  *          A video can have crop: { x, y, width, height } in pixels of the file, before it is turned, and turn: 90, 180 or 270
  *          degrees to the right. Without them, all of the picture is seen. seen() is the only place that knows its new shape.
+ *          A text has no mediaId. It has the settings of TEXT and STYLE, and counts thousandths of a second like a sound.
+ *          How it looks is only decided in text.js, for the player and the export.
  *
  * Clips from different files are a join. Its timeline counts frames of the output, and a clip with
  * another frame rate repeats or leaves out pictures. placeClips() is the only place that decides which,
  * for every layer. placeLayer() is the only place that decides where a layer is in the picture.
  */
 const VideoForgeProject = (() => {
-    const VERSION = 5; // 1: one video, without the facts from displayWidth on. 2: without ratio and picture. 3: only the main layer. 4: without crop and turn
+    const { FONTS } = typeof module === 'undefined' ? VideoForgeFonts : require('./fonts');
+    const VERSION = 6; // 1: one video, without the facts from displayWidth on. 2: without ratio and picture. 3: only the main layer. 4: without crop and turn. 5: without text
     const RATIOS = { original: null, '16:9': 16 / 9, '1:1': 1, '9:16': 9 / 16, '2.35:1': 2.35 };
     const PICTURES = ['fit', 'fill', 'stretch'];
     const MAX_SIDE = 16384; // what the encoders can do
     const LAYER_TYPES = ['video', 'text', 'shape', 'drawing', 'sound'];
     const SOUND_FPS = '1000/1';
-    /** Settings of a clip outside the main layer: [smallest, largest, at the start]. x, y and w are percent of the frame. */
+    /** Settings of a clip outside the main layer: [smallest, largest, at the start]. x, y and w are percent of the frame. The x and y of a text are its middle. */
     const LOOKS = {
         video: { x: [-200, 200, 66], y: [-200, 200, 6], w: [1, 400, 28], angle: [-180, 180, 0], round: [0, 100, 0], opacity: [0, 100, 100], volume: [0, 100, 0] },
         sound: { volume: [0, 100, 100], fadeIn: [0, 3600, 0], fadeOut: [0, 3600, 0] },
+        text: { x: [-50, 150, 50], y: [-50, 150, 50], size: [1, 100, 12], angle: [-180, 180, 0], opacity: [0, 100, 100] },
+    };
+    /** The four paints of a text: [smallest, largest, when it is added] of their numbers. A paint is null if there is none, and hidden with its eye. */
+    const PAINTS = {
+        fill: { opacity: [0, 100, 100], turn: [0, 360, 180] }, // to: a second colour, or empty. turn: of the gradient, 180 is downwards
+        outline: { opacity: [0, 100, 100], width: [1, 30, 6] }, // width and soft are percent of the letters
+        shadow: { opacity: [0, 100, 80], soft: [0, 40, 8] },
+        background: { opacity: [0, 100, 100] },
+    };
+    const COLOURS = { fill: '#ffffff', outline: '#111111', shadow: '#000000', background: '#f9b17a' };
+    const ALIGNS = ['left', 'centre', 'right'];
+    const TEXT_KEYS = ['text', 'align', 'font', 'bold', 'italic', ...Object.keys(PAINTS)];
+    const MAX_TEXT = 2000; // letters
+    const TEXT_SECONDS = 5;
+    const TEXT_START = 5e7; // the first frame of a new text, so its start can be pulled to the left too
+    /** What a text is cut from. It has no file. */
+    const TEXT_MEDIA = { id: undefined, kind: 'text', name: 'Text', fps: SOUND_FPS, frames: 1e8, duration: 1e11, hasSound: false, hdr: false };
+
+    const paint = (kind, more = {}) => ({
+        color: COLOURS[kind], ...Object.fromEntries(Object.entries(PAINTS[kind]).map(([key, [, , usual]]) => [key, usual])), ...(kind === 'fill' ? { to: '' } : {}), hidden: false, ...more,
+    });
+    const style = (name, font, bold, fill, { outline = null, shadow = null, background = null } = {}) => ({
+        name, style: {
+            font, bold, italic: false, fill: paint('fill', fill), outline: outline && paint('outline', outline),
+            shadow: shadow && paint('shadow', shadow), background: background && paint('background', background),
+        },
+    });
+    /** The looks of a text, one click each. They never change the words, the size or the place. */
+    const STYLES = {
+        golden: style('Golden', 'playfairdisplay', true, { color: '#fff0c9', to: '#e8873a' }, { shadow: { color: '#000000', opacity: 75, soft: 8 } }),
+        clean: style('Clean', 'montserrat', true, { color: '#ffffff' }, { shadow: { color: '#000000', opacity: 80, soft: 8 } }),
+        subtitle: style('Subtitle', 'opensans', true, { color: '#ffd84d' }, { outline: { color: '#111111', width: 6 } }),
+        ticket: style('Ticket', 'bebasneue', false, { color: '#24140a' }, { background: { color: '#f9b17a' } }),
+        sticker: style('Sticker', 'poppins', true, { color: '#c8402f' }, { outline: { color: '#ffffff', width: 11 }, shadow: { color: '#000000', opacity: 60, soft: 10 } }),
+        diary: style('Diary', 'caveat', true, { color: '#ffffff' }, { shadow: { color: '#101828', opacity: 90, soft: 12 } }),
     };
     const TURNS = [90, 180, 270];
     const LEAST_CROP = 32; // pixels that stay at least, on every side
@@ -57,7 +95,9 @@ const VideoForgeProject = (() => {
 
     // ─── Look things up ─────────────────────────────────────────────
     const mainLayer = (project) => project.layers.find(layer => layer.main);
-    const mediaOf = (project, item) => project.media.find(media => media.id === item.mediaId);
+    const mediaOf = (project, item) => (typeof item.text === 'string' ? TEXT_MEDIA : project.media.find(media => media.id === item.mediaId));
+    /** What a clip is called: its file, or the first line of a text. */
+    const nameOf = (item, media) => (typeof item.text === 'string' ? item.text.trim().split('\n')[0].slice(0, 60).trim() || 'Empty text' : media.name);
     const lengthOf = (item) => item.outFrame - item.inFrame;
     const totalFrames = (project) => layout(project).total;
     const duration = (project) => toMicroseconds(totalFrames(project), project.output.fps);
@@ -138,7 +178,7 @@ const VideoForgeProject = (() => {
      */
     function placeClips(project, clips, outputFps) {
         const output = placesOf(outputFps);
-        const rates = new Map([...new Set(clips.map(({ mediaId }) => mediaId))].map(id => [id, placesOf(project.media.find(media => media.id === id).fps)]));
+        const rates = new Map([...new Set(clips.map(({ mediaId }) => mediaId))].map(id => [id, placesOf((id === undefined ? TEXT_MEDIA : project.media.find(media => media.id === id)).fps)]));
         let base = output.num;
         for (const { num } of rates.values()) base = base / divisor(base, num) * num;
         base *= 2n; // so many parts of a second make everything a whole number
@@ -195,7 +235,7 @@ const VideoForgeProject = (() => {
             const placed = [];
             while (items.length) {
                 let count = 1;
-                while (items[count]?.mediaId === items[0].mediaId && items[count].inFrame === items[count - 1].outFrame) count++;
+                while (items[count] && items[count].mediaId === items[0].mediaId && items[count].inFrame === items[count - 1].outFrame) count++;
                 const from = toFrame(items[0].start, fps);
                 const run = placeClips(project, items.slice(0, count), fps).clips;
                 const other = run.findIndex(({ start }, i) => i > 0 && toFrame(items[i].start, fps) !== from + start);
@@ -218,8 +258,11 @@ const VideoForgeProject = (() => {
     /** Clips that lie after the end of the main layer, all or in part. */
     const pastEnd = (project) => placedLayers(project).filter(({ start, length }) => start + length > totalFrames(project));
 
-    /** What is seen above or below the main layer, front first. */
-    const shownLayers = (project) => placedLayers(project).filter(({ layer, item, start }) => layer.type === 'video' && !layer.hidden && item.opacity > 0 && start < totalFrames(project));
+    const shownOf = (project, type) => placedLayers(project).filter(({ layer, item, start }) => layer.type === type && !layer.hidden && item.opacity > 0 && start < totalFrames(project));
+    /** The videos that are seen above or below the main layer, front first. */
+    const shownLayers = (project) => shownOf(project, 'video');
+    /** The texts that are seen, front first. Nothing is seen of one without letters, or without any paint. */
+    const shownTexts = (project) => shownOf(project, 'text').filter(({ item }) => item.text.trim() && Object.keys(PAINTS).some(key => key !== 'shadow' && item[key] && !item[key].hidden && item[key].opacity > 0));
 
     /**
      * Every sound of the result: [{ mediaId, in, out, start, length, early, volume: 0 to 1, fadeIn, fadeOut: in seconds, main }].
@@ -240,7 +283,7 @@ const VideoForgeProject = (() => {
     /** Is there anything besides the picture and the sound of the main layer? If not, the export does not know about layers. */
     function isLayered(project) {
         const { hidden, muted } = mainLayer(project);
-        return hidden || muted || shownLayers(project).length > 0 || heardSounds(project).some(({ main }) => !main);
+        return hidden || muted || shownLayers(project).length > 0 || shownTexts(project).length > 0 || heardSounds(project).some(({ main }) => !main);
     }
 
     /** Only the main layer, with nothing switched off: the page shows no layers then. */
@@ -429,7 +472,7 @@ const VideoForgeProject = (() => {
 
     /** A project of an older version, with what it did not know yet. */
     function upgrade(project) {
-        if (![1, 2, 3, 4].includes(project.version)) return project;
+        if (![1, 2, 3, 4, 5].includes(project.version)) return project;
         const picked = project.version === 1 ? { pickedSize: '', pickedFps: '' } : {};
         const shape = project.version >= 3 ? {} : { ratio: 'original', picture: 'fit' };
         const media = project.media.map(one => (project.version === 1 || one.kind === 'sound' ? asMedia(one, one.id) : one));
@@ -563,6 +606,49 @@ const VideoForgeProject = (() => {
         item.start = toMicroseconds(freePlace(placedLayers(project).filter(one => one.layer === layer), length, start), project.output.fps);
         return { project: replaceLayer(next, layer, { ...layer, items: [...layer.items, item].sort((a, b) => a.start - b.start) }), problem: null };
     }
+
+    /**
+     * Add a text at a frame of the output: in front, or in the layer of the text beside: an id, if there is room.
+     * The new clip is i{nextId}. words: what it says until the user types.
+     */
+    function addText(project, words, place = 0, beside = null) {
+        const { fps } = project.output;
+        const start = Math.max(0, Math.round(place));
+        const looks = Object.fromEntries(Object.entries(LOOKS.text).map(([key, [, , usual]]) => [key, usual]));
+        const item = {
+            id: `i${project.nextId}`, inFrame: TEXT_START, outFrame: TEXT_START + TEXT_SECONDS * 1000, start: toMicroseconds(start, fps), in: 0, out: 0,
+            text: words, align: 'centre', ...STYLES.clean.style, ...looks,
+        };
+        const next = { ...project, nextId: project.nextId + 2 };
+        const layer = project.layers.find(({ type, locked, hidden, items }) => type === 'text' && !locked && !hidden && items.some(({ id }) => id === beside));
+        const { length } = placeClips(project, [item], fps).clips[0];
+        const isFree = layer && placedLayers(project).every(one => one.layer !== layer || one.start >= start + length || one.start + one.length <= start);
+        if (isFree) return { project: replaceLayer(next, layer, { ...layer, items: [...layer.items, item].sort((a, b) => a.start - b.start) }), problem: null };
+        const added = { id: `l${project.nextId + 1}`, type: 'text', main: false, name: 'Text', muted: false, hidden: false, locked: false, items: [item] };
+        return { project: settle({ ...next, layers: [added, ...project.layers] }), problem: null };
+    }
+
+    /** Change the words or the style of a text, see TEXT_KEYS. */
+    function setText(project, itemId, changes) {
+        const { problem, layer, item } = editable(project, itemId);
+        if (problem) return refuse(project, problem);
+        const changed = { ...item, ...changes };
+        if (layer.type !== 'text' || !Object.keys(changes).every(key => TEXT_KEYS.includes(key)) || !isStyled(changed)) return refuse(project, 'This text cannot be changed like this.');
+        if (JSON.stringify(changed) === JSON.stringify(item)) return refuse(project, null);
+        return { project: replaceLayer(project, layer, { ...layer, items: layer.items.map(other => (other === item ? changed : other)) }), problem: null };
+    }
+
+    /** What is wrong with a paint is never repaired: it is not valid. */
+    function isPaint(kind, value) {
+        if (value === null) return true;
+        const keys = ['color', 'hidden', ...(kind === 'fill' ? ['to'] : []), ...Object.keys(PAINTS[kind])];
+        const isColour = (colour) => typeof colour === 'string' && /^#[0-9a-f]{6}$/.test(colour);
+        return isObject(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)) && isColour(value.color) && typeof value.hidden === 'boolean'
+            && (kind !== 'fill' || value.to === '' || isColour(value.to)) && Object.entries(PAINTS[kind]).every(([key, [least, most]]) => Number.isFinite(value[key]) && value[key] >= least && value[key] <= most);
+    }
+
+    const isStyled = ({ text, align, font, bold, italic, ...rest }) => typeof text === 'string' && text.length <= MAX_TEXT && ALIGNS.includes(align) && typeof font === 'string' && Object.hasOwn(FONTS, font)
+        && typeof bold === 'boolean' && typeof italic === 'boolean' && Object.keys(PAINTS).every(kind => isPaint(kind, rest[kind]));
 
     /** Change settings of a clip, see LOOKS. Values are moved into what is possible. */
     function setLook(project, itemId, looks) {
@@ -780,18 +866,18 @@ const VideoForgeProject = (() => {
         if (other) return `This version cannot export the layer ${other.name}.`;
         if (outsideOf(project).length) return 'A clip lies after the end of its video. Trim or delete it first.';
         if (!main.items.length) return 'The timeline is empty, so there is nothing to export.';
-        const extra = project.layers.flatMap(layer => layer.items.flatMap(item => Object.keys(item).filter(key => !ITEM_KEYS.includes(key) && !(layer.type === 'video' && ['crop', 'turn'].includes(key)) && (layer.main || !LOOKS[layer.type][key])))).at(0);
+        const extra = project.layers.flatMap(layer => layer.items.flatMap(item => Object.keys(item).filter(key => !ITEM_KEYS.includes(key) && !(layer.type === 'video' && ['crop', 'turn'].includes(key)) && (layer.main || !(LOOKS[layer.type][key] || (layer.type === 'text' && TEXT_KEYS.includes(key))))))).at(0);
         if (extra) return `This version cannot export the clip setting ${extra}.`;
         const wanted = outputFor(project);
         if (['width', 'height', 'fps'].some(key => project.output[key] !== wanted[key])) return 'This version cannot change the size or frame rate of a project.';
         if (isLayered(project)) {
-            const shown = target ? shownLayers(project) : [];
+            const shown = target ? [...shownLayers(project), ...shownTexts(project)] : [];
             if (target && main.hidden && !shown.length) return 'Every video layer is hidden, so there is nothing to see. Show one of them, or export only the sound.';
             if (!target && !heardSounds(project).length) return 'Every sound is muted, so there is nothing to export.';
             const bright = shown.length && [...usedMedia(project), ...shown.map(({ media }) => media)].find(media => media.hdr);
-            if (bright) return `${bright.name} is an HDR video. This version cannot combine HDR with a video on top.`;
+            if (bright) return `${bright.name} is an HDR video. This version cannot combine HDR with a video or a text on top.`;
             const flash = shown.find(({ length }) => !length);
-            if (flash) return `A clip of ${flash.media.name} is too short for the frame rate of the export. Make it longer or delete it.`;
+            if (flash) return `${flash.item.text ? 'A text' : `A clip of ${flash.media.name}`} is too short for the frame rate of the export. Make it longer or delete it.`;
         }
         if (!isJoin(project) && !(target && (isFramed(project, target) || main.hidden))) return null;
         const { width, height } = frameSize(project, target || {});
@@ -849,9 +935,10 @@ const VideoForgeProject = (() => {
         if (!isUnique(items)) return 'Two clips in the project have the same id.';
         for (const item of items) {
             if (!isText(item.id)) return 'A clip in the project is not valid.';
-            if (item.mediaId === undefined && !mainLayer(project).items.includes(item)) continue; // text or a shape
-            const source = mediaOf(project, item);
             const layer = layers.find(({ items: own }) => own.includes(item));
+            if (!LOOKS[layer.type]) continue; // a shape, which exportProblem() refuses
+            if (layer.type === 'text' ? item.mediaId !== undefined || !isStyled(item) : item.text !== undefined) return 'A text in the project is not valid.';
+            const source = mediaOf(project, item);
             if (!source || source.kind !== layer.type) return 'A clip in the project has no video.';
             if (!layer.main && (!Number.isInteger(item.start) || item.start < 0 || item.start > 1e13)) return 'A clip in the project has no place in the timeline.';
             if (!layer.main && Object.entries(LOOKS[layer.type]).some(([key, [least, most]]) => !Number.isFinite(item[key]) || item[key] < least || item[key] > most)) return 'A setting of a clip in the project is not valid.';
@@ -866,7 +953,7 @@ const VideoForgeProject = (() => {
     const normalize = (project) => settle(project);
 
     return {
-        VERSION, RATIOS, PICTURES, LAYER_TYPES, LOOKS, SOUND_FPS, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, placedLayers, endOf, pastEnd, shownLayers, heardSounds, isLayered, isPlain,
+        VERSION, RATIOS, PICTURES, LAYER_TYPES, LOOKS, PAINTS, ALIGNS, STYLES, TEXT_KEYS, MAX_TEXT, SOUND_FPS, paint, shownTexts, addText, setText, nameOf, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, placedLayers, endOf, pastEnd, shownLayers, heardSounds, isLayered, isPlain,
         seen, isCut, viewOf, sameView, turnRect, fitCrop, roomyCrop, shareOf, setCrop, shapes, isCropped, placeLayer, smallLayers, allUsed, moveTo, addLayer, setLook, setLayer, moveLayer, whyKeepMedia, totalFrames, duration, find, frameAt, layout, placeOfItem,
         create, upgrade, trim, split, remove, move, insert, showOnly, removeMedia, pickOutput,
         createHistory, everywhere, addMedia, drag, commit, cancelDrag, undo, redo, renumber, outsideOf,

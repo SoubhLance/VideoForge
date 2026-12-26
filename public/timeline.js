@@ -155,6 +155,7 @@ const timeline = {
         $('splitBtn').title = locked || 'Split at the playhead (S)';
         $('deleteBtn').disabled = !selected || Boolean(locked);
         $('deleteBtn').title = !selected ? 'Click a clip first' : locked || 'Delete the clip (Delete)';
+        $('textBtn').disabled = empty;
         const noCrop = ready && !editor.cropping ? cropper.problem() : '';
         $('cropBtn').disabled = Boolean(noCrop);
         $('cropBtn').title = noCrop || 'Crop or turn the clip (C)';
@@ -255,15 +256,16 @@ const timeline = {
             const length = formatClock(clip.length);
             if (editor.project) {
                 node.setAttribute('aria-pressed', isSelected);
-                node.setAttribute('aria-label', `Clip ${i + 1} of ${list.length}${clip.layer ? ` in the layer ${clip.layer.name}` : ''}, ${clip.media.name}, ${length}`);
+                node.setAttribute('aria-label', `Clip ${i + 1} of ${list.length}${clip.layer ? ` in the layer ${clip.layer.name}` : ''}, ${VideoForgeProject.nameOf(clip.item, clip.media)}, ${length}`);
             }
             const outside = Boolean(clip.item && clip.item.outFrame > clip.media.frames);
             const missing = clip.file?.state === 'missing';
             node.classList.toggle('broken', missing || outside);
             node.classList.toggle('sound', clip.media?.kind === 'sound');
+            node.classList.toggle('text', clip.media?.kind === 'text');
             const note = missing ? 'Missing: ' : outside ? 'After the end: ' : '';
             if (note) node.setAttribute('aria-label', `${note}clip ${i + 1} of ${list.length}, ${length}`);
-            const { name } = clip.media || editor.current;
+            const name = clip.media ? VideoForgeProject.nameOf(clip.item, clip.media) : editor.current.name;
             entry.name.textContent = note + name;
             entry.length.textContent = length;
             node.title = clip.layer ? `${name}. Drag to move. Ctrl+Left and Ctrl+Right also move the selected clip.` : editor.project && list.length > 1 ? `${name}. Drag to move. Ctrl+Left and Ctrl+Right also move the selected clip.` : '';
@@ -377,6 +379,13 @@ const timeline = {
             const outside = width < 40 ? 12 : 0; // a small clip has no room for them
             const x = clip.start * this.scale + (edge === 'in' ? -outside : width - 12 + outside);
             handle.style.transform = `translateX(${Math.max(0, x)}px)`;
+            if (clip.media.kind === 'text') { // it has no file with frames
+                const at = clip.start + (edge === 'in' ? 0 : clip.length);
+                handle.setAttribute('aria-valuemax', Math.ceil(this.length));
+                handle.setAttribute('aria-valuenow', Math.round(at * 100) / 100);
+                handle.setAttribute('aria-valuetext', `At ${formatClock(at)}. The text is ${formatClock(clip.length)} long.`);
+                continue;
+            }
             const frame = edge === 'in' ? clip.item.inFrame : clip.item.outFrame;
             handle.setAttribute('aria-valuemax', clip.media.frames);
             handle.setAttribute('aria-valuenow', frame);
@@ -474,9 +483,11 @@ const timeline = {
             const entry = this.rows.get(layer.id) || this.makeRow(layer);
             const isChosen = layer.items.some(({ id }) => id === editor.selected);
             const { head, name, buttons, lane, row } = entry;
-            name.textContent = layer.name;
-            entry.select.title = `${layer.name}. Drag up or down to change what is in front. Ctrl+Up and Ctrl+Down also do it.`;
-            entry.select.setAttribute('aria-label', `Layer ${i + 1} of ${layers.length}, ${layer.name}${layer.locked ? ', locked' : ''}`);
+            const chosen = layer.items.find(({ id }) => id === editor.selected) || layer.items[0];
+            const label = layer.type === 'text' && chosen ? VideoForgeProject.nameOf(chosen) : layer.name;
+            name.textContent = label;
+            entry.select.title = `${label}. Drag up or down to change what is in front. Ctrl+Up and Ctrl+Down also do it.`;
+            entry.select.setAttribute('aria-label', `Layer ${i + 1} of ${layers.length}, ${label}${layer.locked ? ', locked' : ''}`);
             entry.select.setAttribute('aria-pressed', isChosen);
             head.classList.toggle('chosen', isChosen);
             for (const [key, button] of Object.entries(buttons)) {
@@ -484,7 +495,7 @@ const timeline = {
                 const isSilent = key === 'muted' && this.isSilent(layer);
                 button.setAttribute('aria-pressed', layer[key] || isSilent);
                 button.title = isSilent ? 'Muted, because the volume is 0. Raise it in Properties.' : layer[key] ? off : on;
-                button.setAttribute('aria-label', isSilent ? `${layer.name}: ${button.title}` : `${layer[key] ? off : on} ${layer.name}`);
+                button.setAttribute('aria-label', isSilent ? `${label}: ${button.title}` : `${layer[key] ? off : on} ${label}`);
                 const path = icons[Number(layer[key] || isSilent)];
                 if (button.dataset.path !== path) {
                     button.dataset.path = path;
@@ -522,7 +533,7 @@ const timeline = {
         muted: ['Mute', 'Unmute', ['M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11', 'M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM16 9.5l5 5M21 9.5l-5 5']],
         locked: ['Lock', 'Unlock', ['M6 11h12v9H6zM9 11V8a3 3 0 0 1 5.8-1', 'M6 11h12v9H6zM9 11V8a3 3 0 0 1 6 0v3']],
     },
-    LAYER_ICONS: { video: 'M3 5h18v14H3zM12 12h7v5h-7z', sound: 'M9 18V6l10-2v12M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM19 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z', main: 'M3 5h18v14H3zM10 9l5 3-5 3z' },
+    LAYER_ICONS: { video: 'M3 5h18v14H3zM12 12h7v5h-7z', sound: 'M9 18V6l10-2v12M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM19 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z', text: 'M5 6V4h14v2M12 4v16M9 20h6', main: 'M3 5h18v14H3zM10 9l5 3-5 3z' },
 
     icon(path, size = 16) {
         const icon = $('layerIcon').content.firstElementChild.cloneNode(true);
@@ -545,7 +556,7 @@ const timeline = {
             });
             return node;
         };
-        const keys = layer.type === 'sound' ? ['muted', 'locked'] : ['hidden', 'muted', 'locked'];
+        const keys = layer.type === 'sound' ? ['muted', 'locked'] : layer.type === 'text' ? ['hidden', 'locked'] : ['hidden', 'muted', 'locked'];
         const entry = { name: el('span'), buttons: Object.fromEntries(keys.map(key => [key, button(key)])), wave: null };
         entry.select = el('button', { type: 'button', className: 'layer-name' }, this.icon(this.LAYER_ICONS[layer.main ? 'main' : layer.type]), entry.name);
         entry.head = el('div', { className: `layer-head${layer.main ? ' main' : ''}`, role: 'group' }, entry.select, ...Object.values(entry.buttons));
@@ -711,6 +722,7 @@ const timeline = {
         const files = (isSound) => editor.listed.filter(file => file.state !== 'missing' && media.isSound(file) === isSound)
             .map(file => ({ label: file.name, action: () => editor.addLayer(file) }));
         openMenu(anchor, [
+            ...(editor.ready && !editor.empty ? [{ label: 'Text', keys: 'T', action: () => editor.addText() }, null] : []),
             { heading: 'Video on top' }, ...files(false), { label: 'Choose a video file', action: () => chooseLayerFile('video') },
             null,
             { heading: 'Sound' }, ...files(true), { label: 'Choose a sound file', action: () => chooseLayerFile('sound') },
@@ -1035,7 +1047,7 @@ window.addEventListener('blur', () => { if (editor.changing?.byKeys) editor.endC
 // ─── Buttons ────────────────────────────────────────────────────────
 for (const [id, action] of Object.entries({
     undoBtn: () => editor.undo(), redoBtn: () => editor.redo(), splitBtn: () => editor.split(), deleteBtn: () => editor.remove(),
-    layerBtn: () => timeline.openLayerMenu($('layerBtn')),
+    layerBtn: () => timeline.openLayerMenu($('layerBtn')), textBtn: () => editor.addText(),
     zoomOutBtn: () => timeline.zoom(1 / 1.5), zoomInBtn: () => timeline.zoom(1.5), zoomFitBtn: () => timeline.fit(),
     editCancel: () => editor.cancel().catch(err => showError(err.message)), editRetry: () => editor.prepare(editor.deciding),
 })) $(id).addEventListener('click', action);

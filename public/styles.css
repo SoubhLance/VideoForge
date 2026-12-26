@@ -47,7 +47,7 @@ small, .small { font-size: 12px; color: var(--mute); }
 .mute { color: var(--mute); }
 .num { font-variant-numeric: tabular-nums; }
 fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
-button, input, select { font: inherit; color: inherit; }
+button, input, select, textarea { font: inherit; color: inherit; }
 button { padding: 0; border: 0; background: transparent; cursor: pointer; }
 :disabled { cursor: default; }
 fieldset:disabled, button:disabled { opacity: .45; }
@@ -362,7 +362,9 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
 .layer-row .clip-pictures img { opacity: .55; }
 .layer-row .clip-label { top: 10px; }
 .layer-row .wave { margin-top: -26px; margin-bottom: 4px; }
-.clip.sound .clip-pictures { display: none; }
+.clip.sound .clip-pictures, .clip.text .clip-pictures { display: none; }
+.clip.text { background: #3d5a80; }
+.clip.text .clip-label { background: none; }
 .clip.sound .clip-label { top: 2px; background: none; }
 .lane.off .clip { opacity: .4; }
 .lane.locked .clip::before { content: ''; position: absolute; z-index: 1; inset: 0; background: repeating-linear-gradient(135deg, rgba(0, 0, 0, .45) 0 5px, transparent 5px 10px); pointer-events: none; }
@@ -543,6 +545,37 @@ fieldset:disabled .models.off { opacity: 1; }
 .prop:focus-within { outline: 2px solid var(--accent); }
 .prop span { flex: none; padding: 9px 0 9px 10px; color: var(--mute); cursor: ew-resize; touch-action: none; }
 .prop input { flex: 1; min-width: 0; width: 0; height: 100%; padding: 0 10px 0 6px; border: 0; background: none; outline: 0; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
+.text-props { display: grid; gap: 8px; }
+.text-props textarea { width: 100%; min-height: 58px; max-height: 180px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); resize: vertical; user-select: text; }
+.text-styles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.text-styles button { overflow: hidden; border-radius: 8px; background: var(--raised); font-size: 12px; font-weight: 600; }
+.text-styles button[aria-pressed="true"] { background: var(--selected); color: var(--on-selected); }
+.text-styles canvas { display: block; width: 100%; height: 38px; object-fit: contain; background: #49566b; }
+.text-styles span { display: block; padding: 3px 4px 4px; }
+.text-font { display: flex; align-items: center; justify-content: space-between; height: 38px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); font-size: 16px; }
+.text-font span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.text-ways { display: flex; flex-wrap: wrap; gap: 8px; }
+.text-ways .scales { flex: 1 1 auto; }
+.text-ways .scales button:disabled { opacity: .45; }
+.text-ways .scales button { flex: 1; min-width: 0; padding: 0 8px; }
+.popup.fonts { max-height: min(320px, calc(100vh - 20px)); }
+.popup.fonts [role="menuitemradio"] { font-size: 16px; }
+.paint { padding: 4px 0; border-top: 1px solid var(--line); }
+.paint-head { display: flex; align-items: center; gap: 2px; }
+.paint-head h2 { flex: 1; margin: 0; }
+.paint-head .tool { width: 34px; height: 34px; padding: 0; justify-content: center; }
+.paint-body { display: grid; gap: 4px; padding-bottom: 6px; }
+.paint-body.off { opacity: .5; }
+.paint-body .scales button { flex: 1; min-width: 0; }
+.paint-colours { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px; }
+.paint-colour { display: flex; align-items: center; height: 36px; padding-left: 5px; border-radius: 8px; background: var(--raised); }
+.paint-colour:focus-within { outline: 2px solid var(--accent); }
+.paint-colour input[type="color"] { flex: none; width: 26px; height: 26px; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: none; cursor: pointer; }
+.paint-colour input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
+.paint-colour input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 5px; }
+.paint-colour input[type="text"] { flex: 1; min-width: 0; width: 0; height: 100%; padding: 0 8px; border: 0; background: none; outline: 0; font-weight: 600; }
+.paint .prop-volume { min-height: 34px; }
+.paint .prop-volume > span:first-child { width: 66px; color: var(--mute); }
 .prop-places { margin-top: 6px; border-top: 1px solid var(--line); }
 .prop-places .scales button { flex: 1; min-width: 0; }
 .prop-volume { display: flex; align-items: center; gap: 12px; min-height: 40px; }

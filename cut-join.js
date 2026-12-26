@@ -147,6 +147,7 @@ async function exportJoin(job, join, options) {
     const pieces = join.isHidden ? [] : piecesOf(join.parts);
     const total = totalOf(join);
     const layers = hasPicture && options.layersFor ? options.layersFor({ width, height, matrix: coloursOf(join).matrix, range: 'tv' }, boxesOf(join)) : null;
+    const titles = layers?.titles(join.fps); // the encoder can do these itself
     await layers?.prepare();
     const work = pieces.reduce((sum, { mediaId, clips }) => sum + clips.at(-1).out - firstFrame(join.files.get(mediaId).map, clips[0]), 0); // frames to read
     const rate = parseRate(join.fps);
@@ -158,12 +159,14 @@ async function exportJoin(job, join, options) {
         options.onEncoder?.(encoder);
         const picture = hasPicture ? [
             '-f', 'rawvideo', '-pixel_format', 'yuv420p', '-video_size', `${width}x${height}`, '-framerate', join.fps, '-i', 'pipe:0'] : [];
-        const output = hasPicture ? ['-map', '0:v:0', '-vf', [`setparams=range=tv:field_mode=prog:color_primaries=${primaries}:color_trc=${transfer}:colorspace=${space}`, 'setsar=1', ...last].join(',')] : [];
+        const params = [`setparams=range=tv:field_mode=prog:color_primaries=${primaries}:color_trc=${transfer}:colorspace=${space}`, 'setsar=1'];
+        const output = !hasPicture ? [] : titles ? ['-filter_complex', `[0:v:0]${[...params, titles.filter(sound ? 2 : 1), ...last].join(',')}[v]`, '-map', '[v]']
+            : ['-map', '0:v:0', '-vf', [...params, ...last].join(',')];
         if (format === 'gif') output.push('-loop', '0');
         else if (hasPicture) output.push('-c:v', encoder, ...encoderOptions(encoder, format, settings));
         if (sound) output.push('-map', `${hasPicture ? 1 : 0}:a:0`, '-c:a', settings.acodec, ...(hasPicture && format !== '3gp' ? ['-b:a', settings.audioBitrate] : []));
         const writer = run(job, ffmpegPath, ['-y', '-hide_banner', '-nostats', ...(hasPicture ? [] : ['-nostdin']), '-v', 'level+info', '-progress', 'pipe:1',
-            ...picture, ...(sound ? soundInput(mixed?.format || join.sound, sound) : []), ...output, ...settings.extraArgs, partPath], { stdio: [hasPicture ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+            ...picture, ...(sound ? soundInput(mixed?.format || join.sound, sound) : []), ...(titles?.inputs || []), ...output, ...settings.extraArgs, partPath], { stdio: [hasPicture ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
         let written = 0;
         let read = 0;
         let seconds = 0;
@@ -190,7 +193,7 @@ async function exportJoin(job, join, options) {
                     writer.proc.stdin.on('error', () => {}); // its exit code says why
                     await layers.pumpBlack(writer, total);
                     writer.proc.stdin.end();
-                } else await readInto(writer, job, join, pieces, layers, options, (data) => {
+                } else await readInto(writer, job, join, pieces, titles ? null : layers, options, (data) => {
                     read += (String(data).split('pts_time:').length - 1) * REPORT_EVERY;
                     watch.progress('read', {});
                     report();

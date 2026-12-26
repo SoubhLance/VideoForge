@@ -123,7 +123,7 @@ test('the installer includes every file the app loads', () => {
     for (const name of loaded) {
         assert.ok(files.includes(name) || name.startsWith('public/'), name);
         const source = fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
-        for (const [, file] of source.matchAll(/require\('\.\/([\w/-]+)'\)/g)) loaded.add(`${file}.js`);
+        for (const [, file] of source.matchAll(/require\('\.\/([\w/-]+)'\)/g)) loaded.add(path.posix.join(path.posix.dirname(name), `${file}.js`));
     }
     assert.ok(loaded.size > 20);
     assert.ok(files.includes('public/**/*'));

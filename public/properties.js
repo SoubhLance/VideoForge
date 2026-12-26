@@ -4,7 +4,7 @@
  */
 const properties = {
     /** key → [unit, size of one step with a key, pixels to drag for one step] */
-    FIELDS: { x: ['%', 1, 3], y: ['%', 1, 3], w: ['%', 1, 3], angle: ['°', 1, 2], round: ['', 1, 2], opacity: ['%', 1, 2], fadeIn: [' s', 0.1, 6], fadeOut: [' s', 0.1, 6] },
+    FIELDS: { x: ['%', 1, 3], y: ['%', 1, 3], w: ['%', 1, 3], size: ['%', 1, 4], angle: ['°', 1, 2], round: ['', 1, 2], opacity: ['%', 1, 2], fadeIn: [' s', 0.1, 6], fadeOut: [' s', 0.1, 6] },
 
     get placed() {
         const { chosen } = editor;
@@ -18,9 +18,24 @@ const properties = {
         return w * media.displayHeight / media.displayWidth * frame.width / frame.height;
     },
 
+    /** Where a clip is in a picture of this size, in pixels: like placeLayer() in project.js. Null while the font of a text is loading. */
+    boxOf(size, media, item) {
+        if (media.kind !== 'text') return VideoForgeProject.placeLayer(size, media, item);
+        if (!VideoForgeText.isLoaded(item)) return null;
+        const { x, y, width, height, angle } = VideoForgeText.layout(item, size);
+        return { width, height, x: x - width / 2, y: y - height / 2, angle };
+    },
+
     /** What a button of the panel sets. */
     placeFor(name) {
         const { item, media } = editor.chosen;
+        if (media.kind === 'text') {
+            const frame = editor.frame();
+            const box = this.boxOf(frame, media, item);
+            if (!box) return {};
+            const [halfX, halfY] = [box.width / frame.width * 50, box.height / frame.height * 50];
+            return { left: { x: halfX }, centre: { x: 50 }, right: { x: 100 - halfX }, top: { y: halfY }, middle: { y: 50 }, bottom: { y: 100 - halfY } }[name];
+        }
         const [w, h] = [item.w, this.heightOf(media, item.w)];
         const full = Math.min(100, 100 / this.heightOf(media, 1));
         return {
@@ -46,7 +61,7 @@ const properties = {
             const { layer, item, media } = chosen;
             const { layers } = editor.project;
             const kind = layer.main ? 'main' : layer.type;
-            $('propName').textContent = $('propName').title = media.name;
+            $('propName').textContent = $('propName').title = VideoForgeProject.nameOf(item, media);
             $('propUp').disabled = layer.locked || layers[0] === layer;
             $('propDown').disabled = layer.locked || layers.at(-1) === layer;
             for (const node of $('propBody').querySelectorAll('[data-for]')) node.hidden = !node.dataset.for.split(' ').includes(kind);
@@ -66,6 +81,7 @@ const properties = {
                 $('propMuted').textContent = isSilent ? 'This video has no sound.' : layer.muted ? 'The layer is muted with the speaker in the timeline.' : item.volume ? '' : 'Muted. Raise the volume to hear it.';
                 $('propMuted').hidden = !$('propMuted').textContent;
             }
+            if (kind === 'text') textPanel.render();
             if (kind === 'video') {
                 for (const button of $('propPlaces').children) {
                     const looks = this.placeFor(button.dataset.place);
@@ -89,15 +105,16 @@ const properties = {
     renderBox() {
         const { placed } = this;
         const { view } = this;
-        const isSeen = placed && view && !editor.cropping && editor.ready && player.edited && placed.layer.type === 'video' && !placed.layer.hidden && editor.position >= placed.start && editor.position < placed.start + placed.length;
+        const isSeen = placed && view && !editor.cropping && editor.ready && player.edited && ['video', 'text'].includes(placed.layer.type) && !placed.layer.hidden && editor.position >= placed.start && editor.position < placed.start + placed.length;
+        const place = isSeen && this.boxOf(view.picture, placed.media, placed.item);
         const box = $('layerBox');
         if (!isSeen && box.contains(document.activeElement)) $('playhead').focus();
-        box.hidden = !isSeen;
-        if (!isSeen) return;
-        const { width, height, x, y, angle } = VideoForgeProject.placeLayer(view.picture, placed.media, placed.item);
+        box.hidden = !place;
+        if (!place) return;
+        const { width, height, x, y, angle } = place;
         Object.assign(box.style, { width: `${width * view.zoom}px`, height: `${height * view.zoom}px`, transform: `translate(${view.left + x * view.zoom}px, ${view.top + y * view.zoom}px) rotate(${angle}deg)` });
         box.classList.toggle('locked', placed.layer.locked);
-        box.setAttribute('aria-label', `${placed.media.name} in the picture. Arrows move it.`);
+        box.setAttribute('aria-label', `${VideoForgeProject.nameOf(placed.item, placed.media)} in the picture. Arrows move it.`);
     },
 
     /** The clip in front at a point of the page, or null. */
@@ -108,9 +125,12 @@ const properties = {
         const [px, py] = [(clientX - box.left - view.left) / view.zoom, (clientY - box.top - view.top) / view.zoom];
         const { project, position } = editor;
         const main = project.layers.findIndex(layer => layer.main);
-        return VideoForgeProject.shownLayers(project).find((one) => {
+        const shown = [...VideoForgeProject.shownLayers(project), ...VideoForgeProject.shownTexts(project)].sort((a, b) => project.layers.indexOf(a.layer) - project.layers.indexOf(b.layer));
+        return shown.find((one) => {
             if (position < one.start || position >= one.start + one.length || (project.layers.indexOf(one.layer) > main && !project.layers[main].hidden)) return false;
-            const { width, height, x, y, angle } = VideoForgeProject.placeLayer(view.picture, one.media, one.item);
+            const place = this.boxOf(view.picture, one.media, one.item);
+            if (!place) return false;
+            const { width, height, x, y, angle } = place;
             const inside = this.turned(px - x - width / 2, py - y - height / 2, -angle);
             return Math.abs(inside.x) <= width / 2 && Math.abs(inside.y) <= height / 2;
         }) || null;
@@ -133,7 +153,7 @@ const properties = {
         const { picture, zoom } = this.view;
         const reach = 7 / zoom;
         const boxOf = (now) => { // as large as it is after it was turned
-            const { x, y, width, height, angle } = VideoForgeProject.placeLayer(picture, media, { ...item, ...now });
+            const { x, y, width, height, angle } = this.boxOf(picture, media, { ...item, ...now });
             const [cos, sin] = [Math.abs(Math.cos(angle * Math.PI / 180)), Math.abs(Math.sin(angle * Math.PI / 180))];
             const [wide, high] = [width * cos + height * sin, width * sin + height * cos];
             return { left: x + width / 2 - wide / 2, top: y + height / 2 - high / 2, wide, high };
@@ -145,7 +165,7 @@ const properties = {
             this.showGuides(x?.at ?? null, y?.at ?? null);
             return { x: looks.x + (x?.by ?? 0) / picture.width * 100, y: looks.y + (y?.by ?? 0) / picture.height * 100 };
         }
-        if (item.angle) return looks; // its corners do not move along the sides of the frame
+        if (item.angle || media.kind === 'text') return looks; // its corners do not move along the sides of the frame
         const { left, top, wide, high } = boxOf(looks);
         const [sx, sy] = corner;
         const x = this.nearestLine([sx > 0 ? left + wide : left], picture.width, reach);
@@ -178,6 +198,11 @@ const properties = {
         const { picture } = this.view;
         if (!corner) return { x: item.x + dx / picture.width * 100, y: item.y + dy / picture.height * 100 };
         const [sx, sy] = corner;
+        if (media.kind === 'text') { // its middle stays, because its lines can break at other places
+            const box = this.boxOf(picture, media, item);
+            const inside = this.turned(dx, dy, -item.angle);
+            return { size: item.size * Math.max(0.05, 1 + sx * inside.x / box.width + sy * inside.y / box.height) };
+        }
         const width = picture.width * item.w / 100;
         const seen = VideoForgeProject.seen(media, item);
         const height = width * seen.displayHeight / seen.displayWidth;

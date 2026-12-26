@@ -170,10 +170,11 @@
                         <button type="button" class="tool" id="splitBtn" title="Split at the playhead (S)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M8 7H4v10h4M16 7h4v10h-4"></path></svg>Split</button>
                         <button type="button" class="tool" id="deleteBtn" title="Delete the clip (Delete)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"></path></svg>Delete</button>
                         <button type="button" class="tool" id="cropBtn" aria-pressed="false" title="Crop or turn the clip (C)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2v15h15M2 7h15v15"></path></svg>Crop</button>
+                        <button type="button" class="tool" id="textBtn" title="Add a text at the playhead (T)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6V4h14v2M12 4v16M9 20h6"></path></svg>Text</button>
                     </div>
                     <div class="tools" id="layerTools" hidden>
                         <span class="tools-line" aria-hidden="true"></span>
-                        <button type="button" class="tool" id="layerBtn" aria-haspopup="menu" title="Put a video or a sound in a layer of its own"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 4.5-9 4.5-9-4.5zM4 12.5l8 4 8-4M4 16.5l8 4 8-4"></path></svg>Add layer</button>
+                        <button type="button" class="tool" id="layerBtn" aria-haspopup="menu" title="Put a text, a video or a sound in a layer of its own"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 4.5-9 4.5-9-4.5zM4 12.5l8 4 8-4M4 16.5l8 4 8-4"></path></svg>Add layer</button>
                     </div>
                     <div class="edit-status" id="editStatus" hidden>
                         <span id="editText" role="status"></span>
@@ -244,7 +245,17 @@
                 <div class="prop-locked" id="propLocked" hidden><span>This layer is locked.</span><button type="button" class="btn" id="propUnlock">Unlock</button></div>
                 <fieldset id="propFields">
                     <p class="mute" data-for="main">This is the main video. Ratio and Picture above the viewer change its shape.</p>
-                    <div class="prop-align" id="propAlign" role="group" aria-label="Move to" data-for="video">
+                    <div class="text-props" data-for="text">
+                        <textarea id="textWords" rows="2" aria-label="Words of the text" spellcheck="false"></textarea>
+                        <div class="small" id="textNote" role="status" hidden></div>
+                        <div class="text-styles" id="textStyles" role="group" aria-label="Looks"></div>
+                        <button type="button" class="text-font" id="textFont" aria-haspopup="menu" aria-label="Font"><span id="textFontName"></span><svg class="icon" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button>
+                        <div class="text-ways" id="textWays">
+                            <div class="scales" role="group" aria-label="Style"><button type="button" data-way="bold">Bold</button><button type="button" data-way="italic">Italic</button></div>
+                            <div class="scales" role="group" aria-label="Lines"><button type="button" data-align="left">Left</button><button type="button" data-align="centre">Centre</button><button type="button" data-align="right">Right</button></div>
+                        </div>
+                    </div>
+                    <div class="prop-align" id="propAlign" role="group" aria-label="Move to" data-for="video text">
                     <button type="button" class="tool" data-place="left" aria-label="Left" title="Left"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M8 7h10v4H8zM8 14h6v4H8z"></path></svg></button>
                     <button type="button" class="tool" data-place="centre" aria-label="Centre" title="Centre"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M7 7h10v4H7zM9 14h6v4H9z"></path></svg></button>
                     <button type="button" class="tool" data-place="right" aria-label="Right" title="Right"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v16M6 7h10v4H6zM10 14h6v4h-6z"></path></svg></button>
@@ -254,6 +265,9 @@
                     </div>
                     <div class="props three" data-for="video"><label class="prop"><span>X</span><input type="text" data-look="x" aria-label="Distance from the left, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Y</span><input type="text" data-look="y" aria-label="Distance from the top, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>W</span><input type="text" data-look="w" aria-label="Width, in percent" autocomplete="off" spellcheck="false"></label></div>
                     <div class="props two" data-for="video"><label class="prop"><span>Turn</span><input type="text" data-look="angle" aria-label="Turn, in degrees" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Round</span><input type="text" data-look="round" aria-label="Round corners, 0 to 100" autocomplete="off" spellcheck="false"></label></div>
+                    <div class="props three" data-for="text"><label class="prop"><span>X</span><input type="text" data-look="x" aria-label="Middle of the text from the left, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Y</span><input type="text" data-look="y" aria-label="Middle of the text from the top, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Size</span><input type="text" data-look="size" aria-label="Size of the letters, in percent of the picture" autocomplete="off" spellcheck="false"></label></div>
+                    <div class="props two" data-for="text"><label class="prop"><span>Turn</span><input type="text" data-look="angle" aria-label="Turn, in degrees" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Opacity</span><input type="text" data-look="opacity" aria-label="Opacity, in percent" autocomplete="off" spellcheck="false"></label></div>
+                    <div id="textPaints" data-for="text"></div>
                     <div class="props" data-for="video"><label class="prop"><span>Opacity</span><input type="text" data-look="opacity" aria-label="Opacity, in percent" autocomplete="off" spellcheck="false"></label></div>
                     <div class="prop-places" data-for="video">
                         <h2>Place it</h2>
@@ -396,7 +410,9 @@
 
     <script src="ui.js"></script>
     <script src="player.js"></script>
+    <script src="fonts.js"></script>
     <script src="project.js"></script>
+    <script src="text.js"></script>
     <script src="mix.js"></script>
     <script src="layer-player.js"></script>
     <script src="sound-player.js"></script>
@@ -408,6 +424,7 @@
     <script src="media.js"></script>
     <script src="viewer.js"></script>
     <script src="properties.js"></script>
+    <script src="text-panel.js"></script>
     <script src="cropper.js"></script>
     <script src="panels.js"></script>
     <script src="app.js"></script>

@@ -7,7 +7,8 @@
  * frame away from that place, there is no answer, and the last whole picture stays on the screen. So the
  * layers can never be seen out of step, however slow the computer is.
  *
- * A clip is { id, url, source: like in cut-player.js, start, length, frameOf, placeOf, media, item, behind }.
+ * A clip is { id, url, source: like in cut-player.js, start, length, frameOf, placeOf, media, item, order, behind }.
+ * A text is { start, length, item, order, behind }. It needs no player, because text.js draws it.
  */
 class LayerPlayer {
     static KEPT = 8;      // pictures of a clip
@@ -19,7 +20,7 @@ class LayerPlayer {
 
     /** onProblem(source): a file cannot be shown. onLevel(level): see judge(). */
     constructor(canvas, { onProblem, onLevel = () => {} }) {
-        Object.assign(this, { canvas, onProblem, onLevel, clips: [], slots: [], place: 0, fps: 25, playing: false });
+        Object.assign(this, { canvas, onProblem, onLevel, clips: [], texts: [], slots: [], place: 0, fps: 25, playing: false });
         this.level = 0;                              // 0: full quality. 1: smaller pictures. 2: also every second one in front
         this.results = [];                           // of the last pictures: was everything in step?
         this.stats = { drawn: 0, held: 0, worst: 0 }; // worst: frames between a layer and the main video, of all that was shown
@@ -37,6 +38,8 @@ class LayerPlayer {
         }
         if (!clips.length) this.close();
     }
+
+    setTexts(texts) { this.texts = texts; }
 
     active(place) { return this.clips.filter(({ start, length }) => place >= start && place < start + length).slice(0, LayerPlayer.MOST); }
     /** More clips at once than the player can show. */
@@ -165,7 +168,8 @@ class LayerPlayer {
         }
         if (found.length) this.judge(true);
         this.stats.worst = Math.max(this.stats.worst, worst);
-        return found;
+        const texts = this.texts.filter(({ start, length }) => place >= start && place < start + length).map(clip => ({ clip, isText: true }));
+        return texts.length ? [...found, ...texts].sort((a, b) => a.clip.order - b.clip.order) : found;
     }
 
     /** Too many pictures that could not be shown: make it easier. The main video always stays as it is. */
@@ -183,7 +187,12 @@ class LayerPlayer {
 
     /** Draw the layers behind or in front of the main video. */
     draw(pen, found, behind) {
-        for (const { clip, canvas } of found.filter(one => one.clip.behind === behind).reverse()) {
+        for (const { clip, canvas, isText } of found.filter(one => one.clip.behind === behind).reverse()) {
+            if (isText) {
+                const text = VideoForgeText.picture(clip.item, this.canvas);
+                if (text) pen.drawImage(text.canvas, text.left, text.top);
+                continue;
+            }
             const { width, height, x, y, angle, radius, opacity } = VideoForgeProject.placeLayer(this.canvas, clip.media, clip.item);
             pen.save();
             pen.globalAlpha = opacity;

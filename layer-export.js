@@ -8,6 +8,8 @@
  * Every clip on top has an FFmpeg of its own that sends its pictures in their final size. They wait in
  * the pipe until their turn, so only one picture of each clip is in memory. If too many clips are seen
  * at once, the pictures of some are saved to the disk first. No program ever gets a list of all clips.
+ *
+ * Texts have no program. Each is one picture that the page has drawn, see text-export.js.
  */
 const fs = require('fs');
 const path = require('path');
@@ -18,8 +20,11 @@ const { run, stop, lastError } = require('./ai-upscaler');
 const { viewFilters } = require('./crop');
 const { pictureInput } = require('./cut-export');
 const { seenSize } = require('./cut-join');
+const { createTexts, planesOf } = require('./text-export');
 
-const limits = { live: 8, reserveBytes: 2e9 }; // clips that are read at the same time. Changed by the tests
+// live: clips that are read at the same time. titles: texts that FFmpeg lays on the video itself, each is an input of its own. Changed by the tests
+const limits = { live: 8, reserveBytes: 2e9, titles: 32 };
+const MAX_TITLE_BYTES = 400e6; // of their pictures, which stay in memory
 const OPEN_BEFORE = 50; // frames before its first picture, so a program has time to start
 const REPORT_EVERY = 25;
 const EDGE = 4; // pixels around a picture that is turned, so its edge does not become dark
@@ -182,6 +187,17 @@ function piecesOf({ project: edit, files }, frame, mainBoxes, isMainHidden) {
         .sort((a, b) => b.order - a.order || a.start - b.start); // the one in front is drawn last
 }
 
+/** The texts as pieces without a program: [{ id, picture, order, isBehind, start, end }]. pictures: Map of clip id → picture. */
+function textsOf({ project: edit, texts: pictures }, isMainHidden) {
+    const total = project.totalFrames(edit);
+    const main = edit.layers.findIndex(layer => layer.main);
+    return project.shownTexts(edit).map(({ item: { id }, layer, start, length }) => {
+        if (!pictures?.has(id)) throw new Error('A text was not drawn for this export. Please start the export again.');
+        const order = edit.layers.indexOf(layer);
+        return { id, picture: pictures.get(id), order, isBehind: order > main && !isMainHidden, start, end: Math.min(total, start + length) };
+    }).filter(({ picture }) => picture !== null); // it lies outside of the frame
+}
+
 /** Which pieces are saved to the disk first, so never too many are read at once. The smallest ones go there. */
 function chooseSaved(pieces) {
     const live = [];
@@ -197,13 +213,15 @@ function chooseSaved(pieces) {
 
 /**
  * Draws all layers into the pictures of the main video.
- * layered: { project, files }. frame: see shapeOf(). mainBoxes: see piecesOf().
+ * layered: { project, files, texts: see textsOf() }. frame: see shapeOf(). mainBoxes: see piecesOf().
  * options: { ffmpegPath, dir, watch, filters: { perClip, after }: the clean up, which is the same for all clips,
  *            enlarge: makes the pictures of a clip that is too small for its place, see aiLayer() in ai-upscaler.js }
  */
 function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch = control.noWatch, filters: { perClip = [], after = [] } = {}, enlarge = null }) {
     const isMainHidden = project.mainLayer(layered.project).hidden;
     const pieces = piecesOf(layered, frame, mainBoxes, isMainHidden);
+    const texts = createTexts(frame);
+    const all = [...pieces, ...textsOf(layered, isMainHidden)].sort((a, b) => b.order - a.order || a.start - b.start); // what is in front is drawn last
     const sorted = [...pieces].sort((a, b) => a.start - b.start);
     const frameBytes = frame.width * frame.height * 3 / 2;
     const open = new Set();
@@ -318,20 +336,34 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
     async function drawNext(target) {
         for (; opened < sorted.length && sorted[opened].start <= place + OPEN_BEFORE; opened++) openPiece(sorted[opened]);
         let own = null; // the main video, while something is drawn behind it
+        let waiting = []; // texts with nothing between them are drawn together
+        const drawTexts = () => {
+            if (waiting.length) texts.draw(target, waiting);
+            waiting = [];
+        };
         const giveBack = () => {
+            drawTexts();
             while (boxes.length > 1 && place >= boxes[0].start + boxes[0].length) boxes.shift();
             copyBox(own, target, frame, boxes[0].box);
             own = null;
         };
-        for (const piece of pieces) {
-            if (!open.has(piece) || place < piece.start) continue;
-            const picture = await pictureAt(piece);
+        for (const piece of all) {
+            const isText = !piece.parts;
+            if (place < piece.start || place >= piece.end || (!isText && !open.has(piece))) continue;
+            const picture = isText ? piece.picture : await pictureAt(piece);
             if (picture && piece.isBehind) own ||= Buffer.from(target);
             else if (own && !piece.isBehind) giveBack();
-            if (picture) draw(target, frame, picture, piece.shape);
+            if (isText) waiting.push(piece);
+            else if (picture) {
+                drawTexts();
+                draw(target, frame, picture, piece.shape);
+            }
         }
         if (own) giveBack();
+        drawTexts();
+        texts.next();
         place++;
+        for (const piece of all) if (!piece.parts && place === piece.end) texts.forget(piece);
         for (const piece of [...open]) if (place >= piece.end) await closePiece(piece);
     }
 
@@ -342,7 +374,30 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
         return writer.proc.exitCode === null && !stdin.destroyed;
     }
 
+    /**
+     * Pictures in a pipe cost time for every frame, also for those with nothing on them. If there are only texts in
+     * front of the main video, the encoder lays them on it, and all other frames go through as they are.
+     * Returns null if that is not possible, or { inputs, filter(first): for a chain of filters, first: number of the first input }.
+     */
+    function titles(fps) {
+        const own = all.filter(piece => !piece.parts);
+        const bytes = own.reduce((sum, { picture }) => sum + picture.width * picture.height * 5 / 2, 0);
+        if (pieces.length || isMainHidden || frame.range !== 'tv' || own.length > limits.titles || bytes > MAX_TITLE_BYTES || own.some(({ isBehind }) => isBehind)) return null;
+        fs.mkdirSync(dir, { recursive: true });
+        const placed = own.map(({ picture, start, end }, i) => {
+            const { data, ...box } = planesOf(picture, frame);
+            const file = path.join(dir, `text${i}.yuv`);
+            fs.writeFileSync(file, data);
+            return { ...box, file, start, end };
+        });
+        return {
+            inputs: placed.flatMap(({ file, width, height }) => ['-f', 'rawvideo', '-pixel_format', 'yuva420p', '-video_size', `${width}x${height}`, '-framerate', fps, '-i', file]),
+            filter: first => ['format=yuv420p', ...placed.map(({ left, top, start, end }, i) => `null[under${i}];[under${i}][${first + i}:v:0]overlay=${left}:${top}:eval=init:format=yuv420:enable='between(n,${start},${end - 1})'`)].join(','),
+        };
+    }
+
     return {
+        titles,
         count: pieces.length,
         enlarged: pieces.reduce((sum, piece) => sum + (piece.isSmall ? piece.frames : 0), 0), // frames that need AI
         prepare: () => (ready ||= prepare()),

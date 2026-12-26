@@ -40,6 +40,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 - **Join Videos** — Files wait in Media and go to the timeline with **+** or by dragging. They can have another size, shape, frame rate and sound: the first clip decides, the others fit inside without stretching, and you can choose a larger size or another rate
 - **Any Shape** — Choose a ratio such as 16:9, 1:1, 9:16 or 2.35:1, and if the picture gets black bars, loses its edges or is stretched. The preview shows the export, and undo works
 - **Layers** — Put videos and sounds on top of the main video with **Add layer**. Move, resize, turn, round and fade them, set their volume, and lock, hide or mute a layer. A video on top starts muted, and what goes on after the end of the main video is not exported
+- **Text** — Add titles with **Text** or `T`, in 17 fonts, also for Bengali and Hindi. Six looks give a quick start, and fill, outline, shadow and background can each be changed. A letter that no font has is shown as an empty box, never in another font of Windows. A title looks the same in the export as in the preview, also after AI upscaling
 - **Crop, Rotate and Black Borders** — Crop any clip with the handles, turn it in steps of 90 degrees, or let **Remove black borders** find the borders from several places in the clip. The crop is made before AI upscaling, so no time is spent on what is cut off
 - **Snapping** — Clips snap to the middle and the edges of the picture, and to the playhead and other clips in the timeline. Hold `Alt` to turn it off
 - **Movable Panels** — Drag Media, Export settings, Timeline and Queue to any side, make tabs, and resize them, by mouse or keyboard. View has the layouts Simple, Editing and Big timeline, and keeps one of your own
@@ -54,7 +55,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 - **Encode Queue** — FIFO job queue with live progress, speed and time left
 - **One-click Presets** — Web (720p), High Quality (1080p), 4K Master, GIF, Archive, and Audio-only
 - **Notifications** — Windows tells you when an export ends while you use another program
-- **Works Offline** — FFmpeg, the AI models, the font and all images are part of the installed app
+- **Works Offline** — FFmpeg, the AI models, the fonts and all images are part of the installed app
 - **Projects** — Save cuts and export settings in a `.vforge` file. Unsaved work is offered again after a crash (desktop app)
 - **Keyboard Shortcuts** — Import, export, playback and every edit, see [Keyboard Shortcuts](#keyboard-shortcuts)
 - **Metadata Probe** — FFprobe integration for codec, resolution, FPS, and bitrate inspection
@@ -173,6 +174,7 @@ VideoForge/
 ├── server.js              # Express server — API routes, FFmpeg pipeline, job queue
 ├── ai-upscaler.js         # Real-ESRGAN integration — GPU check, chunked upscaling, time estimate
 ├── layer-export.js        # Draws the layers into the pictures of an export
+├── text-export.js         # Lays the drawn texts on the pictures of an export
 ├── crop.js                # Crops and turns clips, and finds black borders
 ├── layer-sound.js         # Mixes the sound of all layers for an export
 ├── sound-copy.js          # Decoded sound of a file, for the player and the mix
@@ -203,6 +205,9 @@ VideoForge/
 │   ├── editor.js          # The open edit: getting ready, every change and undo
 │   ├── cut-player.js      # Plays only the kept parts, frame by frame
 │   ├── layer-player.js    # Shows the layers while playing
+│   ├── text.js            # Draws a text, for the preview and the export
+│   ├── text-panel.js      # Words, looks, font and colours in the Properties panel
+│   ├── fonts.js           # The fonts for texts, and the letters they have
 │   ├── cropper.js         # The crop bar and its frame
 │   ├── sound-player.js    # Plays the mixed sound of the layers
 │   ├── mix.js             # Adds sounds together, used by the page and the server
@@ -213,7 +218,7 @@ VideoForge/
 │   ├── viewer.js          # Bar above the picture: ratio, picture, zoom and hand
 │   ├── work.js            # Projects in the page: title, questions, missing videos
 │   ├── ui.js              # Menus, dialogs and messages
-│   ├── fonts/             # Hanken Grotesk and its license
+│   ├── fonts/             # Hanken Grotesk, the fonts for texts, and their licenses
 │   └── splash/            # Startup screen of the desktop app
 ├── build/                 # App icon, and the installer step that saves the exports of version 1.0
 ├── docs/                  # Pictures for this page
@@ -293,6 +298,7 @@ VideoForge uses the fastest tile and thread settings from these tests. It saves 
 | `GET` | `/api/edit/:id/picture/:frame` | A small picture of a frame |
 | `POST` | `/api/edit/:id/borders` | Look for black borders in a part of a file |
 | `POST`, `GET` | `/api/edit/:id/sound` | Get the sound of a file ready for layers, and read it |
+| `POST` | `/api/texts` | A drawn text for the next export |
 | `GET` | `/api/edit/:id/wave` | The loudness of the sound, for the timeline |
 | `POST` | `/api/compare` | Upscale one frame. Replies with progress lines |
 | `GET` | `/api/compare/:id/:side` | The frame `before` or `after` |
@@ -334,6 +340,7 @@ The server only accepts connections from this computer. In the desktop app, ever
 | `Delete` | Delete the selected clip and close the gap |
 | `Ctrl + Left`, `Ctrl + Right` | Move the selected clip. In a layer: one frame, with `Shift` 10 frames |
 | `Ctrl + Up`, `Ctrl + Down` | Bring the layer forward, or send it back |
+| `T` | Add a text at the playhead. `Escape` ends typing |
 | `C` | Crop or turn the selected clip. `Escape` cancels |
 | Arrows on a crop handle | Move the edge by 2 pixels, with `Shift` by 20 |
 | `Alt` while dragging | Do not snap |

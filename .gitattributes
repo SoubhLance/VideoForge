@@ -1,3 +1,5 @@
 # Model files must stay byte for byte the same
 models/*.param -text
 models/*.bin binary
+# Fonts too
+*.ttf binary

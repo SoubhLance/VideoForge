@@ -14,7 +14,7 @@ const editor = {
     selected: null,   // id of a clip
     trimming: null,   // { id, edge } while an end of a clip is moved
     moving: false,    // while a clip is dragged to another place
-    changing: null,   // { byKeys } while a layer clip is dragged or one of its settings follows the pointer
+    changing: null,   // { byKeys, typing } while a layer clip is dragged, one of its settings follows the pointer, or a text is typed
     cropping: null,   // the cropper, while it is open. Nothing else can be edited then.
     cut: null,        // CutPlayer, made for the first file that needs it
     finished: false,  // played to the end, so the next play starts from the beginning
@@ -387,17 +387,20 @@ const editor = {
         const [num, den = 1] = project.output.fps.split('/').map(Number);
         const main = VideoForgeProject.mainLayer(project);
         const isThere = mediaId => this.fileOf(mediaId)?.state === 'ready';
+        const depthOf = (layer) => { const order = project.layers.indexOf(layer); return { order, behind: order > project.layers.indexOf(main) }; };
         const clips = VideoForgeProject.shownLayers(project).filter(({ item }) => isThere(item.mediaId)).map(({ layer, item, media, start, length, frameOf, placeOf }) => {
             const source = this.sourceOf(item.mediaId, item, null);
-            return { id: item.id, url: source.url, source, start, length, frameOf, placeOf, media, item, behind: project.layers.indexOf(layer) > project.layers.indexOf(main) };
+            return { id: item.id, url: source.url, source, start, length, frameOf, placeOf, media, item, ...depthOf(layer) };
         });
+        const texts = VideoForgeProject.shownTexts(project).map(({ layer, item, start, length }) => ({ start, length, item, ...depthOf(layer) }));
+        this.loadFonts(texts.map(({ item }) => item));
         const sounds = VideoForgeProject.heardSounds(project);
         const isMixed = this.hearsLayers && sounds.every(({ mediaId }) => this.fileOf(mediaId)?.copied === 'ready');
         const hearing = isMixed ? 'mixed' : main.muted ? 'none' : 'own';
         const switches = this.playing && this.cut.hearing !== hearing; // another sound needs a new start
         if (switches) this.cut.stop();
         this.cut.setLayers({
-            clips, fps: { num, den }, hidden: main.hidden, hearing,
+            clips, texts, fps: { num, den }, hidden: main.hidden, hearing,
             sounds: isMixed ? sounds.map((sound) => {
                 const [up, down = 1] = project.media.find(({ id }) => id === sound.mediaId).fps.split('/').map(Number);
                 return { ...sound, num: up, den: down, url: `/api/edit/${this.fileOf(sound.mediaId).id}/sound` };
@@ -406,6 +409,23 @@ const editor = {
         if (switches) this.cut.play();
         this.copySounds();
     },
+
+    /** Texts are seen when their fonts are there. A font that is missing is said once, and the export says it too. */
+    loadFonts(items) {
+        VideoForgeText.keep(items);
+        for (const item of items) {
+            if (VideoForgeText.isLoaded(item)) continue;
+            VideoForgeText.load(item).then(() => {
+                if (!this.ready || !player.edited) return;
+                if (!this.playing && !this.trimming && this.frames) this.cut.show(this.position);
+                properties.render();
+            }, (err) => {
+                if (!this.toldFonts.has(err.message)) showError(err.message);
+                this.toldFonts.add(err.message);
+            });
+        }
+    },
+    toldFonts: new Set(),
 
     /** Is anything heard besides the main video? Then the player adds up copies of all sounds. */
     get hearsLayers() { return Boolean(this.project) && VideoForgeProject.heardSounds(this.project).some(({ main }) => !main); },
@@ -559,7 +579,7 @@ const editor = {
 
     /** Editing needs the numbered frames. Says so if they are not there yet. */
     canEdit() {
-        if (this.changing?.byKeys) this.endChange();
+        if (this.changing?.byKeys || this.changing?.typing) this.endChange();
         if (this.trimming || this.moving || this.changing) return false; // a drag comes first
         if (this.cropping) {
             showToast('Press Done first, or Escape to leave the crop.');
@@ -578,6 +598,7 @@ const editor = {
 
     select(id) {
         if (this.selected === id || this.cropping) return;
+        this.endTyping();
         this.selected = id;
         this.onChange();
     },
@@ -685,6 +706,37 @@ const editor = {
         this.toldPastEnd = count;
     },
 
+    // ─── Texts ──────────────────────────────────────────────────────
+    /** A new text at the playhead, which the user can type over at once. Adding and typing are one step. */
+    addText() {
+        if (!this.canEdit()) return;
+        if (this.empty) return showToast('Add a video to the timeline first.');
+        this.pause();
+        const isAtEnd = this.finished || this.position >= this.frames - 1; // it would be seen in one frame only
+        const place = isAtEnd ? Math.max(0, this.frames - Math.round(5 * this.fps())) : this.position;
+        const beside = this.selected;
+        const { project } = this;
+        this.selected = `i${project.nextId}`;
+        this.changing = { id: this.selected, typing: true, start: project };
+        this.tryChange(() => VideoForgeProject.addText(project, 'Your text', place, beside));
+        timeline.grown();
+        timeline.reveal(this.selected);
+        panels.bring('properties');
+        textPanel.type();
+    },
+
+    /** The words of the selected text, after every key. */
+    type(text) {
+        if (!this.changing?.typing) {
+            if (!this.startChange()) return this.onChange();
+            this.changing.typing = true;
+        }
+        const { id } = this.changing;
+        this.tryChange(project => VideoForgeProject.setText(project, id, { text }), { isStep: true });
+    },
+
+    endTyping() { if (this.changing?.typing) this.endChange(); },
+
     // A clip or a setting that follows the pointer or a key: all of it is one step
     /** Why the selected clip cannot be changed is said here. byKeys: another edit may end it. */
     startChange(id = this.selected, byKeys = false) {
@@ -715,7 +767,12 @@ const editor = {
 
     endChange(keep = true) {
         if (!this.changing) return;
-        const { start } = this.changing;
+        const { start, typing, id } = this.changing;
+        const typed = typing && keep && VideoForgeProject.find(this.project, id);
+        if (typed && !typed.item.text.trim()) { // nobody wants a text without words, and it is not worth a step of its own
+            if (VideoForgeProject.find(start, id)) this.tryChange(project => VideoForgeProject.remove(project, id), { isStep: true });
+            else keep = false;
+        }
         this.changing = null;
         const before = this.history.dragStart ? start : this.project;
         const history = keep ? VideoForgeProject.commit(this.history) : VideoForgeProject.cancelDrag(this.history);

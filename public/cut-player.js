@@ -78,10 +78,11 @@ class CutPlayer {
         this.position = Math.max(0, Math.min(this.position, this.total - 1));
     }
 
-    /** What to show besides the parts. clips: see layer-player.js. hearing: see above. sounds: see sound-player.js. */
-    setLayers({ clips, fps, hidden, hearing, sounds }) {
+    /** What to show besides the parts. clips and texts: see layer-player.js. hearing: see above. sounds: see sound-player.js. */
+    setLayers({ clips, texts = [], fps, hidden, hearing, sounds }) {
         Object.assign(this, { hidden, hearing, fps });
         this.layers.setClips(clips, fps.num / fps.den);
+        this.layers.setTexts(texts);
         this.mixer.setSounds(hearing === 'mixed' ? sounds : [], fps, this.total);
     }
 
