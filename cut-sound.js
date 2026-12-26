@@ -30,13 +30,14 @@ function checkSpace(dir, bytes) {
  * parts: [{ input: options up to the file, start, end: seconds, ranges: [{ first, length, at }] in samples, source }].
  * source: only for a join, where every file has its own. All of them say the same sound format there.
  * total: samples of the whole result, if there can be places without any sound. They are silent.
+ * more: samples of another file that is made from this one later, so there has to be room for both.
  * The ranges of a part go forward in the source. at: the place in the result, so clips that were
  * moved do not need another reading. Without ranges the whole sound is saved. Checks that not one
  * sample is missing.
  */
-async function saveSound(job, ffmpegPath, source, parts, file, watch = control.noWatch, total = 0) {
+async function saveSound(job, ffmpegPath, source, parts, file, watch = control.noWatch, total = 0, more = 0) {
     const wanted = parts.reduce((sum, { ranges = [] }) => sum + ranges.reduce((all, { length }) => all + length, 0), 0) * 2 * source.channels;
-    checkSpace(path.dirname(file), Math.max(wanted, total * 2 * source.channels));
+    checkSpace(path.dirname(file), Math.max(wanted, total * 2 * source.channels) + more * 2 * source.channels);
     const out = await fs.promises.open(file, 'w');
     const frameBytes = 2 * source.channels; // s16
     let written = 0;

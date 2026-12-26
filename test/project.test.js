@@ -187,7 +187,9 @@ test('what this version cannot render is refused, never left out', () => {
     const [layer] = project.layers;
     const withLayer = (more) => ({ ...project, layers: [{ ...layer, ...more }] });
     assert.match(P.exportProblem(withLayer({ hidden: true })), /hidden/);
-    assert.match(P.exportProblem(withLayer({ muted: true })), /muted/);
+    assert.equal(P.exportProblem(withLayer({ hidden: true }), null), null); // only the sound is exported
+    assert.equal(P.exportProblem(withLayer({ muted: true })), null);
+    assert.match(P.exportProblem(withLayer({ muted: true }), null), /muted/);
     assert.match(P.exportProblem(withLayer({ items: [{ ...layer.items[0], crop: {} }] })), /crop/);
     assert.match(P.exportProblem({ ...project, layers: [{ ...layer, id: 't', type: 'text', main: false, name: 'Title', items: [{ id: 'x' }] }, layer] }), /Title/);
     assert.match(P.exportProblem({ ...project, output: { ...project.output, width: 100 } }), /size/);
@@ -200,7 +202,7 @@ test('a project from outside is checked, and its times are calculated again', ()
     const good = P.create(media());
     const change = (edit) => { const copy = structuredClone(good); edit(copy); return P.validate(copy); };
     for (const bad of [null, 5, 'x', [], {}]) assert.ok(P.validate(bad));
-    assert.match(change((p) => { p.version = 4; }), /newer/);
+    assert.match(change((p) => { p.version = 5; }), /newer/);
     const wrong = [
         p => { delete p.version; }, p => { p.nextId = -1; }, p => { p.output = null; }, p => { p.output.fps = '25;rm'; }, p => { p.output.fps = '25/0'; },
         p => { p.media = []; }, p => { p.media[0].frames = 1.5; }, p => { p.media[0].numbering = ''; }, p => { p.media.push(p.media[0]); },
@@ -289,7 +291,7 @@ test('files that wait in Media change nothing, and undo never takes them away', 
     assert.ok(P.isUntouched(only) && items(only)[0].mediaId === id);
     const sound = P.addMedia(history, { kind: 'sound', name: 'a.mp3', duration: 5e6, hasSound: true });
     assert.equal(P.validate(sound.history.present), null);
-    assert.match(P.insert(sound.history.present, sound.id).problem, /later version/);
+    assert.match(P.insert(sound.history.present, sound.id).problem, /Add it as a layer/);
 });
 
 test('ratio and resolution give even sizes that are never too large', () => {
@@ -333,4 +335,116 @@ test('the same file works in the page', () => {
     const context = vm.createContext({});
     vm.runInContext(`${fs.readFileSync(path.join(__dirname, '../public/project.js'), 'utf8')}\nthis.result = VideoForgeProject.VERSION;`, context);
     assert.equal(context.result, P.VERSION);
+});
+
+/** A project of 1000 frames at 25 fps with a video on top (50 fps, id i5) and a sound (id i8). */
+function layered() {
+    let history = P.createHistory(P.create(media()));
+    let project = history.present;
+    const ids = {};
+    for (const [name, more] of Object.entries({ top: { fps: '50/1', frames: 200 }, sound: { kind: 'sound', fps: P.SOUND_FPS, frames: 4000, sampleRate: 44100, channels: 2, layout: 'stereo' } })) {
+        const added = P.addMedia(history, media({ name, path: name, ...more }));
+        history = added.history;
+        ids[name] = added.id;
+    }
+    project = edit('addLayer', history.present, ids.top, 100);
+    const top = project.layers[0].items[0].id;
+    project = edit('addLayer', project, ids.sound, 990);
+    return { project, ids, top, sound: project.layers.at(-1).items[0].id };
+}
+const placed = (project, id) => { const { start, length } = P.placedLayers(project).find(({ item }) => item.id === id); return [start, length]; };
+
+test('clips in other layers keep their place, whatever happens to the main video', () => {
+    const { project, ids, top, sound } = layered();
+    assert.deepEqual([placed(project, top), placed(project, sound)], [[100, 100], [990, 100]]);
+    assert.equal(P.find(project, top).item.volume, 0); // a video on top is muted at first
+    assert.equal(P.endOf(project), 1090);
+    assert.deepEqual(P.pastEnd(project).map(({ item }) => item.id), [sound]);
+    assert.equal(P.exportProblem(project), null); // it may be exported
+    const main = items(project)[0].id;
+    const short = edit('trim', project, main, 'out', 150);
+    assert.deepEqual([placed(short, top), placed(short, sound), P.pastEnd(short).length], [[100, 100], [990, 100], 2]);
+    const empty = edit('remove', project, main);
+    assert.equal(empty.layers.length, 3);
+    assert.match(P.exportProblem(empty), /empty/);
+
+    // Gaps, and a neighbour that is never covered
+    let two = edit('addLayer', project, ids.top, 150, project.layers[0].id);
+    const second = two.layers[0].items[1].id;
+    assert.deepEqual(placed(two, second), [200, 100]);
+    two = edit('moveTo', two, second, 400);
+    assert.deepEqual([placed(two, top), placed(two, second)], [[100, 100], [400, 100]]);
+    assert.deepEqual(placed(edit('moveTo', two, second, 120), second), [200, 100]);
+    assert.deepEqual(placed(edit('moveTo', two, second, 20), second), [0, 100]); // the nearest free place is in front
+    const cut = edit('trim', two, second, 'in', 40);
+    assert.deepEqual(placed(cut, second), [420, 80]); // the pictures stay where they are
+    assert.equal(edit('remove', edit('remove', two, second), top).layers.length, 2); // an empty layer goes
+});
+
+test('a split layer shows the same pictures and has the same sound', () => {
+    const { project, top, sound } = layered();
+    const shown = (one) => Array.from({ length: 100 }, (_, i) => P.placedLayers(one).filter(({ layer, start, length }) => layer.type === 'video' && 100 + i >= start && 100 + i < start + length).map(({ frameOf }) => frameOf(100 + i)));
+    const parts = edit('split', edit('split', project, top, 77), top, 30);
+    assert.equal(parts.layers[0].items.length, 3);
+    assert.deepEqual(shown(parts), shown(project));
+    const faded = edit('setLook', project, sound, { fadeIn: 1, fadeOut: 2, volume: 60 });
+    const [first, last] = edit('split', faded, sound, 1500).layers.at(-1).items;
+    assert.deepEqual([first.fadeIn, first.fadeOut, last.fadeIn, last.fadeOut, first.volume, last.volume], [1, 0, 0, 2, 60, 60]);
+});
+
+test('a locked layer cannot be changed in any way, and says why', () => {
+    const { project, ids, top } = layered();
+    const [layer] = project.layers;
+    const main = P.mainLayer(project);
+    const locked = edit('setLayer', edit('setLayer', project, layer.id, { locked: true }), main.id, { locked: true });
+    const before = JSON.stringify(locked);
+    const tries = [
+        ['trim', top, 'in', 5], ['trim', top, 'out', 50], ['split', top, 50], ['remove', top], ['moveTo', top, 5], ['setLook', top, { x: 5 }], ['addLayer', ids.top, 500, layer.id],
+        ['setLayer', layer.id, { hidden: true }], ['setLayer', layer.id, { muted: true }], ['moveLayer', layer.id, 1],
+        ['trim', items(project)[0].id, 'out', 5], ['remove', items(project)[0].id], ['split', items(project)[0].id, 5], ['insert', ids.top],
+    ];
+    for (const [name, ...args] of tries) {
+        const { project: same, problem } = P[name](locked, ...args);
+        assert.match(problem || '', /locked/, name);
+        assert.equal(JSON.stringify(same), before);
+    }
+    assert.match(P.whyKeepMedia(locked, ids.top), /locked/);
+    assert.equal(P.whyKeepMedia(locked, ids.sound), null);
+    edit('setLook', edit('setLayer', locked, layer.id, { locked: false }), top, { x: 5 });
+});
+
+test('every edit of a layer is one step back, and a whole drag too', () => {
+    const { project, top, sound } = layered();
+    let history = P.createHistory(project);
+    const steps = [project];
+    const does = (name, ...args) => { history = P.commit(history, edit(name, history.present, ...args)); steps.push(history.present); };
+    does('setLook', top, { x: 5, y: 7 });
+    does('moveTo', sound, 300);
+    does('moveLayer', project.layers[0].id, 2);
+    does('setLayer', project.layers[0].id, { locked: true });
+    does('setLayer', project.layers[0].id, { locked: false });
+    does('remove', top);
+    history = P.addMedia(P.commit(P.drag(P.drag(history, edit('moveTo', history.present, sound, 310)), edit('moveTo', history.present, sound, 320))), media({ name: 'late', path: 'late' })).history;
+    for (const step of steps.reverse()) {
+        history = P.undo(history);
+        assert.deepEqual(history.present.layers, step.layers);
+    }
+    while (history.future.length) history = P.redo(history);
+    assert.deepEqual(placed(history.present, sound), [320, 100]);
+});
+
+test('a clip on top has the same place in every size, and old projects still open', () => {
+    const item = { x: 60, y: 10, w: 30, angle: 20, round: 50, opacity: 40 };
+    const [small, large] = [1, 4].map(n => P.placeLayer({ width: 480 * n, height: 270 * n }, media({ displayWidth: 640, displayHeight: 360 }), item));
+    for (const key of ['x', 'y', 'width', 'height', 'radius']) assert.ok(Math.abs(large[key] / 4 - small[key]) <= 0.51, key);
+    assert.deepEqual([large.angle, large.opacity, large.radius], [20, 0.4, large.height / 4]);
+    const now = P.create(media());
+    for (const version of [1, 2, 3]) {
+        const old = structuredClone(now);
+        old.version = version;
+        if (version < 3) { delete old.output.ratio; delete old.output.picture; }
+        const opened = P.upgrade(old);
+        assertValid(opened);
+        assert.deepEqual([P.normalize(opened).layers, P.isLayered(opened)], [now.layers, false]);
+    }
 });

@@ -14,7 +14,7 @@ const projects = require('./public/project');
 const { writeSafely } = require('./storage');
 
 const ENDING = '.vforge';
-const VERSION = 3; // 1: one video. 2: no ratio and picture. Still opened, and only written again when the user saves
+const VERSION = 4; // 1: one video. 2: no ratio and picture. 3: only the main layer. Still opened, and only written again when the user saves
 const MAX_BYTES = 20 * 1024 * 1024; // the largest project has about 2 MB
 const SETTINGS = {
     format: ['mp4', 'avi', 'mkv', 'mov', 'webm', 'flv', '3gp', 'mpeg', 'gif', 'mp3', 'wav', 'aac', 'flac'],
@@ -30,6 +30,7 @@ const FIELDS = {
         'displayWidth', 'displayHeight', 'sampleRate', 'channels', 'layout', 'hdr'],
     layer: ['id', 'type', 'main', 'name', 'muted', 'hidden', 'locked', 'items'],
     item: ['id', 'mediaId', 'inFrame', 'outFrame', 'start', 'in', 'out'],
+    look: [...new Set(Object.values(projects.LOOKS).flatMap(Object.keys))], // of a clip outside the main layer
 };
 
 class ProjectError extends Error {} // its message is for the user
@@ -79,7 +80,7 @@ function check(data, extensions) {
     if ((Number.isInteger(versions[0]) && versions[0] > VERSION) || (Number.isInteger(versions[1]) && versions[1] > projects.VERSION)) {
         throw new ProjectError('This project was made with a newer VideoForge. Please update the app to open it. The file was not changed.');
     }
-    if (![1, 2, VERSION].includes(versions[0])) throw new ProjectError('The version of this project file is not valid.');
+    if (![1, 2, 3, VERSION].includes(versions[0])) throw new ProjectError('The version of this project file is not valid.');
     onlyKnown(data, FIELDS.file, 'its content');
     const { settings, outputName } = data;
     let { project } = data;
@@ -89,11 +90,12 @@ function check(data, extensions) {
         if (!Array.isArray(list)) throw new ProjectError(`The project file is damaged: ${what} is missing.`);
         for (const entry of list) onlyKnown(entry, fields, what);
     }
-    for (const { items } of project.layers) for (const item of Array.isArray(items) ? items : []) onlyKnown(item, FIELDS.item, 'a clip');
+    for (const { items, main } of project.layers) for (const item of Array.isArray(items) ? items : []) onlyKnown(item, main ? FIELDS.item : [...FIELDS.item, ...FIELDS.look], 'a clip');
     if (project.media.every(isObject)) project = projects.upgrade(project);
     const problem = projects.validate(project, { allowOutside: true }); // see renumber() in project.js
     if (problem) throw new ProjectError(problem);
-    if (project.layers.length !== 1) throw new ProjectError('This version can only open projects with one layer.');
+    const other = project.layers.find(({ type }) => !projects.LOOKS[type]);
+    if (other) throw new ProjectError(`This version cannot open the layer ${other.name.slice(0, 40)}.`);
 
     for (const media of project.media) {
         const { path: file, relative, name, kind, duration, hasSound, size, modified } = media;

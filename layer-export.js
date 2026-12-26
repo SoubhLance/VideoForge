@@ -1,0 +1,380 @@
+/**
+ * layer-export.js - Lays the videos on top over the pictures of the main video.
+ *
+ * The main video is read, cut, cleaned and enlarged exactly as without layers, in one pass. Its finished
+ * pictures come through here one at a time, and what lies on top is drawn into them. So it does not
+ * matter how many layers begin or end: the main video never notices.
+ *
+ * Every clip on top has an FFmpeg of its own that sends its pictures in their final size. They wait in
+ * the pipe until their turn, so only one picture of each clip is in memory. If too many clips are seen
+ * at once, the pictures of some are saved to the disk first. No program ever gets a list of all clips.
+ */
+const fs = require('fs');
+const path = require('path');
+const project = require('./public/project');
+const control = require('./job-control');
+const { freeSpace, gigabytes } = require('./storage');
+const { run, stop, lastError, outputSize } = require('./ai-upscaler');
+const { pictureInput } = require('./cut-export');
+
+const limits = { live: 8, reserveBytes: 2e9 }; // clips that are read at the same time. Changed by the tests
+const OPEN_BEFORE = 50; // frames before its first picture, so a program has time to start
+const REPORT_EVERY = 25;
+const EDGE = 4; // pixels around a picture that is turned, so its edge does not become dark
+const even = (n) => 2 * Math.ceil(n / 2);
+
+// ─── Where a clip is ────────────────────────────────────────────────
+/**
+ * frame: { width, height: of the pictures, shown: the same as people see it, if its pixels are not square,
+ *          matrix: bt601 or bt709, range: tv or pc }
+ * box: see placeLayer() in project.js. Returns { left, top, width, height: even numbers, filters, light, colour }.
+ * light and colour say how much of the clip is seen at every pixel, 0 to 255.
+ */
+function shapeOf(frame, box, matrix, extra = []) {
+    const shown = frame.shown || frame;
+    const across = frame.width / shown.width; // of a pixel
+    const angle = box.angle * Math.PI / 180;
+    const [cos, sin] = [Math.cos(angle), Math.sin(angle)];
+    const isTurned = box.angle % 180 !== 0;
+    const colours = `in_color_matrix=${matrix}:out_color_matrix=${frame.matrix}:out_range=${frame.range}`;
+    const filters = [];
+    let left, top, width, height, centreX, centreY, halfX;
+    if (!isTurned) {
+        const own = Math.max(2, Math.round(box.width * across));
+        const [x, y] = [Math.round(box.x * across), box.y];
+        [left, top] = [2 * Math.floor(x / 2), 2 * Math.floor(y / 2)];
+        [width, height] = [even(x - left + own), even(y - top + box.height)];
+        [centreX, centreY, halfX] = [x + own / 2, y + box.height / 2, own / 2];
+        filters.push(`scale=${own}:${box.height}:flags=bicubic+accurate_rnd:${colours}`, 'setsar=1', 'format=yuv444p', ...(box.angle ? ['hflip', 'vflip'] : []),
+            `pad=${width}:${height}:${x - left}:${y - top}`, `fillborders=${x - left}:${width - own - x + left}:${y - top}:${height - box.height - y + top}:smear`);
+    } else {
+        const [turnedX, turnedY] = [Math.abs(box.width * cos) + Math.abs(box.height * sin), Math.abs(box.width * sin) + Math.abs(box.height * cos)];
+        const [ownX, ownY] = [even(turnedX * across) + 4, even(turnedY) + 4];
+        [centreX, centreY, halfX] = [Math.round((box.x + box.width / 2) * across), Math.round(box.y + box.height / 2), box.width * across / 2];
+        [left, top] = [2 * Math.floor((centreX - ownX / 2) / 2), 2 * Math.floor((centreY - ownY / 2) / 2)];
+        const [x, y] = [centreX - ownX / 2 - left, centreY - ownY / 2 - top];
+        [width, height] = [ownX + 2 * x, ownY + 2 * y];
+        filters.push(`scale=${box.width}:${box.height}:flags=bicubic+accurate_rnd:${colours}`, 'setsar=1', 'format=yuv444p',
+            `pad=${box.width + 2 * EDGE}:${box.height + 2 * EDGE}:${EDGE}:${EDGE}`, `fillborders=${EDGE}:${EDGE}:${EDGE}:${EDGE}:smear`,
+            `rotate=${angle}:ow=${Math.round(ownX / across)}:oh=${ownY}`, `scale=${ownX}:${ownY}:flags=bicubic+accurate_rnd`, `pad=${width}:${height}:${x}:${y}`);
+    }
+    filters.push(...extra, 'format=yuv420p');
+
+    const light = new Uint8Array(width * height);
+    const [halfWidth, halfHeight, radius] = [halfX / across, box.height / 2, box.radius];
+    for (let row = 0; row < height; row++) {
+        if (top + row < 0 || top + row >= frame.height) continue;
+        for (let column = Math.max(0, -left); column < Math.min(width, frame.width - left); column++) {
+            const [dx, dy] = [(left + column + 0.5 - centreX) / across, top + row + 0.5 - centreY];
+            const [x, y] = [Math.abs(dx * cos + dy * sin) - halfWidth + radius, Math.abs(dy * cos - dx * sin) - halfHeight + radius];
+            const outside = Math.hypot(Math.max(x, 0), Math.max(y, 0)) + Math.min(Math.max(x, y), 0) - radius; // distance to the edge
+            light[row * width + column] = Math.round(255 * box.opacity * Math.max(0, Math.min(1, 0.5 - outside)));
+        }
+    }
+    const colour = new Uint8Array(width * height / 4);
+    for (let row = 0; row < height; row += 2) {
+        for (let column = 0; column < width; column += 2) {
+            const at = row * width + column;
+            colour[row / 2 * width / 2 + column / 2] = (light[at] + light[at + 1] + light[at + width] + light[at + width + 1] + 2) >> 2;
+        }
+    }
+    return { left, top, width, height, filters, light: spansOf(light, width), colour: spansOf(colour, width / 2) };
+}
+
+/** What is drawn in every row: { mask, rows: [{ row, from, to, solid: [from, to] which is copied as it is }] } */
+function spansOf(mask, width) {
+    const rows = [];
+    for (let row = 0; row < mask.length / width; row++) {
+        const line = mask.subarray(row * width, (row + 1) * width);
+        const from = line.findIndex(value => value > 0);
+        if (from < 0) continue;
+        const to = line.findLastIndex(value => value > 0) + 1;
+        const solid = line.indexOf(255);
+        rows.push({ row, from, to, solid: solid < 0 ? [to, to] : [solid, line.lastIndexOf(255) + 1] });
+    }
+    return { mask, rows };
+}
+
+/** Draw one plane of a picture into the same plane of the frame. */
+function drawPlane(target, targetAt, targetWidth, picture, pictureAt, width, left, top, { mask, rows }) {
+    for (const { row, from, to, solid } of rows) {
+        const out = targetAt + (top + row) * targetWidth + left;
+        const own = pictureAt + row * width;
+        const blend = (start, end) => {
+            for (let i = start; i < end; i++) {
+                const part = mask[row * width + i];
+                target[out + i] = (target[out + i] * (255 - part) + picture[own + i] * part + 127) / 255;
+            }
+        };
+        blend(from, solid[0]);
+        target.set(picture.subarray(own + solid[0], own + solid[1]), out + solid[0]); // solid has no holes, see shapeOf()
+        blend(solid[1], to);
+    }
+}
+
+function draw(target, frame, picture, { left, top, width, height, light, colour }) {
+    const [size, own] = [frame.width * frame.height, width * height];
+    drawPlane(target, 0, frame.width, picture, 0, width, left, top, light);
+    for (const plane of [0, 1]) drawPlane(target, size + plane * size / 4, frame.width / 2, picture, own + plane * own / 4, width / 2, left / 2, top / 2, colour);
+}
+
+/** Copy a part of a picture into another one of the same size. */
+function copyBox(from, to, frame, { x, y, width, height }) {
+    const size = frame.width * frame.height;
+    const copy = (at, line, left, top, wide, high) => {
+        for (let row = top; row < top + high; row++) to.set(from.subarray(at + row * line + left, at + row * line + left + wide), at + row * line + left);
+    };
+    const box = { left: Math.max(0, x), top: Math.max(0, y) };
+    const [wide, high] = [Math.min(frame.width, x + width) - box.left, Math.min(frame.height, y + height) - box.top];
+    copy(0, frame.width, box.left, box.top, wide, high);
+    for (const plane of [0, 1]) copy(size + plane * size / 4, frame.width / 2, box.left / 2, box.top / 2, wide / 2, high / 2);
+}
+
+// ─── Pictures in a pipe ─────────────────────────────────────────────
+/**
+ * Returns take(bytes): the next bytes of a stream, or null at its end. Fewer than wanted if it ends in the middle.
+ * It listens all the time. A new listener would be called at once for a part of a picture, and Node would
+ * be too busy with that to read the rest.
+ */
+function takeFrom(stream) {
+    let wake = () => {};
+    for (const name of ['readable', 'end', 'close', 'error']) stream.on(name, () => wake());
+    return async (bytes) => {
+        for (;;) {
+            const more = new Promise((resolve) => { wake = resolve; });
+            const data = stream.read(bytes);
+            if (data) return data;
+            if (stream.readableEnded || stream.destroyed) return null;
+            await more;
+        }
+    };
+}
+
+// ─── The clips on top ───────────────────────────────────────────────
+/**
+ * Clips that share one reading: they follow each other in a layer and in the file, and look the same.
+ * layered: { project, files: Map of media id → { file, map } }. mainBoxes: [{ start, length, box }], where the main video is seen.
+ */
+function piecesOf({ project: edit, files }, frame, mainBoxes, isMainHidden) {
+    const total = project.totalFrames(edit);
+    const main = edit.layers.findIndex(layer => layer.main);
+    const shown = frame.shown || frame;
+    const covers = (box) => box.x <= 0 && box.y <= 0 && box.x + box.width >= frame.width && box.y + box.height >= frame.height;
+    const pieces = [];
+    let layer = null;
+    for (const clip of project.shownLayers(edit)) {
+        const order = edit.layers.indexOf(clip.layer);
+        const isBehind = order > main && !isMainHidden;
+        const end = Math.min(total, clip.start + clip.length);
+        if (isBehind && mainBoxes.filter(({ start, length }) => start < end && start + length > clip.start).every(({ box }) => covers(box))) continue; // nobody can see it
+        const media = clip.media;
+        const box = project.placeLayer(shown, media, clip.item);
+        const part = { start: clip.start, end, in: clip.frameOf(clip.start), out: clip.frameOf(end - 1) + 1, frameOf: clip.frameOf };
+        const key = JSON.stringify([media.id, box]);
+        const last = pieces.at(-1);
+        if (last && layer === clip.layer && last.key === key && part.in >= last.parts.at(-1).out) last.parts.push(part);
+        else pieces.push({ key, box, order, isBehind, parts: [part], ...files.get(media.id) });
+        layer = clip.layer;
+    }
+    return pieces.map(piece => ({ ...piece, start: piece.parts[0].start, end: piece.parts.at(-1).end, frames: piece.parts.reduce((sum, part) => sum + part.out - part.in, 0) }))
+        .sort((a, b) => b.order - a.order || a.start - b.start); // the one in front is drawn last
+}
+
+/** Which pieces are saved to the disk first, so never too many are read at once. The smallest ones go there. */
+function chooseSaved(pieces) {
+    const live = [];
+    const saved = [];
+    for (const piece of [...pieces].sort((a, b) => b.bytes * b.frames - a.bytes * a.frames)) {
+        const [from, to] = [piece.start - OPEN_BEFORE, piece.end];
+        const others = live.filter(other => other.start - OPEN_BEFORE < to && other.end > from);
+        const most = Math.max(0, ...[from, ...others.map(({ start }) => Math.max(from, start - OPEN_BEFORE))].map(at => others.filter(other => other.start - OPEN_BEFORE <= at && other.end > at).length));
+        (most < limits.live ? live : saved).push(piece);
+    }
+    return saved;
+}
+
+/**
+ * Draws all layers into the pictures of the main video.
+ * layered: { project, files }. frame: see shapeOf(). mainBoxes: see piecesOf().
+ * options: { ffmpegPath, dir, watch, filters: { perClip, after }: the clean up, which is the same for all clips,
+ *            enlarge: makes the pictures of a clip that is too small for its place, see aiLayer() in ai-upscaler.js }
+ */
+function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch = control.noWatch, filters: { perClip = [], after = [] } = {}, enlarge = null }) {
+    const isMainHidden = project.mainLayer(layered.project).hidden;
+    const pieces = piecesOf(layered, frame, mainBoxes, isMainHidden);
+    const sorted = [...pieces].sort((a, b) => a.start - b.start);
+    const frameBytes = frame.width * frame.height * 3 / 2;
+    const open = new Set();
+    const boxes = [...mainBoxes].sort((a, b) => a.start - b.start);
+    let place = 0;
+    let opened = 0;
+    let ready = null;
+
+    for (const [i, piece] of pieces.entries()) {
+        const own = outputSize(piece.map.source, 1, 'source').picture;
+        piece.isSmall = Boolean(enlarge) && (own.width < piece.box.width || own.height < piece.box.height);
+        piece.shape = shapeOf(frame, piece.box, piece.isSmall ? 'bt709' : piece.map.source.matrix, piece.isSmall ? enlarge.extra : []);
+        piece.bytes = piece.shape.width * piece.shape.height * 3 / 2;
+        piece.dir = path.join(dir, `layer${i}`);
+        piece.at = -1; // number of the picture it has now
+    }
+
+    /** Start the program that sends the pictures of a piece. */
+    function startReader(piece, output) {
+        const { file, map, parts, shape } = piece;
+        const { inputs, outputs, graph } = pictureInput(file, map, parts.map(({ in: from, out }) => ({ in: from, out })), {
+            filters: { perClip, after: [...after, ...shape.filters] }, every: REPORT_EVERY, alone: true, dir: piece.dir,
+        });
+        const reader = run(job, ffmpegPath, ['-hide_banner', '-nostats', '-v', 'level+info', '-nostdin', '-y', ...inputs, ...outputs, ...graph,
+            '-map', '[v]', '-fps_mode', 'passthrough', '-c:v', 'rawvideo', '-f', 'rawvideo', output], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let signs = 0;
+        reader.proc.stderr.on('data', () => watch.progress(`layer ${piece.dir}`, ++signs));
+        return reader;
+    }
+
+    const failed = (reader, code) => new Error(`Reading a layer failed: ${reader.startError?.message || lastError(reader.output) || `exit code ${code}`}`);
+
+    /** Save the pictures of what cannot be read during the export. */
+    async function prepare() {
+        const saved = chooseSaved(pieces);
+        const bytes = saved.reduce((sum, piece) => sum + piece.bytes * piece.frames, 0);
+        if (saved.length && freeSpace(dir) < bytes + limits.reserveBytes) {
+            throw new Error(`Too many layers are seen at the same time for the free space on this disk. It needs ${gigabytes(bytes + limits.reserveBytes)} in ${dir} until the export is done. Free some space, or hide some layers.`);
+        }
+        const left = [...saved];
+        const work = async () => {
+            for (let piece; (piece = left.shift());) {
+                control.throwIfCancelled(job);
+                fs.mkdirSync(piece.dir, { recursive: true });
+                piece.saved = path.join(piece.dir, 'pictures.yuv');
+                const isSmall = piece.isSmall;
+                const reader = isSmall ? enlarge.start(piece, piece.saved) : startReader(piece, piece.saved);
+                reader.proc.stdout?.resume();
+                const code = await reader.done;
+                control.throwIfCancelled(job);
+                if (code !== 0) throw failed(reader, code);
+            }
+        };
+        await Promise.all([work(), work(), work()]);
+    }
+
+    function openPiece(piece) {
+        open.add(piece);
+        if (piece.saved) piece.disk = fs.promises.open(piece.saved, 'r');
+        else piece.reader = piece.isSmall ? enlarge.start(piece, 'pipe:1') : startReader(piece, 'pipe:1');
+        if (piece.reader) piece.take = takeFrom(piece.reader.proc.stdout); // its exit code says why it failed
+    }
+
+    async function closePiece(piece) {
+        open.delete(piece);
+        if (piece.disk) {
+            const disk = piece.disk;
+            piece.disk = null;
+            await (await disk).close(); // the file stays, because another encoder may need it again
+        }
+        piece.reader?.proc.stdout.removeAllListeners('readable').resume(); // it only ends when nothing is left in its pipe
+        if (piece.reader) await stop(piece.reader);
+        piece.picture = piece.reader = null;
+    }
+
+    /** The picture of a piece at a place of the result, or null where it has none. */
+    async function pictureAt(piece) {
+        let before = 0; // pictures of the parts in front
+        const part = piece.parts.find((one) => {
+            if (place < one.end) return true;
+            before += one.out - one.in;
+            return false;
+        });
+        if (place < part.start) return null;
+        const wanted = before + part.frameOf(place) - part.in;
+        if (piece.disk) {
+            if (piece.at === wanted) return piece.picture;
+            const disk = await piece.disk;
+            piece.picture ||= Buffer.alloc(piece.bytes);
+            for (let done = 0; done < piece.bytes;) {
+                const { bytesRead } = await disk.read(piece.picture, done, piece.bytes - done, wanted * piece.bytes + done);
+                if (!bytesRead) throw new Error('The saved pictures of a layer are not complete.');
+                done += bytesRead;
+            }
+            piece.at = wanted;
+            return piece.picture;
+        }
+        for (; piece.at < wanted; piece.at++) {
+            const data = await piece.take(piece.bytes);
+            if (data?.length === piece.bytes) {
+                piece.picture = data;
+                continue;
+            }
+            const code = await piece.reader.done;
+            control.throwIfCancelled(job);
+            throw code ? failed(piece.reader, code) : new Error(`Reading a layer failed: ${piece.at + 1} of ${piece.frames} frames were found.`);
+        }
+        return piece.picture;
+    }
+
+    /** Draw everything that is seen at the next place into the picture. */
+    async function drawNext(target) {
+        for (; opened < sorted.length && sorted[opened].start <= place + OPEN_BEFORE; opened++) openPiece(sorted[opened]);
+        let own = null; // the main video, while something is drawn behind it
+        const giveBack = () => {
+            while (boxes.length > 1 && place >= boxes[0].start + boxes[0].length) boxes.shift();
+            copyBox(own, target, frame, boxes[0].box);
+            own = null;
+        };
+        for (const piece of pieces) {
+            if (!open.has(piece) || place < piece.start) continue;
+            const picture = await pictureAt(piece);
+            if (picture && piece.isBehind) own ||= Buffer.from(target);
+            else if (own && !piece.isBehind) giveBack();
+            if (picture) draw(target, frame, picture, piece.shape);
+        }
+        if (own) giveBack();
+        place++;
+        for (const piece of [...open]) if (place >= piece.end) await closePiece(piece);
+    }
+
+    /** Write a picture. Resolves to false if the encoder has ended. */
+    async function send(writer, picture) {
+        const { stdin } = writer.proc;
+        if (!stdin.write(picture)) await Promise.race([new Promise(resolve => stdin.once('drain', resolve)), writer.done]);
+        return writer.proc.exitCode === null && !stdin.destroyed;
+    }
+
+    return {
+        count: pieces.length,
+        enlarged: pieces.reduce((sum, piece) => sum + (piece.isSmall ? piece.frames : 0), 0), // frames that need AI
+        prepare: () => (ready ||= prepare()),
+        /** Take the pictures of the main video from a stream, and send them with all layers to the encoder. Resolves to their number. */
+        async pump(stream, writer) {
+            const take = takeFrom(stream);
+            for (let count = 0; ; count++) {
+                const picture = await take(frameBytes);
+                control.throwIfCancelled(job);
+                if (!picture) return count;
+                if (picture.length !== frameBytes) throw new Error(`Reading the video failed: ${picture.length} of ${frameBytes} bytes were found.`);
+                await drawNext(picture);
+                if (!await send(writer, picture)) return count;
+            }
+        },
+        /** The main video is hidden: draw on black. */
+        async pumpBlack(writer, total) {
+            for (let count = 0; count < total; count++) {
+                control.throwIfCancelled(job);
+                const picture = Buffer.alloc(frameBytes, 128);
+                picture.fill(frame.range === 'pc' ? 0 : 16, 0, frame.width * frame.height);
+                await drawNext(picture);
+                if (!await send(writer, picture)) return;
+            }
+        },
+        async close() { await Promise.all([...open].map(closePiece)); },
+        /** Begin again, for another encoder. */
+        async restart() {
+            await this.close();
+            for (const piece of pieces) piece.at = -1;
+            place = opened = 0;
+            boxes.splice(0, boxes.length, ...[...mainBoxes].sort((a, b) => a.start - b.start));
+        },
+    };
+}
+
+module.exports = { createLayers, shapeOf, draw, piecesOf, chooseSaved, limits };

@@ -185,23 +185,24 @@ async function* inTurn(job, map, clips, options, output, onStart = () => {}) {
     }
 }
 
-/** What an FFmpeg has to know about pictures that come without any header. */
-async function describeRaw(job, { source }, perClip) {
-    const { format, range, space, primaries, transfer, fields, shape } = await probeColours(job.inputPath);
+/** What an FFmpeg has to know about pictures that come without any header. ownFormat: if they are not those of the source. */
+async function describeRaw(job, { source }, perClip, ownFormat = format => format) {
+    const { format: found, range, space, primaries, transfer, fields, shape } = await probeColours(job.inputPath);
+    const format = ownFormat(found);
     const params = { range, colorspace: space, color_primaries: primaries, color_trc: transfer, field_mode: perClip.some(filter => filter.startsWith('yadif')) ? 'prog' : fields };
     // A new resolution belongs to these filters if noise reduction comes after it. See videoFilters() in server.js.
     const [, width, height] = perClip.join().match(/pad=(\d+):(\d+)/) || [null, source.width, source.height];
     const pixel = width !== source.width ? '1/1' : shape && `${shape[0] * height}/${shape[1] * width}`;
     const known = Object.entries(params).filter(([, value]) => value).map(([name, value]) => `${name}=${value}`);
     return {
-        format,
+        format, isFull: range === 'pc' || format === 'yuvj420p', width: Number(width), height: Number(height),
         input: ['-f', 'rawvideo', '-pixel_format', format, '-video_size', `${width}x${height}`, '-framerate', source.fps, '-i', 'pipe:0'],
         filters: [known.length && `setparams=${known.join(':')}`, pixel && `setsar=r=${pixel}:max=10000`, `fps=${source.fps}`].filter(Boolean),
     };
 }
 
-/** Send the pictures of all readings to the encoder. Stops when the encoder ends. */
-async function sendReadings(job, readings, writer) {
+/** Send the pictures of all readings to the encoder. Stops when the encoder ends. layers: what is drawn on them, see layer-export.js */
+async function sendReadings(job, readings, writer, layers) {
     const { stdin } = writer.proc;
     stdin.on('error', () => {}); // its exit code says why
     let ended = false;
@@ -209,7 +210,15 @@ async function sendReadings(job, readings, writer) {
     let frameBytes = 0;
     for await (const { reader, pictures, length } of readings) {
         let bytes = 0;
-        for await (const data of pictures) {
+        if (layers) {
+            const count = await layers.pump(pictures, writer);
+            if (ended) return;
+            if (count !== length) {
+                const problem = lastError(reader.output);
+                throw new Error(`Reading the video failed: ${problem || `${count} of ${length} frames were found`}`);
+            }
+            [bytes, frameBytes] = [length, 1]; // counted there
+        } else for await (const data of pictures) {
             if (ended) return;
             bytes += data.length;
             if (!stdin.write(data)) await Promise.race([new Promise(resolve => stdin.once('drain', resolve)), writer.done]);
@@ -247,20 +256,44 @@ function expectedFrames(format, { num, den }, total) {
     return format !== 'mpeg' || MPEG_RATES.some(rate => Math.abs(rate - num / den) < 0.001) ? total : null;
 }
 
+/** What layer-export.js has to know about the pictures. The pixels of a disc are not square. */
+function frameOf(source, { width, height, isFull }, filters) {
+    const isResized = width !== source.width || height !== source.height;
+    return {
+        width, height, shown: isResized ? null : { width: height * (source.shape || width / height), height },
+        matrix: filters.some(filter => filter.includes('out_color_matrix=bt709')) ? 'bt709' : source.matrix, range: isFull ? 'pc' : 'tv',
+    };
+}
+
+/** The part of the frame that the video fills after a new resolution, see videoFilters() in server.js. */
+function boxIn(source, { width, height }) {
+    if (width === source.width && height === source.height) return { x: 0, y: 0, width, height };
+    const shape = source.shape || source.width / source.height;
+    const own = { width: 2 * Math.trunc(Math.min(width, height * shape) / 2), height: 2 * Math.trunc(Math.min(height, width / shape) / 2) };
+    return { ...own, x: 2 * Math.floor((width - own.width) / 4), y: 2 * Math.floor((height - own.height) / 4) };
+}
+
 /**
  * An export without AI.
  * options: { ffmpegPath, format, settings, encoders: best first, filters: { perClip, after }, dir, partPath, watch,
- *            onEncoder(name), onProgress({ seconds: of the result, share: 0 to 1, skipping: reads what is not kept }) }
+ *            onEncoder(name), onProgress({ seconds: of the result, share: 0 to 1, skipping: reads what is not kept }),
+ *            mixed: { format, make() } if there is other sound, layersFor(frame, boxes) if something lies on the picture }
  */
 async function exportCut(job, map, clips, options) {
     const { ffmpegPath, format, settings, encoders, partPath, dir, watch = control.noWatch } = options;
     const hasPicture = format === 'gif' || Boolean(settings.vcodec);
-    const sound = format === 'gif' ? null : await cutSound(job, map, clips, options);
+    const { mixed } = options;
+    const sound = format === 'gif' ? null : await (mixed ? mixed.make() : cutSound(job, map, clips, options));
     if (!hasPicture && !sound) throw new Error('This file has no sound to export.');
     const { filters: { perClip = [], after = [] } = {} } = options;
     const { passes } = planOf(map, clips);
-    const raw = hasPicture && passes.length > 1 ? await describeRaw(job, map, perClip) : null;
-    const picture = raw ? { inputs: raw.input, count: 1, outputs: [], graph: ['-filter_complex', `[0:v:0]${[...raw.filters, ...after].join(',')}[v]`] }
+    const isLayered = hasPicture && Boolean(options.layersFor);
+    const last = isLayered && format !== 'gif' ? after.filter(filter => filter.startsWith('setparams=')) : after; // for the finished picture
+    const own = isLayered && format !== 'gif' ? after : []; // for the main video, before anything lies on it
+    const raw = hasPicture && (passes.length > 1 || isLayered) ? await describeRaw(job, map, [...perClip, ...own], isLayered ? found => (found === 'yuvj420p' ? found : 'yuv420p') : undefined) : null;
+    const layers = isLayered ? options.layersFor(frameOf(map.source, raw, [...perClip, ...own]), [{ start: 0, length: lengthOf(clips), box: boxIn(map.source, raw) }]) : null;
+    await layers?.prepare();
+    const picture = raw ? { inputs: raw.input, count: 1, outputs: [], graph: ['-filter_complex', `[0:v:0]${[...raw.filters, ...last].join(',')}[v]`] }
         : hasPicture ? pictureInput(job, map, clips, options) : { inputs: [], count: 0, outputs: [], graph: [] };
     const total = lengthOf(clips);
     const work = hasPicture ? passes.reduce((sum, pass) => sum + pass.at(-1).out - firstFrame(map, pass[0]), 0) : 0; // frames to read
@@ -278,27 +311,27 @@ async function exportCut(job, map, clips, options) {
             if (sound && format !== '3gp') output.push('-b:a', settings.audioBitrate);
         }
         const writer = run(job, ffmpegPath, ['-y', '-hide_banner', '-nostats', '-nostdin', '-v', 'level+info', '-progress', 'pipe:1',
-            ...picture.inputs, ...(sound ? soundInput(map.source, sound) : []), ...picture.outputs, ...picture.graph,
+            ...picture.inputs, ...(sound ? soundInput(mixed?.format || map.source, sound) : []), ...picture.outputs, ...picture.graph,
             ...output, ...settings.extraArgs, partPath], { stdio: [raw ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
         let written = 0;
         let read = 0;
         let seconds = 0;
-        let last = { written: 0, at: Date.now(), shown: 0 };
+        let seen = { written: 0, at: Date.now(), shown: 0 };
         // Every frame that is read is named there, also the removed ones in front of a part
         const report = () => {
             const now = Date.now();
-            if (written !== last.written) last = { ...last, written, at: now };
-            if (now - last.shown < 250) return;
-            last.shown = now;
+            if (written !== seen.written) seen = { ...seen, written, at: now };
+            if (now - seen.shown < 250) return;
+            seen.shown = now;
             const share = hasPicture ? (Math.min(read, work) + Math.min(written, total)) / (work + total) : seconds / secondsAt(map.source, total);
-            options.onProgress?.({ seconds, share, skipping: read < work && written < total && now - last.at > 1000 });
+            options.onProgress?.({ seconds, share, skipping: read < work && written < total && now - seen.at > 1000 });
         };
-        const countRead = (data) => {
-            read += (String(data).split('pts_time:').length - 1) * (raw ? REPORT_EVERY : 1);
+        const countRead = (data, every = 1) => {
+            read += (String(data).split('pts_time:').length - 1) * every;
             watch.progress('read', {});
             report();
         };
-        (raw ? null : writer.proc.stderr)?.on('data', countRead);
+        (raw ? null : writer.proc.stderr)?.on('data', data => countRead(data));
         writer.proc.stdout.on('data', (data) => {
             for (const [, name, value] of String(data).matchAll(/^(frame|out_time_us|total_size)=\s*(\d+)/gm)) {
                 watch.progress(name, value);
@@ -308,13 +341,15 @@ async function exportCut(job, map, clips, options) {
             report();
         });
         if (raw) {
-            const readers = inTurn(job, map, clips, { ...options, filters: { perClip, after: [`format=${raw.format}`] } }, ['-c:v', 'rawvideo', '-f', 'rawvideo'],
-                reader => reader.proc.stderr.on('data', countRead));
+            const readers = inTurn(job, map, clips, { ...options, filters: { perClip, after: [...own, `format=${raw.format}`] } }, ['-c:v', 'rawvideo', '-f', 'rawvideo'],
+                (reader, every) => reader.proc.stderr.on('data', data => countRead(data, every)));
             try {
-                await sendReadings(job, readers, writer);
+                await sendReadings(job, readers, writer, layers);
             } catch (err) {
                 await stop(writer);
                 throw err;
+            } finally {
+                await layers?.restart();
             }
         }
         const code = await writer.done;
@@ -337,12 +372,16 @@ function readKept(job, map, clips, { ffmpegPath, dir, deinterlace, denoise, file
     return inTurn(job, map, clips, { ffmpegPath, dir, file, filters: { perClip, after } }, ['-c:v', 'png', '-compression_level', '1', '-f', 'image2pipe'], onStart);
 }
 
+/** The pictures of a clip on top as PNG, for the AI. piece: see piecesOf() in layer-export.js */
+const layerReaders = (job, options) => (piece, onStart) => readKept(job, piece.map, piece.parts.map(({ in: from, out }) => ({ in: from, out })), { ...options, file: piece.file, dir: piece.dir }, onStart);
+
 /** What processVideoWithAI needs to know about an edited video. */
 async function aiCut(job, map, clips, options) {
-    const sound = await cutSound(job, map, clips, options);
+    const { mixed } = options;
+    const sound = await (mixed ? mixed.make() : cutSound(job, map, clips, options));
     return {
-        source: map.source, total: lengthOf(clips), damaged: keptDamage(map, clips),
-        sound: sound && soundInput(map.source, sound),
+        source: map.source, total: lengthOf(clips), damaged: keptDamage(map, clips), dir: options.dir,
+        sound: sound && soundInput(mixed?.format || map.source, sound), layersFor: options.layersFor, layerReaders: layerReaders(job, options),
         readers: onStart => readKept(job, map, clips, options, onStart),
     };
 }
@@ -359,5 +398,5 @@ function keptDamage({ source, damaged = [] }, clips) {
 }
 
 module.exports = {
-    REPORT_EVERY, passesOf, lengthOf, anyOf, firstFrame, readings, pictureInput, readKept, expectedFrames, exportCut, cutSound, aiCut, keptDamage,
+    REPORT_EVERY, passesOf, lengthOf, anyOf, firstFrame, readings, pictureInput, readKept, expectedFrames, exportCut, cutSound, aiCut, keptDamage, layerReaders,
 };

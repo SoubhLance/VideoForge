@@ -19,6 +19,8 @@ process.env.PATH = path.join(__dirname, '..', 'tools') + path.delimiter + proces
 // This must happen before the server is loaded.
 const spawned = [];
 const realSpawn = childProcess.spawn;
+let isLossless = false; // H.264 without any loss, to compare pictures exactly
+const encodeLossless = (value) => { isLossless = value; };
 let brokenEncoders = [];
 let previewStart = null; // stands in for the FFmpeg of the preview
 const breakPreview = (start) => { previewStart = start; };
@@ -29,6 +31,7 @@ const hangWhen = (check = () => false) => { hangs = check; };
 const breakEncoder = (...names) => { brokenEncoders = names; };
 childProcess.spawn = (command, args, options) => {
     if (readSpeed && args.some(arg => /picture\.txt$/.test(arg))) args = args.flatMap(arg => (arg === '-i' ? ['-readrate', `${readSpeed}`, arg] : [arg]));
+    if (isLossless && args.includes('libx264')) args = args.map((arg, i) => (args[i - 1] === '-crf' ? '0' : arg));
     if (previewStart && args.at(-1) === 'pipe:1') return previewStart(realSpawn, options);
     const child = hangs(path.basename(command), args) ? realSpawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], options)
         : path.basename(command).startsWith('realesrgan')
@@ -130,4 +133,4 @@ function breakPacketTime(data, streamId, from, seconds) {
     }
 }
 
-module.exports = { breakPacketTime, startServer, probe, isRunning, root, breakEncoder, breakPreview, hangWhen, readSlowly };
+module.exports = { breakPacketTime, startServer, probe, isRunning, root, breakEncoder, breakPreview, hangWhen, readSlowly, encodeLossless };

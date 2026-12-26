@@ -152,7 +152,7 @@ const grid = (source, from = 0) => [
 const readBoth = (source, { picture, sound }, seconds = 0, input = 0) => {
     const limit = seconds ? ['-t', seconds.toFixed(3)] : [];
     return [
-        ...(picture ? [] : ['-map', `${input}:V:0`, '-c', 'copy', ...limit, '-f', 'null', '-']),
+        ...(picture || source.isSound ? [] : ['-map', `${input}:V:0`, '-c', 'copy', ...limit, '-f', 'null', '-']),
         ...(sound || !source.hasAudio ? [] : ['-map', `${input}:a:0`, '-c', 'copy', ...limit, '-f', 'null', '-']),
     ];
 };

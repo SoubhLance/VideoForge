@@ -17,6 +17,9 @@ const { TIMELINE_FRAMES, directPlayType, sendPreview, timelineFrame, editPicture
 const previewCopy = require('./preview-copy');
 const cutExport = require('./cut-export');
 const cutJoin = require('./cut-join');
+const layerExport = require('./layer-export');
+const layerSound = require('./layer-sound');
+const { prepareSound } = require('./sound-copy');
 const projects = require('./public/project');
 const about = require('./about');
 const unfinished = require('./unfinished');
@@ -208,6 +211,7 @@ class JobQueue {
 const aiQueue = new JobQueue(1);
 const standardQueue = new JobQueue(2);
 const editQueue = new JobQueue(1); // reads files for editing, next to the exports
+const soundQueue = new JobQueue(1); // copies the sound for the player
 
 
 // ─── Check FFmpeg availability ──────────────────────────────────────
@@ -384,7 +388,46 @@ function startEdit(job, forceCopy) {
     });
 }
 
-const editKeysInUse = (jobList = jobs.values()) => [...jobList].flatMap(job => [job.edit?.map?.key, ...(job.joined || []).map(({ key }) => key)]).filter(Boolean);
+/** All of the sound as plain samples, for the player. Started when a layer needs it. */
+function startSound(job) {
+    const task = { inputPath: job.inputPath, inputExt: job.inputExt };
+    const sound = { state: 'waiting', error: null, map: null, task };
+    job.sound = sound;
+    sound.finished = soundQueue.add(task, async () => {
+        const watch = control.watchStall(task, { what: 'preview copy' });
+        try {
+            control.throwIfCancelled(task);
+            sound.state = 'running';
+            Object.assign(sound, await prepareSound(task, job.edit?.map || null, { ffmpegPath: ffmpegBinary, dir: PREVIEW_DIR, keepKeys: editKeysInUse(), watch }), { state: 'ready' });
+        } catch (err) {
+            sound.state = 'error';
+            sound.error = plainReason((task.stalled || err).message, job, '');
+            if (!task.cancelRequested) console.error('[Sound]', (task.stalled || err).message);
+        } finally {
+            watch.end();
+        }
+    });
+}
+
+/** { state, error, frames, ... }. frames: thousandths of a second. */
+app.post('/api/edit/:id/sound', (req, res) => {
+    if (shuttingDown) return res.status(503).json({ error: 'VideoForge is closing' });
+    const job = getOrCreateJob(req.params.id);
+    if (!job || !fs.existsSync(job.inputPath)) return res.status(404).json({ error: 'File not found' });
+    const state = job.sound?.state;
+    if (!['waiting', 'running'].includes(state) && !(state === 'ready' && fs.existsSync(job.sound.file)) && !(state === 'error' && !req.body?.again)) startSound(job);
+    const { sound } = job;
+    res.json({ state: sound.state, error: sound.error, frames: sound.frames, ...(sound.map ? soundFacts(sound.map) : {}) });
+});
+
+app.get('/api/edit/:id/sound', (req, res) => {
+    const file = getOrCreateJob(req.params.id)?.sound?.file;
+    if (!file) return res.status(404).json({ error: 'File not found' });
+    res.set('Cache-Control', 'no-store');
+    sendMedia(res, file, 'application/octet-stream');
+});
+
+const editKeysInUse = (jobList = jobs.values()) => [...jobList].flatMap(job => [job.edit?.map?.key, job.sound?.key, ...(job.joined || []).map(({ key }) => key)]).filter(Boolean);
 
 function cancelEdit(job) {
     const { edit } = job;
@@ -453,12 +496,13 @@ app.get('/api/edit/:id/picture/:frame', async (req, res) => {
 /** The loudness of the sound, one byte for each 1/100 second. */
 app.get('/api/edit/:id/wave', async (req, res) => {
     const job = getOrCreateJob(req.params.id);
-    const map = job?.edit?.map;
+    const map = job?.edit?.map || job?.sound?.map;
     if (!map?.source.hasAudio) return res.status(404).json({ error: 'Not found' });
-    job.edit.wave ??= await soundWave(editFile(job), ffmpegBinary, kill => res.on('close', kill));
-    if (!job.edit.wave) return res.status(404).json({ error: 'No sound could be read' });
+    const known = job.edit?.map ? job.edit : job.sound;
+    known.wave ??= await soundWave(job.edit?.map ? editFile(job) : job.inputPath, ffmpegBinary, kill => res.on('close', kill));
+    if (!known.wave) return res.status(404).json({ error: 'No sound could be read' });
     res.set('Cache-Control', 'no-store');
-    res.type('application/octet-stream').send(job.edit.wave);
+    res.type('application/octet-stream').send(known.wave);
 });
 
 const COUNTED_AGAIN = 'The frames of this video were counted in another way when it was edited, so the cuts could move. Please import it again and check them.';
@@ -472,15 +516,60 @@ function readProject(project, job, files, target = null) {
     if (project === undefined || project === null) return { clips: null };
     const problem = projects.validate(project) || projects.exportProblem(project, target);
     if (problem) return { status: 400, error: problem };
-    if (projects.isJoin(project)) return readJoin(project, media => getOrCreateJob(files?.[media.id]), target);
-    if (target && projects.isFramed(project, target)) return readJoin(project, () => job, target);
+    const jobOf = media => (files?.[media.id] ? getOrCreateJob(files[media.id]) : projects.usedMedia(project)[0]?.id === media.id ? job : null);
+    let layers = null;
+    if (projects.isLayered(project)) {
+        const found = readLayers(project, jobOf);
+        if (found.error) return found;
+        ({ known: project, layers } = found);
+        const other = projects.exportProblem(project, target);
+        if (other) return { status: 400, error: other };
+    }
+    if (projects.isJoin(project)) return { ...readJoin(project, media => getOrCreateJob(files?.[media.id]), target), layers };
+    if (target && (projects.isFramed(project, target) || projects.mainLayer(project).hidden)) return { ...readJoin(project, jobOf, target), layers };
     const clips = projects.keptParts(project);
     const media = project.media.find(({ id }) => id === clips[0].mediaId);
     const map = job.edit?.map;
     if (!map) return { status: 409, error: 'This video is not ready for editing yet.' };
     if (!isSameCount(media, map)) return { status: 409, error: COUNTED_AGAIN };
-    return { map, frames: cutExport.lengthOf(clips), clips: projects.isUnedited(project) ? null : clips.map(clip => ({ in: clip.in, out: clip.out })) };
+    return { map, layers, frames: cutExport.lengthOf(clips), clips: projects.isUnedited(project) ? null : clips.map(clip => ({ in: clip.in, out: clip.out })) };
 }
+
+/**
+ * What a project with layers needs: { files, sounds, sound: their format, hasPictures } or { status, error }.
+ * known: the project with the facts of the files.
+ */
+function readLayers(project, jobOf) {
+    const files = new Map();
+    for (const media of projects.allUsed(project)) {
+        const job = jobOf(media);
+        if (!job || !fs.existsSync(job.inputPath)) return { status: 404, error: `${media.name} was moved or deleted. Please import it again.` };
+        if (media.kind === 'sound') {
+            if (!job.sound?.map) return { status: 409, error: `${media.name} is not ready yet.` };
+            files.set(media.id, { job, map: job.sound.map });
+            continue;
+        }
+        if (!job.edit?.map) return { status: 409, error: `${media.name} is not ready for editing yet.` };
+        if (!isSameCount(media, job.edit.map)) return { status: 409, error: `${media.name}: ${COUNTED_AGAIN}` };
+        files.set(media.id, { job, map: job.edit.map });
+    }
+    const known = projects.normalize({
+        ...project, media: project.media.map((media) => {
+            const found = files.get(media.id);
+            if (!found) return media;
+            return { ...media, ...(media.kind === 'sound' ? soundFacts(found.map) : factsOf(found.job.edit)) };
+        }),
+    });
+    return {
+        known, layers: {
+            project: known, sounds: projects.heardSounds(known), sound: projects.soundFor(known), hasPictures: projects.mainLayer(known).hidden || projects.shownLayers(known).length > 0,
+            files: new Map([...files].map(([id, { job: { inputPath, inputExt, originalName }, map }]) => [id, { file: { inputPath, inputExt, originalName }, map }])),
+        },
+    };
+}
+
+/** The same as factsOf(), for a sound file. */
+const soundFacts = ({ source: { sampleRate, channels, layout } }) => ({ hasSound: true, sampleRate, channels, layout });
 
 const isSameCount = (media, map) => media.frames === map.frames && media.numbering === map.numbering && media.fps === map.source.fps;
 
@@ -502,6 +591,7 @@ function readJoin(project, jobOf, target) {
     return {
         clips: null, frames: projects.totalFrames(known),
         join: {
+            isHidden: Boolean(target) && projects.mainLayer(known).hidden,
             size: projects.frameSize(known, target || {}), picture, fps, sound: projects.soundFor(known), parts: projects.placedParts(known),
             files: new Map([...found].map(([id, { inputPath, inputExt, originalName, edit }]) => [id, { file: { inputPath, inputExt, originalName }, map: edit.map }])),
         },
@@ -639,12 +729,25 @@ app.post('/api/ai-estimate', async (req, res) => {
     try {
         res.json(await onGpu(res, task => aiUpscaler.estimateTime(job, {
             ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, scale: AI_SCALES[upscaleMode], deinterlace, denoise, task,
-            frames: cut.frames || job.edit?.map?.frames, // counted. Without them, FFprobe's length decides
+            frames: (cut.frames || job.edit?.map?.frames || 0) + layerFrames(cut.layers, job, AI_SCALES[upscaleMode]) || undefined, // counted. Without them, FFprobe's length decides
         })));
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
 });
+
+/** Frames of clips on top that need the AI, counted in frames of the main video, because small ones are faster. */
+function layerFrames(layers, job, scale) {
+    if (!layers?.hasPictures) return 0;
+    const { project } = layers;
+    const size = projects.frameSize(project, { scale });
+    const pixels = job.edit?.map ? job.edit.map.source.width * job.edit.map.source.height : 0;
+    return Math.round(projects.shownLayers(project).reduce((sum, { media, item }) => {
+        const box = projects.placeLayer(size, media, item);
+        const isSmall = media.displayWidth < box.width || media.displayHeight < box.height;
+        return sum + (isSmall ? (item.outFrame - item.inFrame) * (pixels ? media.width * media.height / pixels : 1) : 0);
+    }, 0));
+}
 
 /** Run a short AI task when the GPU is free. It stops if the page closes the request. */
 async function onGpu(res, work, onWait = () => {}) {
@@ -992,14 +1095,16 @@ app.post('/api/convert', (req, res) => {
     }
 
     if (newJob) {
-        const { originalName, inputPath, edit } = job;
+        const { originalName, inputPath, edit, sound } = job;
         id = randomUUID();
         addJob(id, originalName, inputPath);
         job = jobs.get(id);
         if (edit?.map) job.edit = edit;
+        if (sound?.map) job.sound = sound;
     }
 
-    job.joined = cut.join ? [...cut.join.files.values()].map(({ file, map }) => ({ ...file, key: map.key })) : null;
+    const usedFiles = [...cut.join?.files.values() || [], ...cut.layers?.files.values() || []];
+    job.joined = usedFiles.length ? usedFiles.map(({ file, map }) => ({ ...file, key: map.key })) : null;
 
     // Never reuse a name that is on disk or reserved by another job
     const outputPath = storage.pickOutputPath(effectiveOutputDir, finalBaseName, settings.ext, jobs.values());
@@ -1026,12 +1131,12 @@ app.post('/api/convert', (req, res) => {
     job.finished = queue.add(job, () => runJob(job, partPath, async () => {
         const gpuEncoders = encoder === 'gpu' ? await encoderCheck : [];
         if (cut.join) {
-            return runJoin(job, cut.join, { useAI, ai, gpuEncoders, format, settings, resolution, upscale, upscaleMode, aiModel, look, deinterlace, denoise, sharpen, partPath });
+            return runJoin(job, cut.join, { layers: cut.layers, useAI, ai, gpuEncoders, format, settings, resolution, upscale, upscaleMode, aiModel, look, deinterlace, denoise, sharpen, partPath });
         }
         const colours = useAI || !settings.vcodec ? null : await missingColours(job.inputPath, resolution);
         if (cut.clips) {
             return runCut(job, cut, {
-                useAI, ai, gpuEncoders, format, settings, resolution, colours, upscale, upscaleMode, aiModel, look, deinterlace, denoise, sharpen, partPath
+                layers: cut.layers, useAI, ai, gpuEncoders, format, settings, resolution, colours, upscale, upscaleMode, aiModel, look, deinterlace, denoise, sharpen, partPath
             });
         }
         if (!useAI) return runFFmpegPipeline(job, { format, resolution, colours, upscale, upscaleMode, deinterlace, sharpen, settings, partPath, gpuEncoders });
@@ -1179,15 +1284,41 @@ async function withCutDir(job, { useAI, partPath }, work) {
     }
 }
 
+/** Did any of these files change since they were counted? Throws. */
+async function checkFiles(files) {
+    for (const { file, map } of files.values()) {
+        if (!fs.existsSync(file.inputPath)) throw new Error(`${file.originalName} was moved or deleted.`);
+        if (await previewCopy.keyOf(file.inputPath, ffmpegBinary) !== map.key) throw new Error(`${file.originalName} was changed after it was edited. Please import it again.`);
+    }
+}
+
+/** What the export has to know about layers: { mixed, layersFor } for exportCut(), exportJoin() and the AI. Empty without any. */
+function layerOptions(job, layers, common, options) {
+    if (!layers) return {};
+    const { project, files, sounds, sound, hasPictures } = layers;
+    const { fps } = project.output;
+    const total = projects.totalFrames(project);
+    const isOwnSound = sounds.every(({ main }) => main) && !projects.mainLayer(project).muted;
+    // The clean up is the same for all clips. The size of a clip on top has nothing to do with the resolution.
+    const clean = splitFilters(videoFilters({ ...options, format: 'mp4', resolution: 'source', colours: null }));
+    const filters = options.useAI ? { perClip: [options.deinterlace && 'yadif=0:-1:0'].filter(Boolean), after: [] } : clean;
+    return {
+        ...(isOwnSound ? {} : { mixed: { format: sound, make: () => layerSound.mixSound(job, { sounds, files, fps, total, sound }, common) } }),
+        ...(hasPictures ? { layersFor: (frame, boxes, more = {}) => layerExport.createLayers(job, { project, files }, frame, boxes, { ...common, filters, ...more }) } : {}),
+    };
+}
+
 /** An AI export of what aiCut() or aiJoin() prepared. */
 const enhanceCut = (job, cut, { ai, gpuEncoders, format, settings, resolution, partPath, upscaleMode, aiModel, look }) => aiUpscaler.processVideoWithAI(job, {
     ai, ffmpegPath: ffmpegBinary, gpuEncoders, format, settings, resolution, scale: AI_SCALES[upscaleMode], model: aiModel, look, partPath, cut
 });
 
 async function runCut(job, { clips, map }, options) {
-    const { useAI, gpuEncoders, format, settings, resolution, partPath, deinterlace, denoise } = options;
+    const { useAI, gpuEncoders, format, settings, resolution, partPath, deinterlace, denoise, layers } = options;
+    if (layers) await checkFiles(layers.files);
     if (await previewCopy.keyOf(job.inputPath, ffmpegBinary) !== map.key) throw new Error('The video was changed after it was edited. Please import it again.');
-    await withCutDir(job, options, async (common) => {
+    await withCutDir(job, options, async (basic) => {
+        const common = { ...basic, ...layerOptions(job, layers, basic, options) };
         if (useAI) {
             const cut = await cutExport.aiCut(job, map, clips, { ...common, deinterlace, denoise });
             common.watch.end(); // the AI export has its own
@@ -1201,14 +1332,19 @@ async function runCut(job, { clips, map }, options) {
 
 /** Clips from different files, or one file in another ratio. */
 async function runJoin(job, join, options) {
-    const { useAI, gpuEncoders, format, settings, partPath, deinterlace, denoise } = options;
-    for (const { file, map } of join.files.values()) {
-        if (!fs.existsSync(file.inputPath)) throw new Error(`${file.originalName} was moved or deleted.`);
-        if (await previewCopy.keyOf(file.inputPath, ffmpegBinary) !== map.key) throw new Error(`${file.originalName} was changed after it was edited. Please import it again.`);
-    }
+    const { useAI, gpuEncoders, format, settings, partPath, deinterlace, denoise, layers } = options;
+    await checkFiles((layers || join).files);
     const { size } = join;
-    await withCutDir(job, options, async (common) => {
-        if (useAI) {
+    await withCutDir(job, options, async (basic) => {
+        const common = { ...basic, ...layerOptions(job, layers, basic, options) };
+        if (useAI && join.isHidden) { // only clips on top can need the AI
+            const { layersFor } = common;
+            const enlarge = aiUpscaler.createEnlarger(job, {
+                ai: options.ai, ffmpegPath: ffmpegBinary, scale: AI_SCALES[options.upscaleMode], model: options.aiModel, look: options.look,
+                readers: cutExport.layerReaders(job, { ...common, deinterlace, denoise }),
+            });
+            common.layersFor = (frame, boxes) => layersFor(frame, boxes, { enlarge });
+        } else if (useAI) {
             const cut = await cutJoin.aiJoin(job, join, { ...common, deinterlace, denoise });
             common.watch.end();
             return enhanceCut(job, cut, options);

@@ -17,7 +17,7 @@ const { run, stop, lastError, outputSize, placeFilter, barFilters } = require('.
 const { sampleAt, secondsAt, parseRate } = require('./frame-map');
 const { saveSound, soundInput } = require('./cut-sound');
 const { encoderOptions } = require('./encoders');
-const { REPORT_EVERY, lengthOf, anyOf, readings, pictureInput, firstFrame, readKept, expectedFrames, keptDamage } = require('./cut-export');
+const { REPORT_EVERY, lengthOf, anyOf, readings, pictureInput, firstFrame, readKept, expectedFrames, keptDamage, layerReaders } = require('./cut-export');
 
 /*
  * join: { parts: see placedParts() in project.js, files: Map of media id → { file: { inputPath, inputExt }, map },
@@ -98,7 +98,7 @@ async function joinSound(job, { parts, files, fps, sound }, { ffmpegPath, dir, w
 }
 
 /** Let one reading after the other write into the encoder. Stops when the encoder ends. */
-async function readInto(writer, job, join, pieces, { ffmpegPath, dir, filters: { perClip = [], after = [] } = {} }, onRead) {
+async function readInto(writer, job, join, pieces, layers, { ffmpegPath, dir, filters: { perClip = [], after = [] } = {} }, onRead) {
     let ended = false;
     writer.done.then(() => { ended = true; });
     writer.proc.stdin.on('error', () => {}); // its exit code says why
@@ -109,13 +109,16 @@ async function readInto(writer, job, join, pieces, { ffmpegPath, dir, filters: {
             filters: { perClip, after: evenPictures(join, piece, map.source, after) }, every: REPORT_EVERY, alone: true, dir: path.join(dir, `piece${i}`),
         });
         const reader = run(job, ffmpegPath, ['-hide_banner', '-nostats', '-v', 'level+info', '-nostdin', '-progress', 'pipe:2', ...inputs, ...outputs, ...graph,
-            '-map', '[v]', '-fps_mode', 'passthrough', '-c:v', 'rawvideo', '-f', 'rawvideo', 'pipe:1'], { stdio: ['ignore', writer.proc.stdin, 'pipe'] });
+            '-map', '[v]', '-fps_mode', 'passthrough', '-c:v', 'rawvideo', '-f', 'rawvideo', 'pipe:1'], { stdio: ['ignore', layers ? 'pipe' : writer.proc.stdin, 'pipe'] });
         let sent = 0;
         reader.proc.stderr.on('data', (data) => {
             for (const [, n] of String(data).matchAll(/^frame=\s*(\d+)/gm)) sent = Number(n);
             onRead(data);
         });
+        const drawn = layers ? layers.pump(reader.proc.stdout, writer) : Promise.resolve();
+        drawn.catch(() => stop(reader));
         const code = await Promise.race([reader.done, writer.done.then(() => 'ended')]);
+        if (!ended) await drawn;
         if (ended) return stop(reader);
         control.throwIfCancelled(job);
         if (code !== 0) throw new Error(`Reading the video failed: ${reader.startError?.message || lastError(reader.output) || `exit code ${code}`}`);
@@ -124,15 +127,21 @@ async function readInto(writer, job, join, pieces, { ffmpegPath, dir, filters: {
     writer.proc.stdin.end();
 }
 
-/** An export without AI. The options are those of exportCut(). filters.last: for the finished picture. */
+/** Where the main video is seen in the result, for layer-export.js. */
+const boxesOf = (join) => piecesOf(join.parts).map(({ mediaId, start, length }) => ({ start, length, box: placeOf(join, join.files.get(mediaId).map.source) }));
+
+/** An export without AI. The options are those of exportCut(). filters.last: for the finished picture. join.isHidden: only the layers are seen. */
 async function exportJoin(job, join, options) {
     const { ffmpegPath, format, settings, encoders, partPath, dir, filters: { last = [] } = {}, watch = control.noWatch } = options;
     const hasPicture = format === 'gif' || Boolean(settings.vcodec);
-    const sound = format === 'gif' ? null : await joinSound(job, join, options);
+    const { mixed } = options;
+    const sound = format === 'gif' ? null : await (mixed ? mixed.make() : joinSound(job, join, options));
     if (!hasPicture && !sound) throw new Error('These files have no sound to export.');
     const { width, height } = join.size;
-    const pieces = piecesOf(join.parts);
+    const pieces = join.isHidden ? [] : piecesOf(join.parts);
     const total = totalOf(join);
+    const layers = hasPicture && options.layersFor ? options.layersFor({ width, height, matrix: coloursOf(join).matrix, range: 'tv' }, boxesOf(join)) : null;
+    await layers?.prepare();
     const work = pieces.reduce((sum, { mediaId, clips }) => sum + clips.at(-1).out - firstFrame(join.files.get(mediaId).map, clips[0]), 0); // frames to read
     const rate = parseRate(join.fps);
     const expected = hasPicture ? expectedFrames(format, rate, total) : null;
@@ -148,7 +157,7 @@ async function exportJoin(job, join, options) {
         else if (hasPicture) output.push('-c:v', encoder, ...encoderOptions(encoder, format, settings));
         if (sound) output.push('-map', `${hasPicture ? 1 : 0}:a:0`, '-c:a', settings.acodec, ...(hasPicture && format !== '3gp' ? ['-b:a', settings.audioBitrate] : []));
         const writer = run(job, ffmpegPath, ['-y', '-hide_banner', '-nostats', ...(hasPicture ? [] : ['-nostdin']), '-v', 'level+info', '-progress', 'pipe:1',
-            ...picture, ...(sound ? soundInput(join.sound, sound) : []), ...output, ...settings.extraArgs, partPath], { stdio: [hasPicture ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+            ...picture, ...(sound ? soundInput(mixed?.format || join.sound, sound) : []), ...output, ...settings.extraArgs, partPath], { stdio: [hasPicture ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
         let written = 0;
         let read = 0;
         let seconds = 0;
@@ -171,7 +180,11 @@ async function exportJoin(job, join, options) {
         });
         if (hasPicture) {
             try {
-                await readInto(writer, job, join, pieces, options, (data) => {
+                if (join.isHidden) {
+                    writer.proc.stdin.on('error', () => {}); // its exit code says why
+                    await layers.pumpBlack(writer, total);
+                    writer.proc.stdin.end();
+                } else await readInto(writer, job, join, pieces, layers, options, (data) => {
                     read += (String(data).split('pts_time:').length - 1) * REPORT_EVERY;
                     watch.progress('read', {});
                     report();
@@ -179,6 +192,8 @@ async function exportJoin(job, join, options) {
             } catch (err) {
                 await stop(writer);
                 throw err;
+            } finally {
+                await layers?.restart();
             }
         }
         const code = await writer.done;
@@ -200,7 +215,8 @@ async function exportJoin(job, join, options) {
  */
 async function aiJoin(job, join, options) {
     const { parts, files, size, fps } = join;
-    const sound = await joinSound(job, join, options);
+    const { mixed } = options;
+    const sound = await (mixed ? mixed.make() : joinSound(job, join, options));
     const pieces = piecesOf(parts).map((piece) => {
         const { map: { source } } = files.get(piece.mediaId);
         const fit = placeOf(join, source);
@@ -226,7 +242,7 @@ async function aiJoin(job, join, options) {
     }
     return {
         source: { fps, ...size }, size, dir: options.dir, total: totalOf(join), read: pieces.reduce((sum, { clips }) => sum + lengthOf(clips), 0),
-        sound: sound && soundInput(join.sound, sound), readers,
+        sound: sound && soundInput(mixed?.format || join.sound, sound), readers, boxes: boxesOf(join), layersFor: options.layersFor, layerReaders: layerReaders(job, options),
         damaged: parts.flatMap((part) => {
             const at = secondsAt(parseRate(fps), part.start);
             return keptDamage(files.get(part.mediaId).map, [part]).map(({ from, to }) => ({ from: at + from, to: at + to }));

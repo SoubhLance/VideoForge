@@ -619,7 +619,7 @@ async function pickEncoder({ ffmpegPath, format, settings, gpuEncoders }, { widt
     }
 }
 
-function startWriter(job, options, source, encoder, { picture, frame }) {
+function startWriter(job, options, source, encoder, { picture, frame }, layers = null) {
     const { ffmpegPath, format, settings, partPath, cut } = options;
     const filters = [
         `scale=${picture.width}:${picture.height}:flags=lanczos+accurate_rnd:out_color_matrix=bt709:out_range=tv`,
@@ -637,22 +637,56 @@ function startWriter(job, options, source, encoder, { picture, frame }) {
         '-map', '1:a:0', '-c:a', settings.acodec, ...(format === '3gp' ? [] : ['-b:a', settings.audioBitrate]),
         ...(cut ? [] : ['-af', soundFilter(source)]),
     ] : [];
-    const writer = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-progress', 'pipe:1', ...(cut ? [] : clockArgs(source)),
+    const writer = layers ? startLayeredWriter(job, options, source, encoder, frame, chain, audio, layers) : run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-progress', 'pipe:1', ...(cut ? [] : clockArgs(source)),
         '-f', 'image2pipe', '-c:v', 'png', '-framerate', source.fps, '-i', 'pipe:0',
         ...(cut ? cut.sound || [] : [...source.dropOtherSound, ...sourceArgs(job)]),
         '-map', '0:v:0', ...chain, '-c:v', encoder, ...encoderOptions(encoder, format, settings),
         ...audio, ...settings.extraArgs, partPath], { stdio: ['pipe', 'pipe', 'pipe'] });
 
     writer.written = 0; // frames FFmpeg says it encoded
-    writer.proc.stdout.on('data', (data) => {
+    writer.progress ||= writer.proc.stdout;
+    writer.progress.on('data', (data) => {
         for (const [, n] of String(data).matchAll(/^frame=\s*(\d+)/gm)) writer.written = Number(n);
     });
     writer.proc.stdin.on('error', () => {}); // reported by its exit code
     writer.failed = writer.done.then((code) => {
+        if (writer.problem) throw writer.problem;
         throw new Error(`Encoding failed: ${writer.startError?.message || lastLine(writer.output) || `exit code ${code}`}`);
     });
     writer.failed.catch(() => {});
     return writer;
+}
+
+/**
+ * With something on top there are two programs: one makes the finished pictures of the main video, as without
+ * layers, and the other one encodes them after the layers were drawn into them. It looks like one program.
+ */
+function startLayeredWriter(job, { ffmpegPath, format, settings, partPath, cut }, source, encoder, { width, height }, chain, audio, layers) {
+    const maker = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-f', 'image2pipe', '-c:v', 'png', '-framerate', source.fps, '-i', 'pipe:0',
+        ...chain, '-fps_mode', 'passthrough', '-c:v', 'rawvideo', '-f', 'rawvideo', 'pipe:1'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const writer = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-progress', 'pipe:1',
+        '-f', 'rawvideo', '-pixel_format', 'yuv420p', '-video_size', `${width}x${height}`, '-framerate', source.fps, '-i', 'pipe:0', ...(cut.sound || []),
+        '-map', '0:v:0', '-vf', 'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,setsar=1', '-c:v', encoder, ...encoderOptions(encoder, format, settings),
+        ...audio, ...settings.extraArgs, partPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+    writer.proc.stdin.on('error', () => {}); // reported by its exit code
+    const both = {
+        proc: maker.proc, progress: writer.proc.stdout, problem: null, kill() { maker.kill(); writer.kill(); },
+        get output() { return writer.output || maker.output; }, get startError() { return writer.startError || maker.startError; },
+    };
+    both.done = (async () => {
+        try {
+            await layers.pump(maker.proc.stdout, writer);
+            const code = writer.proc.exitCode ?? await maker.done;
+            if (code !== 0) throw new Error(`Encoding failed: ${lastLine(both.output) || `exit code ${code}`}`);
+            writer.proc.stdin.end();
+        } catch (err) {
+            both.problem = err;
+            await Promise.all([stop(maker), stop(writer)]);
+            return null;
+        }
+        return writer.done;
+    })();
+    return both;
 }
 
 /** Send a finished chunk to the encoder and delete its files. */
@@ -788,6 +822,65 @@ function watchProgress(job, state, total, session) {
     return () => { state.stopped = true; clearInterval(timer); };
 }
 
+// ─── Clips on top ───────────────────────────────────────────────────
+/** One after the other: the GPU is never asked twice at the same time. */
+function createLock() {
+    let last = Promise.resolve();
+    return (work) => {
+        const result = last.then(work);
+        last = result.catch(() => {});
+        return result;
+    };
+}
+
+/**
+ * Enlarges clips on top that are too small for their place. Each one gets its AI pictures when they are needed,
+ * a chunk at a time, and in between the main video goes on. options: those of processVideoWithAI(), with
+ * readers(piece, onStart), see layerReaders() in cut-export.js. start(piece, output) works like a program that sends the
+ * finished pictures, see createLayers() in layer-export.js.
+ */
+function createEnlarger(job, options, { gpu = createLock(), session = { closed: false, processes: [] }, onFrames = () => {} } = {}) {
+    const { ai, ffmpegPath, scale, readers } = options;
+    const look = lookOf(options);
+    const model = { ...MODELS[options.model], dir: ai.models[options.model] };
+    async function work(piece, maker) {
+        const frames = readKeptFrames(job, { total: piece.frames, readers: onStart => readers(piece, onStart) }, session, { progress() {} });
+        const state = { level: 0 };
+        let named = 0;
+        for (let index = 0; ; index++) {
+            const chunk = await readChunk(frames, path.join(piece.dir, `chunk${index}`), named + 1, chunkFrames(piece.map.source, model.modelScale(scale)));
+            control.throwIfCancelled(job);
+            if (!chunk) break;
+            named += chunk.names.length;
+            keepPlain(chunk, look);
+            await gpu(() => upscaleChunk(job, ai, model, scale, chunk, state));
+            await mixChunk(job, ffmpegPath, look, chunk, piece.box, session);
+            onFrames(chunk.names.length);
+            await writeChunk(maker, chunk);
+        }
+        maker.proc.stdin.end();
+    }
+    return {
+        extra: look.grain ? [GRAIN] : [],
+        start(piece, output) {
+            fs.mkdirSync(piece.dir, { recursive: true });
+            const maker = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-f', 'image2pipe', '-c:v', 'png', '-i', 'pipe:0', '-vf', piece.shape.filters.join(','),
+                '-fps_mode', 'passthrough', '-c:v', 'rawvideo', '-f', 'rawvideo', output], { stdio: ['pipe', 'pipe', 'pipe'] });
+            maker.proc.stdin.on('error', () => {}); // reported by its exit code
+            maker.failed = maker.done.then((code) => { throw new Error(`Making a layer failed: ${lastLine(maker.output) || `exit code ${code}`}`); });
+            maker.failed.catch(() => {});
+            session.processes.push(maker);
+            const ended = maker.done;
+            const made = work(piece, maker).catch((err) => { // it may also be stopped, because it is not needed any more
+                maker.startError ||= err;
+                maker.kill();
+            });
+            maker.done = Promise.all([ended, made]).then(([code]) => (maker.startError ? code || 1 : code));
+            return maker;
+        },
+    };
+}
+
 // ─── The whole job ──────────────────────────────────────────────────
 /**
  * options: { ai, ffmpegPath, gpuEncoders, format, settings, resolution, scale (2 or 4),
@@ -803,6 +896,7 @@ async function processVideoWithAI(job, options) {
     const watch = control.watchStall(job, { what: 'export', limitMs: control.limits.aiStallMs, size: () => fs.statSync(options.partPath, { throwIfNoEntry: false })?.size || 0 });
     let stopWatching = () => {};
     let next = null;
+    let layers = null;
 
     try {
         job.stage = 'Reading the video';
@@ -817,9 +911,20 @@ async function processVideoWithAI(job, options) {
         control.throwIfCancelled(job);
         job.encoder = LABELS[encoder];
 
-        const writer = startWriter(job, options, source, encoder, size);
+        const gpu = createLock();
+        const state = { finished: 0, chunk: null, level: 0, onOutput: () => watch.progress('enhancing', {}), onFrames: done => watch.progress('enhanced', done) };
+        let onTop = 0; // enlarged frames of the layers
+        if (cut?.layersFor) {
+            const enlarge = createEnlarger(job, { ...options, readers: cut.layerReaders }, { gpu, session, onFrames(count) { onTop += count; state.finished += count; } });
+            const { picture, frame } = size;
+            const box = { width: picture.width, height: picture.height, x: 2 * Math.floor((frame.width - picture.width) / 4), y: 2 * Math.floor((frame.height - picture.height) / 4) };
+            layers = cut.layersFor({ ...frame, matrix: 'bt709', range: 'tv' }, cut.boxes || [{ start: 0, length: source.frames, box }], { enlarge, watch });
+            job.stage = 'Preparing the layers';
+            await layers.prepare();
+        }
+        const writer = startWriter(job, options, source, encoder, size, layers);
         session.processes.push(writer);
-        writer.proc.stdout.on('data', () => watch.progress('written', writer.written));
+        writer.progress.on('data', () => watch.progress('written', writer.written));
 
         const perChunk = (segment) => chunkFrames(segment?.source || source, segment?.plain ? 1 : model.modelScale(options.scale));
         let named = 0; // frames that already have a name
@@ -831,8 +936,7 @@ async function processVideoWithAI(job, options) {
         };
 
         // While the GPU works on one chunk, the next is read and the previous is encoded
-        const state = { finished: 0, chunk: null, level: 0, onOutput: () => watch.progress('enhancing', {}), onFrames: done => watch.progress('enhanced', done) };
-        stopWatching = watchProgress(job, state, source.frames, session);
+        stopWatching = watchProgress(job, state, source.frames + (layers?.enlarged || 0), session);
         next = read(0);
         let writing = Promise.resolve();
         for (let index = 1; ; index++) {
@@ -843,8 +947,10 @@ async function processVideoWithAI(job, options) {
             next = read(index);
             if (!chunk.segment?.plain) {
                 keepPlain(chunk, look);
-                state.chunk = chunk;
-                await upscaleChunk(job, options.ai, model, options.scale, chunk, state);
+                await gpu(() => {
+                    state.chunk = chunk;
+                    return upscaleChunk(job, options.ai, model, options.scale, chunk, state);
+                });
                 state.chunk = null;
             }
             state.finished += chunk.total;
@@ -857,7 +963,7 @@ async function processVideoWithAI(job, options) {
         job.stage = 'Finishing the video';
         job.speed = job.eta = null;
         await writing;
-        await finishWriter(writer, state.finished, encoder);
+        await finishWriter(writer, state.finished - onTop, encoder);
         job.damaged = cut ? cut.damaged : damage.ranges;
     } catch (err) {
         throw job.cancelRequested ? new control.CancelledError() : err;
@@ -865,6 +971,7 @@ async function processVideoWithAI(job, options) {
         watch.end();
         stopWatching();
         session.closed = true;
+        await layers?.close();
         await Promise.all(session.processes.map(stop));
         await next?.catch(() => {}); // it may still be saving a frame
         removeFolder(dir);
@@ -991,7 +1098,7 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
 }
 
 module.exports = {
-    checkAIAvailability, findUpscaler, processVideoWithAI, estimateTime, upscaleFrame,
+    checkAIAvailability, findUpscaler, processVideoWithAI, estimateTime, upscaleFrame, createEnlarger,
     sourceArgs, clockArgs, skipWrongTimes, hasSteadyClock, clockFix, toNumber, probeSource, probeColours, run, stop, lastLine, lastError, HARMLESS, DamageLog,
     parseGpus, gpuRank, pickFrameRate, isOnItsSide, describeSource, outputSize, placeFilter, barFilters, upscalerSettings, measureSpeed, MODELS, LOOKS, limits, TEMP_DIR,
 };
