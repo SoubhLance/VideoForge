@@ -103,7 +103,7 @@ test('saving never replaces a video, another file or a newer project, and a chan
     const other = path.join(dir, 'other.vforge');
     const newer = path.join(dir, 'newer.vforge');
     fs.writeFileSync(other, 'my text');
-    fs.writeFileSync(newer, JSON.stringify({ ...saved(), version: 2 }));
+    fs.writeFileSync(newer, JSON.stringify({ ...saved(), version: 3 }));
     for (const [file, text] of [[other, /not a VideoForge project/], [newer, /newer VideoForge/]]) {
         const old = fs.readFileSync(file);
         app.answers.save = file;
@@ -169,7 +169,7 @@ test('damaged, cut off and hand-edited files are refused with a plain message', 
     assert.ok((await app.read(file)).ticket);
     for (const part of [0, 0.3, 0.99]) await refuse(good.slice(0, good.length * part), /damaged/);
     for (const text of ['null', '[]', '{}', '7']) await refuse(text, /not a VideoForge project/);
-    await refuse(JSON.stringify(saved({ version: 2, future: true })), /newer VideoForge/);
+    await refuse(JSON.stringify(saved({ version: 3, future: true })), /newer VideoForge/);
     for (const version of [0, '1', null]) await refuse(JSON.stringify(saved({ version })), /version/);
 
     const edit = async (change, message) => {
@@ -244,22 +244,22 @@ test('another frame numbering keeps every clip', () => {
     const project = cutProject();
     const parts = (one) => one.layers[0].items.map(({ inFrame, outFrame }) => [inFrame, outFrame]);
     const found = { frames: 50, numbering: '3/x', fps: '25/1', width: 320, height: 240, hasSound: true };
-    assert.equal(P.renumber(project, { ...found, numbering: '2/x' }).change, null);
-    let result = P.renumber(project, found);
+    assert.equal(P.renumber(project, 'm1', { ...found, numbering: '2/x' }).change, null);
+    let result = P.renumber(project, 'm1', found);
     assert.deepEqual([parts(result.project), result.change.before.frames, result.change.after.frames, result.change.outside], [parts(project), 50, 50, 0]);
-    assert.equal(P.renumber(project, { ...found, frames: 52 }).project.layers[0].items[1].outFrame, 52); // still to the end
-    result = P.renumber(project, { ...found, frames: 100, fps: '50/1' });
+    assert.equal(P.renumber(project, 'm1', { ...found, frames: 52 }).project.layers[0].items[1].outFrame, 52); // still to the end
+    result = P.renumber(project, 'm1', { ...found, frames: 100, fps: '50/1' });
     assert.deepEqual(parts(result.project), [[0, 20], [40, 100]]);
     assert.equal(P.duration(result.project), P.duration(project));
 
-    result = P.renumber(project, { ...found, frames: 15 }); // the second clip starts after the end
+    result = P.renumber(project, 'm1', { ...found, frames: 15 }); // the second clip starts after the end
     assert.deepEqual([parts(result.project), result.change.outside], [parts(project), 1]);
     assert.match(P.exportProblem(result.project), /after the end/);
     assert.ok(P.validate(result.project) && !P.validate(result.project, { allowOutside: true }));
     const [, second] = result.project.layers[0].items;
     assert.match(P.trim(result.project, second.id, 'in', 5).problem, /after the end/);
     assert.equal(P.exportProblem(P.remove(result.project, second.id).project), null);
-    const half = P.renumber(project, { ...found, frames: 30 }).project;
+    const half = P.renumber(project, 'm1', { ...found, frames: 30 }).project;
     assert.equal(P.validate(half), null);
 });
 

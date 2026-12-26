@@ -73,7 +73,7 @@ function openPopup(anchor, node) {
     popup = { node, anchor };
 }
 
-/** items: { label, action, keys: shortcut such as Ctrl+S, checked, disabled } or null for a line */
+/** items: { label, action, keys: shortcut such as Ctrl+S, checked: one of several, ticked: on or off, disabled } or null for a line */
 function openMenu(anchor, items) {
     const menu = el('div', { role: 'menu' });
     for (const item of items) {
@@ -81,14 +81,14 @@ function openMenu(anchor, items) {
             menu.append(el('hr'));
             continue;
         }
-        const button = el('button', { type: 'button', textContent: item.label, disabled: Boolean(item.disabled), role: 'checked' in item ? 'menuitemradio' : 'menuitem' });
+        const button = el('button', { type: 'button', textContent: item.label, disabled: Boolean(item.disabled), role: 'checked' in item ? 'menuitemradio' : 'ticked' in item ? 'menuitemcheckbox' : 'menuitem' });
         if (item.keys) {
             const keys = el('span', { className: 'keys', textContent: item.keys });
             keys.setAttribute('aria-hidden', 'true'); // the next line says it to a screen reader
             button.setAttribute('aria-keyshortcuts', item.keys.replace('Ctrl', 'Control').replace(/(Left|Right)$/, 'Arrow$1'));
             button.append(keys);
         }
-        if ('checked' in item) button.setAttribute('aria-checked', item.checked);
+        if ('checked' in item || 'ticked' in item) button.setAttribute('aria-checked', item.checked ?? item.ticked);
         button.addEventListener('click', () => { closePopup(true); item.action(); });
         menu.append(button);
     }
@@ -163,13 +163,13 @@ function choose(title, body, choices) {
 // ─── Messages ───────────────────────────────────────────────────────
 let toastTimer = null;
 
-function showToast(text, isError = false) {
+function showToast(text, isError = false, time = isError ? 8000 : 3000) {
     document.querySelector('.toast')?.remove();
     const toast = el('div', { className: `toast${isError ? ' bad' : ''}`, textContent: text, role: isError ? 'alert' : 'status', popover: 'manual' });
     document.body.append(toast);
     toast.showPopover(); // above open dialogs
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toast.remove(), isError ? 8000 : 3000);
+    toastTimer = setTimeout(() => toast.remove(), time);
 }
 const showError = (text) => showToast(text, true);
 

@@ -105,12 +105,12 @@ function isolateParts(perClip, clips, fps) {
     ];
 }
 
-/** The kept pictures: FFmpeg options up to a stream called [v]. filters: see splitFilters() in server.js. */
-function pictureInput(job, map, clips, { filters: { perClip = [], after = [] } = {}, dir, every = 1 }) {
+/** The kept pictures: FFmpeg options up to a stream called [v]. filters: see splitFilters() in server.js. alone: no other reading runs. */
+function pictureInput(job, map, clips, { filters: { perClip = [], after = [] } = {}, dir, every = 1, alone = false }) {
     const { source } = map;
     const passes = readings(job, map, clips);
     // Several readings of a small picture at the same time are a third faster if each has only a few threads
-    const threads = every > 1 && !source.oneThread && isSmall(source) ? ['-threads', '2'] : [];
+    const threads = every > 1 && !alone && !source.oneThread && isSmall(source) ? ['-threads', '2'] : [];
     const lines = passes.map(({ clips: pass, from }, i) => {
         const kept = anyOf(pass.map(clip => `between(n,${clip.in - from},${clip.out - from - 1})`));
         // Naming every frame costs a third of the speed, so a reading that starts again names only some
@@ -132,8 +132,8 @@ function pictureInput(job, map, clips, { filters: { perClip = [], after = [] } =
 
 // ─── Clips that were moved ──────────────────────────────────────────
 /** One FFmpeg for each reading. What they send, put together, is the whole result. */
-function startReading(job, map, pass, i, { ffmpegPath, dir, filters, every }, output, stdio) {
-    const { inputs, outputs, graph } = pictureInput(job, map, pass, { filters, every, dir: path.join(dir, `part${i}`) });
+function startReading(job, map, pass, i, { ffmpegPath, dir, filters, every, file = job }, output, stdio) {
+    const { inputs, outputs, graph } = pictureInput(file, map, pass, { filters, every, dir: path.join(dir, `part${i}`) });
     return run(job, ffmpegPath, ['-hide_banner', '-nostats', '-v', 'level+info', '-nostdin', ...inputs, ...outputs, ...graph, '-map', '[v]', ...output, 'pipe:1'], { stdio });
 }
 
@@ -330,11 +330,11 @@ async function exportCut(job, map, clips, options) {
     }
 }
 
-/** The kept pictures as PNG, from one FFmpeg after the other. See inTurn(). */
-function readKept(job, map, clips, { ffmpegPath, dir, deinterlace, denoise }, onStart) {
+/** The kept pictures as PNG, from one FFmpeg after the other. See inTurn(). file: if it is not the one of the job. */
+function readKept(job, map, clips, { ffmpegPath, dir, deinterlace, denoise, file }, onStart) {
     const perClip = [deinterlace && 'yadif=0:-1:0', denoise && 'hqdn3d=2:1.5:3:3'].filter(Boolean);
     const after = [`scale=in_color_matrix=${map.source.matrix}:flags=lanczos+accurate_rnd+full_chroma_int`, 'format=rgb24'];
-    return inTurn(job, map, clips, { ffmpegPath, dir, filters: { perClip, after } }, ['-c:v', 'png', '-compression_level', '1', '-f', 'image2pipe'], onStart);
+    return inTurn(job, map, clips, { ffmpegPath, dir, file, filters: { perClip, after } }, ['-c:v', 'png', '-compression_level', '1', '-f', 'image2pipe'], onStart);
 }
 
 /** What processVideoWithAI needs to know about an edited video. */
@@ -358,4 +358,6 @@ function keptDamage({ source, damaged = [] }, clips) {
     });
 }
 
-module.exports = { passesOf, lengthOf, exportCut, cutSound, aiCut, keptDamage };
+module.exports = {
+    REPORT_EVERY, passesOf, lengthOf, anyOf, firstFrame, readings, pictureInput, readKept, expectedFrames, exportCut, cutSound, aiCut, keptDamage,
+};

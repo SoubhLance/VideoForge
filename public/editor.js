@@ -1,143 +1,279 @@
 /**
- * editor.js - The edit of the open file: getting it ready, every change, undo and playback.
- * The timeline only shows what is here. The rules of the edits are in project.js.
+ * editor.js - The open files and their edit: getting them ready, every change, undo and playback.
+ * The timeline and Media only show what is here. The rules of the edits are in project.js.
+ *
+ * A file is { key, id: of the server, mediaId: in the project, name, size, ext, info: from the server,
+ * state, progress, error, found: { frames, fps, damaged, ... }, wave }. Its state is waiting, running,
+ * ready, cancelled, error, sound for a file without a picture, or missing.
  */
 const editor = {
-    id: null,
-    name: '',
-    // none, waiting, running, ready, cancelled, error, sound for a file without a picture, or missing
-    state: 'none',
-    progress: null,
-    error: null,
-    video: null,      // what the server found: { frames, fps, numbering, direct, damaged, hasSound, ... }
+    files: [],        // in the order they were imported
+    main: null,       // the file that is shown alone, until its frames are counted
     history: null,
-    initial: null,    // the project before the first edit
-    saved: null,      // a project that was opened, until its video is counted
+    opening: false,   // a project was opened, and its videos are not counted yet
     selected: null,   // id of a clip
     trimming: null,   // { id, edge } while an end of a clip is moved
     moving: false,    // while a clip is dragged to another place
     cut: null,        // CutPlayer, made for the first file that needs it
     finished: false,  // played to the end, so the next play starts from the beginning
-    failures: 0,      // of the player, for this file
-    round: 0,         // a new number for each try to get a file ready
-    stopping: null,   // promise while a cancelled try ends
+    session: 0,       // a new number when something else is in the timeline
+    nextKey: 1,
+    changes: [],      // of the numbering, for onNumbered
     onNumbered: () => {}, // the frames are not the ones that were saved, see renumber()
-    onChange: () => {}, // the clips, the selection or the state changed
+    onChange: () => {}, // the clips, the files, the selection or a state changed
     onMove: () => {},   // only the playhead moved
 
     // ─── What is there ──────────────────────────────────────────────
-    get ready() { return this.state === 'ready'; },
-    get project() { return this.history?.present ?? null; },
+    /** The project as it is edited, or null until the frames are counted. */
+    get project() { return this.main || this.opening ? null : this.history?.present ?? null; },
+    /** A project that was opened, until its videos are counted. */
+    get saved() { return this.opening ? this.history.present : null; },
+    get used() { return this.history ? VideoForgeProject.usedMedia(this.history.present).map(({ id }) => this.fileOf(id)) : []; },
+    /** The file that decides what the timeline can do. */
+    get deciding() {
+        if (this.main) return this.main;
+        const { used } = this;
+        return ['missing', 'error', 'cancelled', 'running', 'waiting'].map(state => used.find(file => file.state === state)).find(Boolean) || null;
+    },
+    get state() { return this.deciding?.state || (this.history ? 'ready' : 'none'); },
+    get progress() { return this.deciding?.progress ?? null; },
+    get error() { return this.deciding?.error ?? null; },
+    /** The file that is alone, or the one of the first clip. */
+    get current() { return this.main || this.used[0] || null; },
+    get ready() { return this.state === 'ready' && Boolean(this.project); },
     get clips() { return this.project ? VideoForgeProject.mainLayer(this.project).items : []; },
     get frames() { return this.project ? VideoForgeProject.totalFrames(this.project) : 0; },
     /** Everything was deleted. Undo still works. */
     get empty() { return Boolean(this.project) && this.clips.length === 0; },
     get edited() { return Boolean(this.project) && !this.empty && !VideoForgeProject.isUnedited(this.project); },
-    /** Clips after the end of the video, see renumber(). */
-    get outside() { return this.project ? VideoForgeProject.outsideOf(this.project) : []; },
-    get canUndo() { return Boolean(this.history?.past.length); },
-    get canRedo() { return Boolean(this.history?.future.length); },
+    get joined() { return Boolean(this.project) && VideoForgeProject.isJoin(this.project); },
+    /** Nothing was ever changed, apart from another whole video in the timeline. */
+    get untouched() {
+        const { history } = this;
+        return !history || [...history.past, history.present, ...history.future].every(VideoForgeProject.isUntouched);
+    },
+    get canUndo() { return !this.main && Boolean(this.history?.past.length); },
+    get canRedo() { return !this.main && Boolean(this.history?.future.length); },
     get position() { return this.cut?.position ?? 0; },
 
-    seconds(frames) { return VideoForgeProject.toMicroseconds(frames, this.video.fps) / 1e6; },
-    toFrame(seconds) { return VideoForgeProject.toFrame(seconds * 1e6, this.video.fps); },
+    fileOf(mediaId) { return this.files.find(file => file.mediaId === mediaId); },
+    fps() {
+        const [num, den = 1] = this.history.present.output.fps.split('/').map(Number);
+        return num / den;
+    },
+    seconds(frames) { return VideoForgeProject.toMicroseconds(frames, this.history.present.output.fps) / 1e6; },
 
-    /** How much of the file an export keeps, from 0 to 1. */
-    get kept() { return this.project ? this.frames / this.video.frames : 1; },
-
-    // ─── Get a file ready ───────────────────────────────────────────
-    /** saved: a project with this video */
-    open(id, name, info, saved = null) {
-        this.close();
-        Object.assign(this, { id, name, saved, stopping: null });
-        if (info.video) this.prepare();
-        else this.setState('sound');
+    // ─── Files ──────────────────────────────────────────────────────
+    /** imported: { id, originalName, size, ext }. more: what is known from a project. */
+    makeFile(imported, info, more = {}) {
+        return {
+            key: `f${this.nextKey++}`, id: imported?.id ?? null, mediaId: null, name: imported?.originalName, size: imported?.size, ext: imported?.ext, info,
+            state: info && !info.video ? 'sound' : 'waiting', progress: null, error: null, found: null, wave: null, round: 0, failures: 0, stopping: null, ...more,
+        };
     },
 
-    /** Show a project whose video is not there. Nothing can be changed until it is found. */
-    openMissing(name, project) {
+    /** The first file. It can be played and exported at once. */
+    start(file) {
         this.close();
-        const { frames, fps, numbering, width, height, hasSound } = project.media[0];
-        Object.assign(this, { name, video: { frames, fps, numbering, width, height, hasSound, damaged: [] }, history: VideoForgeProject.createHistory(project) });
-        this.setState('missing');
+        this.files = [file];
+        this.show(file);
+    },
+
+    /** Another file takes the place in the timeline. When its frames are counted, that is one step. */
+    replace(file) {
+        this.leavePlayer();
+        this.files.push(file);
+        this.show(file);
+    },
+
+    show(file) {
+        this.main = file;
+        file.shown = true;
+        this.selected = null;
+        this.session++;
+        this.onChange();
+        this.prepare(file);
+    },
+
+    /** Only into Media. */
+    addFile(file) {
+        this.files.push(file);
+        this.onChange();
+        this.prepare(file);
+    },
+
+    /** Show a project. files: one for each of its media, some of them missing. */
+    openProject(project, files) {
+        this.close();
+        Object.assign(this, { files, history: VideoForgeProject.createHistory(project), opening: true });
+        this.session++;
+        this.endOpening();
+        this.onChange();
+        for (const file of [...this.used, ...files.filter(other => !this.used.includes(other))]) this.prepare(file);
+    },
+
+    /** Everything in the timeline is counted, or something is missing: show the clips. */
+    endOpening() {
+        if (this.opening && ['ready', 'missing'].includes(this.state)) this.opening = false;
     },
 
     close() {
-        if (['waiting', 'running'].includes(this.state)) this.cancel().catch(() => {});
+        for (const file of this.files) if (['waiting', 'running'].includes(file.state)) this.cancel(file).catch(() => {});
         this.leavePlayer();
-        Object.assign(this, { id: null, name: '', video: null, history: null, initial: null, saved: null, selected: null, trimming: null, moving: false, finished: false, failures: 0 });
-        this.setState('none');
+        Object.assign(this, { files: [], main: null, history: null, opening: false, selected: null, trimming: null, moving: false, finished: false, changes: [] });
+        this.session++;
+        this.onChange();
     },
 
-    setState(state, { progress = null, error = null } = {}) {
-        Object.assign(this, { state, progress, error });
+    setState(file, state, { progress = null, error = null } = {}) {
+        Object.assign(file, { state, progress, error });
         this.onChange();
     },
 
     /** Count the frames, and make a small copy if the player needs one. Playing and exporting go on. */
-    async prepare(forceCopy = false) {
-        const { id } = this;
-        const round = ++this.round;
-        const given = () => this.id !== id || this.round !== round; // another file, or cancelled
-        this.setState('waiting');
+    async prepare(file, forceCopy = false) {
+        if (!file.id || file.state === 'sound') {
+            if (file.state === 'sound') this.adopt();
+            return;
+        }
+        const round = ++file.round;
+        const given = () => !this.files.includes(file) || file.round !== round; // closed, or cancelled
+        this.setState(file, 'waiting');
         try {
-            await this.stopping?.catch(() => {}); // the last try has to be over first
+            await file.stopping?.catch(() => {}); // the last try has to be over first
             if (given()) return;
-            let answer = await getJson(`/api/edit/${id}`, { forceCopy });
+            let answer = await getJson(`/api/edit/${file.id}`, { forceCopy });
             while (!given() && ['waiting', 'running'].includes(answer.state)) {
-                this.setState(answer.state, answer);
+                if (file.state !== answer.state || file.progress !== answer.progress) this.setState(file, answer.state, answer);
                 await new Promise(resolve => setTimeout(resolve, 300));
-                answer = await getJson(`/api/edit/${id}`);
+                answer = await getJson(`/api/edit/${file.id}`);
             }
             if (given()) return;
-            if (answer.state === 'ready') this.begin(answer);
-            else this.setState(answer.state === 'cancelled' ? 'cancelled' : 'error', answer);
+            if (answer.state === 'ready') this.counted(file, answer);
+            else this.setState(file, answer.state === 'cancelled' ? 'cancelled' : 'error', answer);
         } catch (err) {
-            if (!given()) this.setState('error', { error: err.message });
+            if (!given()) this.setState(file, 'error', { error: err.message });
         }
     },
 
     /** Shows it at once. The program behind it needs a moment to stop. */
-    async cancel() {
-        this.round++;
-        const { id } = this;
-        this.setState('cancelled');
-        this.stopping = getJson(`/api/edit/${id}/cancel`, {});
-        await this.stopping;
+    async cancel(file = this.deciding) {
+        file.round++;
+        this.setState(file, 'cancelled');
+        file.stopping = getJson(`/api/edit/${file.id}/cancel`, {});
+        await file.stopping;
     },
 
-    begin(found) {
-        const same = this.video && ['frames', 'fps', 'numbering'].every(key => this.video[key] === found[key]);
-        this.video = found;
-        let change = null;
-        if (!same) {
-            const { frames, numbering, fps, width, height, hasSound } = found;
-            const before = this.saved || (this.project !== this.initial && this.project); // never lose an edit
-            this.initial = VideoForgeProject.create({ name: this.name, path: '', frames, numbering, fps, width, height, hasSound });
-            const fitted = before ? VideoForgeProject.renumber(before, found) : { project: this.initial, change: null };
-            this.history = VideoForgeProject.createHistory(fitted.project);
-            this.saved = null;
-            change = fitted.change;
+    mediaFrom({ name, state, info, found }) {
+        if (state === 'sound') return { kind: 'sound', name, path: '', duration: Math.round((Number(info.duration) || 0) * 1e6), hasSound: true };
+        const { frames, numbering, fps, width, height, hasSound, displayWidth, displayHeight, sampleRate, channels, layout, hdr } = found;
+        return { kind: 'video', name, path: '', frames, numbering, fps, width, height, hasSound, displayWidth, displayHeight, sampleRate, channels, layout, hdr };
+    },
+
+    /** The frames of a file are known now. */
+    counted(file, found) {
+        const again = file.found !== null;
+        Object.assign(file, { found, state: 'ready', progress: null, error: null });
+        if (file.mediaId && this.history) this.renumber(file, found);
+        else if (!this.history && file.shown) this.begin(file);
+        else if (this.main === file) {
+            const added = VideoForgeProject.addMedia(this.history, this.mediaFrom(file));
+            file.mediaId = added.id;
+            this.history = VideoForgeProject.commit(added.history, VideoForgeProject.showOnly(added.history.present, added.id).project);
         }
-        this.setState('ready');
-        if (player.edited) this.openPlayer(this.position);
-        else if (player.playing()) video.addEventListener('pause', () => this.takeOver(), { once: true });
+        if (this.main === file) this.main = null;
+        this.adopt();
+        this.endOpening();
+        this.onChange();
+        if (!this.ready) return;
+        if (player.edited) {
+            if (again || this.used.includes(file)) this.openPlayer(this.position);
+        } else if (player.playing()) video.addEventListener('pause', () => this.takeOver(), { once: true });
         else this.takeOver();
-        this.onNumbered(change);
+        if (this.changes.length) this.onNumbered(this.changes.splice(0));
+    },
+
+    /** The first project, with one whole video. */
+    begin(file) {
+        file.mediaId = 'm1';
+        this.history = VideoForgeProject.createHistory(VideoForgeProject.create(this.mediaFrom(file)));
+    },
+
+    /** Files that are ready belong to the project, also when nothing uses them. */
+    adopt() {
+        if (!this.history) return;
+        for (const file of this.files) {
+            if (file.mediaId || !['ready', 'sound'].includes(file.state) || file === this.main) continue;
+            const { history, id } = VideoForgeProject.addMedia(this.history, this.mediaFrom(file));
+            this.history = history;
+            file.mediaId = id;
+        }
+    },
+
+    renumber(file, found) {
+        const { change } = VideoForgeProject.renumber(this.history.present, file.mediaId, found);
+        if (change && this.used.includes(file)) this.changes.push(change);
+        const fit = project => (project.media.some(({ id }) => id === file.mediaId) ? VideoForgeProject.renumber(project, file.mediaId, found).project : project);
+        this.history = VideoForgeProject.everywhere(this.history, fit);
+    },
+
+    /** The user found a missing video. It is counted again. */
+    located(file, imported, info) {
+        Object.assign(file, { id: imported.id, name: imported.originalName, size: imported.size, ext: imported.ext, info, reason: null });
+        const rename = project => ({ ...project, media: project.media.map(media => (media.id === file.mediaId ? { ...media, name: file.name } : media)) });
+        this.history = VideoForgeProject.everywhere(this.history, rename);
+        this.prepare(file);
+    },
+
+    /** Take a file out of Media, with all its clips. That is one step. The file on the disk stays. */
+    removeFile(file) {
+        this.pause();
+        if (!this.history || this.main === file) {
+            const others = this.files.filter(other => other !== file && !other.removed);
+            if (['waiting', 'running'].includes(file.state)) this.cancel(file).catch(() => {});
+            const next = others.find(({ state }) => state !== 'sound') || others[0];
+            if (this.main !== file || !next || this.history) {
+                this.files = others;
+                if (this.main !== file) return this.onChange();
+                this.main = null;
+                this.session++;
+                if (!this.history) return this.close();
+                this.onChange();
+                return this.takeOver();
+            }
+            this.leavePlayer();
+            this.files = others;
+            this.show(next);
+            return;
+        }
+        if (!file.mediaId) { // not counted yet, or it cannot be
+            if (['waiting', 'running'].includes(file.state)) this.cancel(file).catch(() => {});
+            this.files = this.files.filter(other => other !== file);
+            return this.onChange();
+        }
+        this.change(VideoForgeProject.commit(this.history, VideoForgeProject.removeMedia(this.history.present, file.mediaId)));
+        this.endOpening();
+        if (this.ready && !this.empty) this.takeOver();
+    },
+
+    /** Files that Media shows. One that was taken out comes back with undo. */
+    get listed() {
+        const known = this.history && !this.main ? new Set(this.history.present.media.map(({ id }) => id)) : null;
+        return this.files.filter(({ mediaId }) => !known || !mediaId || known.has(mediaId));
     },
 
     // ─── Playback ───────────────────────────────────────────────────
     /** Go on in the player that knows the frame numbers, at the same place. */
     takeOver() {
         if (!this.ready || player.edited) return;
-        const position = Math.floor(player.time() * this.fps() + 0.01);
+        const position = VideoForgeProject.isUntouched(this.project) ? Math.floor(player.time() * this.fps() + 0.01) : 0;
         const wasPlaying = player.playing();
         video.pause();
         this.cut ??= new CutPlayer($('cutView'), {
             onFrame: () => { this.finished = false; this.onMove(); },
             onPlaying: playing => player.showPlaying(playing),
             onEnd: () => { this.finished = true; this.onMove(); },
-            onProblem: () => this.playerFailed(),
+            onProblem: source => this.playerFailed(source),
         });
         player.edited = this;
         this.openPlayer(position).then(() => {
@@ -148,14 +284,21 @@ const editor = {
         });
     },
 
-    fps() {
-        const [num, den = 1] = this.video.fps.split('/').map(Number);
-        return num / den;
+    /** What the player needs to know about a file. In a join, every picture has its place in the result. */
+    sourceOf(mediaId) {
+        const { project } = this;
+        const { id, found } = this.fileOf(mediaId);
+        const [num, den = 1] = found.fps.split('/').map(Number);
+        return {
+            key: mediaId, num, den, frames: found.frames, url: `/api/edit/${id}/video?${found.direct ? 'original' : 'copy'}`,
+            fit: this.joined ? VideoForgeProject.fitInto(project.output, project.media.find(media => media.id === mediaId)) : null,
+        };
     },
 
+    setParts() { this.cut.setParts(VideoForgeProject.placedParts(this.project).map(part => ({ ...part, source: this.sourceOf(part.mediaId) }))); },
+
     openPlayer(position) {
-        this.cut.open(`/api/edit/${this.id}/video?${this.video.direct ? 'original' : 'copy'}`, this.video.fps);
-        this.cut.setParts(VideoForgeProject.keptParts(this.project), this.video.frames);
+        this.setParts();
         return Promise.resolve(this.cut.show(position)).then(() => this.onMove());
     },
 
@@ -167,10 +310,11 @@ const editor = {
     },
 
     /** The original could not be shown right, or the copy is gone. */
-    playerFailed() {
-        if (!this.id || !this.ready) return;
-        if (++this.failures > 2) this.setState('error', { error: 'The player could not show this video.' });
-        else this.prepare(true);
+    playerFailed(source) {
+        const file = source && this.fileOf(source.key);
+        if (!file || !this.ready) return;
+        if (++file.failures > 2) this.setState(file, 'error', { error: 'The player could not show this video.' });
+        else this.prepare(file, true);
     },
 
     get playing() { return Boolean(this.cut?.playing); },
@@ -200,25 +344,31 @@ const editor = {
         this.seek(this.position + frames);
     },
 
-    /** Where the shown picture is in the file, in seconds. The middle of the frame. */
-    sourceTime() { return (this.cut.sourceFrame() + 0.5) / this.fps(); },
+    /** The picture at the playhead: { file, seconds }. The middle of the frame. */
+    shown() {
+        const { source, frame } = this.cut.sourceAt();
+        return { file: this.fileOf(source.key), seconds: (frame + 0.5) * source.den / source.num };
+    },
+    sourceTime() { return this.empty ? 0 : this.shown().seconds; },
 
     // ─── Edits ──────────────────────────────────────────────────────
     /** Take over a new project. position: where the playhead goes, or nothing to leave it. */
     change(history, position = this.position) {
-        const parts = JSON.stringify(VideoForgeProject.keptParts(this.project));
+        const partsOf = project => JSON.stringify([VideoForgeProject.keptParts(project), project.output]);
+        const parts = partsOf(this.project);
         this.history = history;
         if (!VideoForgeProject.find(this.project, this.selected)) this.selected = null;
-        const kept = VideoForgeProject.keptParts(this.project);
-        const { playing } = this;
-        const moved = position !== this.position;
-        if (JSON.stringify(kept) !== parts) {
-            if (playing) this.cut.stop();
-            this.cut.setParts(kept, this.video.frames);
-            this.finished = false;
+        if (this.ready && player.edited) {
+            const { playing } = this;
+            const moved = position !== this.position;
+            if (partsOf(this.project) !== parts) {
+                if (playing) this.cut.stop();
+                this.setParts();
+                this.finished = false;
+            }
+            if (this.frames && (moved || !this.playing)) this.cut.show(position);
+            if (playing && !this.playing && this.frames) this.cut.play();
         }
-        if (this.frames && (moved || !this.playing)) this.cut.show(position);
-        if (playing && !this.playing && this.frames) this.cut.play();
         this.onChange();
     },
 
@@ -239,7 +389,7 @@ const editor = {
             return true;
         }
         if (['waiting', 'running'].includes(this.state)) showToast('The video is still being checked. You can cut it in a moment.');
-        else if (this.state === 'missing') showToast('The video is missing. Locate it first.');
+        else if (this.state === 'missing') showToast('A video is missing. Locate it first.');
         else if (this.state === 'sound') showToast('Sound files cannot be cut yet.');
         return false;
     },
@@ -249,6 +399,29 @@ const editor = {
         this.selected = id;
         this.onChange();
     },
+
+    /** Put a file from Media in the timeline. index: its place, the end if there is none. */
+    add(file, index) {
+        if (file.state === 'sound') return showToast('Sound layers are coming in a later version. This file cannot be added yet.');
+        if (file.state === 'missing') return showToast(`${file.name} is missing. Locate it first.`);
+        if (['error', 'cancelled'].includes(file.state)) return showToast(file.error ? `${file.name} cannot be cut: ${file.error}` : `${file.name} was not checked. Click it and choose Check again.`);
+        if (file.state !== 'ready') return showToast(`${file.name} is still being checked. You can add it in a moment.`);
+        if (this.main && !['waiting', 'running'].includes(this.main.state)) return showToast(`${this.main.name} cannot be joined with other files. Remove it from Media first.`);
+        if (!this.canEdit()) return;
+        const id = `i${this.project.nextId}`;
+        const { frames } = this;
+        const { project, problem } = VideoForgeProject.insert(this.project, file.mediaId, index);
+        const before = VideoForgeProject.frameAt(this.project, this.position);
+        // The playhead stays on its picture
+        const position = before && frames ? VideoForgeProject.placeOfItem(project, before.item.id).placeOf(before.frame) : 0;
+        if (this.apply({ project, problem }, position)) {
+            this.select(id);
+            timeline.grown();
+        }
+    },
+
+    /** The size or the rate of a join. See pickOutput(). */
+    pick(picked) { if (this.canEdit()) this.apply(VideoForgeProject.pickOutput(this.project, picked)); },
 
     split() {
         if (!this.canEdit()) return;
@@ -261,11 +434,9 @@ const editor = {
     remove() {
         if (!this.canEdit()) return;
         if (!this.selected) return showToast(this.empty ? 'There is nothing to delete.' : 'Click a clip first, then delete it.');
-        const { item } = VideoForgeProject.find(this.project, this.selected);
-        const start = this.startOf(item);
+        const { start, length } = VideoForgeProject.placeOfItem(this.project, this.selected);
         const at = this.position;
-        const length = item.outFrame - item.inFrame;
-        this.apply(VideoForgeProject.remove(this.project, item.id), at < start ? at : Math.max(start, at - length));
+        this.apply(VideoForgeProject.remove(this.project, this.selected), at < start ? at : Math.max(start, at - length));
     },
 
     /** Put a clip at another place. The playhead stays on the picture that it shows. */
@@ -273,10 +444,7 @@ const editor = {
         if (!this.canEdit()) return;
         const { project, problem } = VideoForgeProject.move(this.project, id, index);
         const shown = VideoForgeProject.frameAt(this.project, this.position);
-        const { item } = VideoForgeProject.find(project, shown.item.id);
-        const before = VideoForgeProject.mainLayer(project).items;
-        const start = before.slice(0, before.indexOf(item)).reduce((sum, { inFrame, outFrame }) => sum + outFrame - inFrame, 0);
-        this.apply({ project, problem }, start + shown.frame - item.inFrame);
+        this.apply({ project, problem }, VideoForgeProject.placeOfItem(project, shown.item.id).placeOf(shown.frame));
     },
 
     /** One place to the left (-1) or right (1), for the keyboard. */
@@ -290,13 +458,13 @@ const editor = {
         timeline.moved(this.selected);
     },
 
-    undo() { if (this.canEdit() && this.canUndo) this.change(VideoForgeProject.undo(this.history)); },
-    redo() { if (this.canEdit() && this.canRedo) this.change(VideoForgeProject.redo(this.history)); },
-
-    /** First frame of a clip on the timeline. */
-    startOf(item) {
-        const { clips } = this;
-        return clips.slice(0, clips.indexOf(item)).reduce((sum, { inFrame, outFrame }) => sum + outFrame - inFrame, 0);
+    undo() { if (this.canStep() && this.canUndo) this.stepTo(VideoForgeProject.undo(this.history)); },
+    redo() { if (this.canStep() && this.canRedo) this.stepTo(VideoForgeProject.redo(this.history)); },
+    /** Also possible when the last clip of a missing video was just taken out. */
+    canStep() { return (this.state === 'missing' && !this.trimming && !this.moving) || this.canEdit(); },
+    stepTo(history) {
+        this.change(history);
+        if (this.ready) this.takeOver();
     },
 
     // ─── Trim: a whole drag is one step ─────────────────────────────
@@ -313,7 +481,7 @@ const editor = {
         const { project } = VideoForgeProject.trim(this.project, id, edge, frame);
         this.history = VideoForgeProject.drag(this.history, project);
         const { item } = VideoForgeProject.find(project, id);
-        this.cut.look(edge === 'in' ? item.inFrame : item.outFrame - 1);
+        this.cut.look(this.sourceOf(item.mediaId), edge === 'in' ? item.inFrame : item.outFrame - 1);
         this.onChange();
     },
 
@@ -323,11 +491,10 @@ const editor = {
         const { position } = this;
         this.trimming = null;
         this.history = keep ? VideoForgeProject.commit(this.history) : VideoForgeProject.cancelDrag(this.history);
-        const { item } = VideoForgeProject.find(this.project, id);
-        this.cut.setParts(VideoForgeProject.keptParts(this.project), this.video.frames);
+        this.setParts();
         this.finished = false;
-        const start = this.startOf(item);
-        this.cut.show(!keep ? position : edge === 'in' ? start : start + item.outFrame - item.inFrame - 1);
+        const { start, length } = VideoForgeProject.placeOfItem(this.project, id);
+        this.cut.show(!keep ? position : edge === 'in' ? start : start + Math.max(1, length) - 1);
         this.onChange();
     },
 };

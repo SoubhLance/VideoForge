@@ -37,6 +37,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 
 - **Format Conversion** — MP4, AVI, MKV, MOV, WebM, FLV, 3GP, MPEG, GIF, and audio extraction (MP3, WAV, AAC, FLAC), including legacy DAT (VCD) and VOB (DVD) sources
 - **Cut Before Exporting** — Trim, split, delete and rearrange parts on the timeline, with undo. The export has exactly the frames that the preview shows, and the original file is never changed
+- **Join Videos** — Files wait in Media and go to the timeline with **+** or by dragging. They can have another size, shape, frame rate and sound: the first clip decides, the others fit inside without stretching, and you can choose a larger size or another rate
 - **AI Upscaling** — Neural super-resolution via Real-ESRGAN (2×, 4×, with three models)
 - **Enhancement Filters** — FFmpeg-powered noise reduction (`hqdn3d`) and edge sharpening (`unsharp`)
 - **Deinterlacing** — YADIF filter for fixing interlacing artifacts on old DAT/VOB/VHS-sourced video
@@ -302,7 +303,7 @@ The server only accepts connections from this computer. In the desktop app, ever
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl + O` | Import media file |
+| `Ctrl + O` | Import one or more files |
 | `Ctrl + E` | Start export/conversion |
 | `Ctrl + N` | New project, or clear the workspace in a browser |
 | `Ctrl + Shift + O` | Open a project (desktop app) |
@@ -313,6 +314,7 @@ The server only accepts connections from this computer. In the desktop app, ever
 | `S` | Split at the playhead |
 | `Delete` | Delete the selected clip and close the gap |
 | `Ctrl + Left`, `Ctrl + Right` | Move the selected clip |
+| `Delete` in Media | Remove the file from the project. It stays on your disk |
 | `Ctrl + Z` | Undo |
 | `Ctrl + Y`, `Ctrl + Shift + Z` | Redo |
 | `Left`, `Right` on a trim handle | Trim one frame, with `Shift` 10 frames |

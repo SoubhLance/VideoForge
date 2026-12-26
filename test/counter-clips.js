@@ -68,9 +68,12 @@ async function makeRestartingDisc(file, middle, last, rate, args) {
     return file;
 }
 
-/** The numbers of all frames in a file, in order. fps: what is shown at a steady rate, as in the player. */
-function readFrames(file, fps) {
-    const { stdout } = spawnSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:V:0', '-fps_mode', 'passthrough', '-vf', `${fps ? `fps=${fps}:start_time=0,` : ''}scale=${W}:${H}:flags=area,format=gray`, '-f', 'rawvideo', '-'], { maxBuffer: 2 ** 31 });
+/**
+ * The numbers of all frames in a file, in order. fps: what is shown at a steady rate, as in the player.
+ * crop: the part of the picture that has them, "width:height:x:y".
+ */
+function readFrames(file, fps, crop) {
+    const { stdout } = spawnSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:V:0', '-fps_mode', 'passthrough', '-vf', `${fps ? `fps=${fps}:start_time=0,` : ''}${crop ? `crop=${crop},` : ''}scale=${W}:${H}:flags=area,format=gray`, '-f', 'rawvideo', '-'], { maxBuffer: 2 ** 31 });
     return Array.from({ length: stdout.length / (W * H) }, (_, i) => read(stdout, i * W * H));
 }
 

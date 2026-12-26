@@ -3,6 +3,8 @@
  * It shows what is in editor.js and calls it for every change. A file that is not ready for
  * editing is one plain clip, which can be played and searched, but not changed.
  *
+ * A clip has a file of its own, so its pictures, wave and damage come from there.
+ *
  * All places are in seconds, and "scale" is pixels for one second. Only what is in view is made.
  */
 const MOVE_DISTANCE = 6; // pixels until a press on a clip is a drag. A hand that shakes stays below.
@@ -19,9 +21,8 @@ const timeline = {
     planned: false,
     room: 0,        // width of everything in pixels, or 0 if it fits
     clips: new Map(), // id → { node, pictures, damage }
-    wave: null,       // loudness of the original, 100 values for each second
     damage: [],       // [{ from, to }] reported by an export, for a file that is not ready
-    shownFor: null,   // id of the file the panel was set up for
+    shownFor: null,   // editor.session the panel was set up for
 
     // ─── Places ─────────────────────────────────────────────────────
     get total() { return editor.project ? editor.seconds(editor.frames) : player.duration; },
@@ -41,15 +42,19 @@ const timeline = {
     /** [{ id, start, length, from }]: from is where it starts in the file. */
     list() {
         if (!editor.project) return player.duration ? [{ id: 'file', start: 0, length: player.duration, from: 0 }] : [];
-        let frames = 0;
+        const placed = VideoForgeProject.layout(editor.project).clips;
         // The start of a clip follows the pointer while it is moved. The gap closes at the end of the drag.
         let gap = 0;
-        return editor.clips.map((item) => {
+        return editor.clips.map((item, i) => {
             if (this.drag?.trim?.id === item.id && this.drag.trim.edge === 'in') gap = Math.max(0, item.inFrame - this.drag.trim.first);
-            const length = item.outFrame - item.inFrame;
-            const clip = { id: item.id, item, start: editor.seconds(frames + gap), length: editor.seconds(length), from: editor.seconds(item.inFrame) };
-            frames += length;
-            return clip;
+            const { start, length } = placed[i].clip === item ? placed[i] : { start: 0, length: 0 };
+            const media = editor.project.media.find(({ id }) => id === item.mediaId);
+            const [num, den = 1] = media.fps.split('/').map(Number);
+            const rate = num / den; // frames of the file in a second
+            if (gap) gap = (item.id === this.drag.trim.id ? item.inFrame - this.drag.trim.first : 0) / rate || gap;
+            return {
+                id: item.id, item, media, rate, file: editor.fileOf(item.mediaId), start: editor.seconds(start) + gap, length: editor.seconds(length), from: item.inFrame / rate,
+            };
         });
     },
 
@@ -66,7 +71,8 @@ const timeline = {
     /** The playhead stays where it is on the screen, or comes to the middle. */
     zoom(factor) {
         const view = $('tlView');
-        const least = Math.min(this.scale, this.fitScale(Math.max(this.total, editor.video ? editor.seconds(editor.video.frames) : 0)));
+        const longest = Math.max(0, ...this.list().map(({ media }) => (media ? media.duration / 1e6 : 0))); // room to pull a clip out again
+        const least = Math.min(this.scale, this.fitScale(Math.max(this.total, longest)));
         const next = Math.max(least, Math.min(this.fps * 24, this.scale * factor)); // at most 24 pixels for one frame
         let at = this.time * this.scale - view.scrollLeft;
         if (at < 0 || at > this.width) at = this.width / 2;
@@ -75,6 +81,12 @@ const timeline = {
         this.render(); // makes room first
         view.scrollLeft = this.time * next - at;
         this.render();
+    },
+
+    /** A clip was added. The view that showed everything still does. */
+    grown() {
+        if (this.fitted) this.fitFor = this.total;
+        this.plan();
     },
 
     /** Bring the playhead into view. While playing, a page at a time. */
@@ -98,17 +110,13 @@ const timeline = {
     },
 
     changed() {
-        const file = player.id;
-        if (this.shownFor !== file) {
-            this.shownFor = file;
-            this.wave = null;
+        if (this.shownFor !== editor.session) {
+            this.shownFor = editor.session;
             this.damage = [];
             this.fitted = true;
             pictures.clear();
-            waveLoad.abort();
         }
-        if (editor.ready && !this.waveAsked) this.loadWave();
-        if (!editor.project) this.waveAsked = false;
+        if (editor.ready) this.loadWaves();
         this.showTools();
         this.plan();
     },
@@ -131,7 +139,7 @@ const timeline = {
             cancelled: 'Your cuts can only be shown after the video is checked. Press Try again.',
             error: `Your cuts cannot be shown: ${error}`,
         }[state]) || {
-            missing: 'The video is missing. Your cuts are safe, but nothing can be exported.',
+            missing: 'A video is missing. Your cuts are safe, but nothing can be exported.',
             waiting: 'Waiting to check the video for cutting. You can play and export it now.',
             running: 'Checking the video for cutting. You can play and export it now.',
             cancelled: 'Cutting is off for this video. You can still play and export it.',
@@ -154,7 +162,7 @@ const timeline = {
 
     render() {
         const { total } = this;
-        if (!editor.canUndo && !editor.canRedo && !editor.trimming) this.fitFor = total;
+        if (!editor.trimming && ((!editor.canUndo && !editor.canRedo) || VideoForgeProject.isUntouched(editor.project))) this.fitFor = total;
         if (this.fitted) this.scale = this.fitScale(this.fitFor);
         const content = Math.ceil(total * this.scale);
         const room = content > this.width ? content + 40 : 0;
@@ -202,16 +210,17 @@ const timeline = {
             const length = formatClock(clip.length);
             if (editor.project) {
                 node.setAttribute('aria-pressed', isSelected);
-                node.setAttribute('aria-label', `Clip ${i + 1} of ${list.length}, ${length}`);
+                node.setAttribute('aria-label', `Clip ${i + 1} of ${list.length}, ${clip.media.name}, ${length}`);
             }
-            const outside = Boolean(clip.item && clip.item.outFrame > editor.video.frames);
-            const missing = editor.state === 'missing';
+            const outside = Boolean(clip.item && clip.item.outFrame > clip.media.frames);
+            const missing = clip.file?.state === 'missing';
             node.classList.toggle('broken', missing || outside);
             const note = missing ? 'Missing: ' : outside ? 'After the end: ' : '';
             if (note) node.setAttribute('aria-label', `${note}clip ${i + 1} of ${list.length}, ${length}`);
-            entry.name.textContent = note + editor.name;
+            const { name } = clip.media || editor.current;
+            entry.name.textContent = note + name;
             entry.length.textContent = length;
-            node.title = editor.project && list.length > 1 ? 'Drag to move. Ctrl+Left and Ctrl+Right also move the selected clip.' : '';
+            node.title = editor.project && list.length > 1 ? `${name}. Drag to move. Ctrl+Left and Ctrl+Right also move the selected clip.` : '';
             // The name stays in view when the start of the clip is not
             const hidden = Math.max(0, $('tlView').scrollLeft - TIMELINE_SIDE - left);
             entry.label.style.transform = `translateX(${Math.max(0, Math.min(hidden, width - 200))}px)`;
@@ -248,8 +257,8 @@ const timeline = {
     },
 
     /** Damaged parts keep their place in the file, whatever is cut. */
-    renderDamage(entry, { from, length }) {
-        const damaged = (editor.video?.damaged || this.damage).filter(part => part.to >= from && part.from < from + length);
+    renderDamage(entry, { from, length, file }) {
+        const damaged = (file?.found?.damaged || (editor.project ? [] : this.damage)).filter(part => part.to >= from && part.from < from + length);
         entry.damage.replaceChildren(...damaged.map((part) => {
             const start = Math.max(part.from, from);
             const end = Math.min(part.to, from + length);
@@ -262,22 +271,23 @@ const timeline = {
 
     /** Small pictures for the part of a clip that is in view. Returns what still has to be loaded. */
     placePictures(entry, clip, left, width, [viewStart, viewEnd]) {
-        const size = 50 * pictures.shape();
+        const size = 50 * pictures.shape(clip.media);
         const tiles = [];
-        if (editor.state === 'missing') return [];
+        if (clip.media && !clip.file?.found) return []; // missing, or not counted yet
         if (!editor.project) {
             for (let i = 0; i < 12; i++) tiles.push({ url: `/api/frame/${player.id}/${i}`, x: i * width / 12, width: width / 12 });
         } else {
-            const onePicture = size / this.scale * this.fps; // in frames
+            const { rate } = clip;
+            const onePicture = size / this.scale * rate; // in frames
             const step = pictures.step(onePicture);
-            const tile = step / this.fps * this.scale;
+            const tile = step / rate * this.scale;
             const { inFrame, outFrame } = clip.item;
-            const x = (frame) => (frame - inFrame) / this.fps * this.scale;
-            const first = Math.floor((inFrame + Math.max(0, (viewStart - left) / this.scale * this.fps)) / step) * step;
-            for (let frame = first; frame < Math.min(outFrame, editor.video.frames) && left + x(frame) < viewEnd; frame += step) {
+            const x = (frame) => (frame - inFrame) / rate * this.scale;
+            const first = Math.floor((inFrame + Math.max(0, (viewStart - left) / this.scale * rate)) / step) * step;
+            for (let frame = first; frame < Math.min(outFrame, clip.media.frames) && left + x(frame) < viewEnd; frame += step) {
                 const start = Math.max(frame, inFrame); // never a picture from in front of the clip
-                const nearest = step / this.fps > 8 ? '?nearest=1' : '';
-                tiles.push({ url: `/api/edit/${editor.id}/picture/${start}${nearest}`, x: x(start), width: tile - x(start) + x(frame) });
+                const nearest = step / rate > 8 ? '?nearest=1' : '';
+                tiles.push({ url: `/api/edit/${clip.file.id}/picture/${start}${nearest}`, x: x(start), width: tile - x(start) + x(frame) });
             }
         }
         const missing = [];
@@ -315,9 +325,9 @@ const timeline = {
             const x = clip.start * this.scale + (edge === 'in' ? -outside : width - 12 + outside);
             handle.style.transform = `translateX(${Math.max(0, x)}px)`;
             const frame = edge === 'in' ? clip.item.inFrame : clip.item.outFrame;
-            handle.setAttribute('aria-valuemax', editor.video.frames);
+            handle.setAttribute('aria-valuemax', clip.media.frames);
             handle.setAttribute('aria-valuenow', frame);
-            handle.setAttribute('aria-valuetext', `${formatClock(editor.seconds(frame))} in the file, frame ${edge === 'in' ? frame + 1 : frame}. The clip is ${formatClock(clip.length)} long.`);
+            handle.setAttribute('aria-valuetext', `${formatClock(frame / clip.rate)} in the file, frame ${edge === 'in' ? frame + 1 : frame}. The clip is ${formatClock(clip.length)} long.`);
         }
     },
 
@@ -344,41 +354,42 @@ const timeline = {
         const canvas = $('wave');
         const width = $('tlView').clientWidth;
         const density = window.devicePixelRatio || 1;
-        canvas.hidden = !this.wave;
-        if (!this.wave) return;
+        const waves = list.filter(({ file }) => file?.wave);
+        canvas.hidden = !waves.length;
+        if (!waves.length) return;
         if (canvas.width !== Math.round(width * density)) Object.assign(canvas, { width: Math.round(width * density), height: Math.round(22 * density) });
         const view = $('tlView').scrollLeft - TIMELINE_SIDE;
         const pen = canvas.getContext('2d');
         pen.setTransform(density, 0, 0, density, 0, 0);
         pen.clearRect(0, 0, width, 22);
         pen.fillStyle = '#8fc3cf';
-        for (const clip of list) {
+        for (const clip of waves) {
+            const { wave } = clip.file;
             const left = clip.start * this.scale - view;
             const right = left + clip.length * this.scale - 2;
             const valueAt = x => (clip.from + (x - left) / this.scale) * 100;
             // One line for every 2 pixels, always at the same places, so nothing flickers while it scrolls
             for (let x = Math.max(0, left + (left < 0 ? Math.ceil(-left / 2) * 2 : 0)); x < Math.min(width, right); x += 2) {
                 let loudest = 0;
-                for (let i = Math.max(0, Math.floor(valueAt(x))), end = Math.max(i + 1, valueAt(x + 2)); i < end; i++) loudest = Math.max(loudest, this.wave[i] || 0);
+                for (let i = Math.max(0, Math.floor(valueAt(x))), end = Math.max(i + 1, valueAt(x + 2)); i < end; i++) loudest = Math.max(loudest, wave[i] || 0);
                 const height = Math.max(1, Math.sqrt(loudest / 255) * 20);
                 pen.fillRect(x, 11 - height / 2, 1, height);
             }
         }
     },
 
-    async loadWave() {
-        this.waveAsked = true;
-        if (!editor.video.hasSound) return;
-        const { id } = editor;
-        waveLoad = new AbortController();
-        const { signal } = waveLoad;
+    /** The loudness of the files that are used, 100 values for each second. One after the other. */
+    async loadWaves() {
+        if (this.loadingWave) return;
+        const file = editor.used.find(({ found, waveAsked }) => found?.hasSound && !waveAsked);
+        if (!file) return;
+        this.loadingWave = file.waveAsked = true;
         try {
-            const res = await request(`/api/edit/${id}/wave`, null, signal);
-            const wave = new Uint8Array(await res.arrayBuffer());
-            if (signal.aborted || editor.id !== id) return;
-            this.wave = wave;
+            file.wave = new Uint8Array(await (await request(`/api/edit/${file.id}/wave`)).arrayBuffer());
             this.plan();
         } catch (err) { /* only decoration */ }
+        this.loadingWave = false;
+        if (editor.ready) this.loadWaves();
     },
 
     // ─── Dragging ───────────────────────────────────────────────────
@@ -441,6 +452,18 @@ const timeline = {
      *  Not after a click on a clip put it there: the next drag from the same place is for the clip. */
     isAtPlayhead(clientX) { return this.clickedAt === null && Math.abs(this.timeAtFree(clientX) * this.scale - $('tlView').getBoundingClientRect().left - TIMELINE_SIDE - this.time * this.scale) <= 5; },
 
+    /** The border between two clips that is nearest to the pointer: 0 is in front of the first one. */
+    borderAt(clientX) {
+        const time = this.timeAt(clientX);
+        const borders = [...this.list().map(clip => clip.start), this.total];
+        return borders.reduce((best, at, i) => (Math.abs(at - time) < Math.abs(borders[best] - time) ? i : best), 0);
+    },
+
+    showLanding(border) {
+        $('landing').hidden = border === null;
+        if (border !== null) $('landing').style.transform = `translateX(${([...this.list().map(clip => clip.start), this.total][border]) * this.scale}px)`;
+    },
+
     /** Drag a clip to another place, or just click it to put the playhead there. */
     dragClip(e, id) {
         const { x: startX, y: startY } = { x: e.clientX, y: e.clientY };
@@ -468,13 +491,9 @@ const timeline = {
                 if (!ghost && Math.hypot(clientX - startX, clientY - startY) < MOVE_DISTANCE) return;
                 if (!ghost) begin();
                 ghost.style.transform = `translateX(${(list[index].start + this.timeAtFree(clientX) - from) * this.scale}px)`;
-                // It lands at the border between two clips that is nearest to the pointer
-                const time = this.timeAt(clientX);
-                const borders = [...list.map(clip => clip.start), this.total];
-                const border = borders.reduce((best, at, i) => (Math.abs(at - time) < Math.abs(borders[best] - time) ? i : best), 0);
+                const border = this.borderAt(clientX);
                 place = border > index ? border - 1 : border;
-                $('landing').hidden = place === index;
-                $('landing').style.transform = `translateX(${borders[border] * this.scale}px)`;
+                this.showLanding(place === index ? null : border);
             },
             end: (keep) => {
                 editor.moving = false;
@@ -508,11 +527,12 @@ const timeline = {
         const id = editor.selected;
         if (!editor.startTrim(id, edge)) return;
         const { item } = VideoForgeProject.find(editor.project, id);
+        const { rate } = this.list().find(clip => clip.id === id);
         const first = edge === 'in' ? item.inFrame : item.outFrame;
         const from = this.timeAtFree(e.clientX);
         this.startDrag(e, {
             trim: { id, edge, first },
-            move: clientX => editor.moveTrim(first + Math.round((this.timeAtFree(clientX) - from) * this.fps)),
+            move: clientX => editor.moveTrim(first + Math.round((this.timeAtFree(clientX) - from) * rate)),
             end: keep => editor.endTrim(keep),
         });
     },
@@ -520,8 +540,6 @@ const timeline = {
     /** Like timeAt, but also outside of the timeline. */
     timeAtFree(clientX) { return (clientX + $('tlView').scrollLeft) / this.scale; },
 };
-
-let waveLoad = new AbortController();
 
 /** Loads the small pictures one after the other, and only while nothing is being dragged. */
 const pictures = {
@@ -537,8 +555,8 @@ const pictures = {
         this.list = [];
     },
 
-    shape() {
-        const { width, height } = player.info?.video?.square || { width: 16, height: 9 };
+    shape(media) {
+        const { width, height } = media ? { width: media.displayWidth, height: media.displayHeight } : player.info?.video?.square || { width: 16, height: 9 };
         return width / height;
     },
 
@@ -564,13 +582,13 @@ const pictures = {
             if (!player.edited && video.readyState < 2) break;
             const { url, image } = this.list.shift();
             if (!image.isConnected) continue;
-            const { id } = player;
+            const { session } = editor;
             const loaded = await new Promise((resolve) => {
                 image.onload = () => resolve(true);
                 image.onerror = () => resolve(false);
                 image.src = url;
             });
-            if (player.id !== id) continue;
+            if (editor.session !== session) continue;
             (loaded ? this.loaded : this.failed).add(url);
             if (!loaded) image.removeAttribute('src');
         }
@@ -635,7 +653,7 @@ document.addEventListener('keydown', (e) => {
 for (const [id, action] of Object.entries({
     undoBtn: () => editor.undo(), redoBtn: () => editor.redo(), splitBtn: () => editor.split(), deleteBtn: () => editor.remove(),
     zoomOutBtn: () => timeline.zoom(1 / 1.5), zoomInBtn: () => timeline.zoom(1.5), zoomFitBtn: () => timeline.fit(),
-    editCancel: () => editor.cancel().catch(err => showError(err.message)), editRetry: () => editor.prepare(),
+    editCancel: () => editor.cancel().catch(err => showError(err.message)), editRetry: () => editor.prepare(editor.deciding),
 })) $(id).addEventListener('click', action);
 
 editor.onChange = () => {

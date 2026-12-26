@@ -12,7 +12,7 @@ const DEFAULTS = {
     encoder: 'gpu', resolution: 'source', quality: 'medium', sharpen: false,
 };
 
-let file = null;             // the open file: { id, name, size, ext, info }
+let file = null;             // the file of the first clip, see editor.js. Null if there is none, or it is missing
 let options = { ...DEFAULTS };
 let page = 'editor';         // editor, queue, presets, history or settings
 let ai = { checking: true, available: false, models: {} };
@@ -88,47 +88,80 @@ async function sendToServer(chosen) {
     return data;
 }
 
-let importing = 0;
+let importing = 0; // a new number forgets the files that are still opening
+let lastImport = Promise.resolve();
 
 const importFile = (chosen) => openFile(chosen.name, () => sendToServer(chosen));
+const importFiles = (list) => { for (const chosen of list) importFile(chosen); };
 
-/** getFile makes the server ready for the file and returns { id, originalName, size, ext }. */
-async function openFile(title, getFile) {
-    if (!await work.leave()) return;
-    const turn = ++importing; // a newer import wins
-    showPage('editor');
-    clearWorkspace();
-    $('emptyView').hidden = true;
-    showPreviewMessage(`Opening ${title}`);
+/** getFile makes the server ready for the file and returns { id, originalName, size, ext }. One file after the other. */
+function openFile(title, getFile) {
+    const turn = importing;
+    lastImport = lastImport.then(() => (turn === importing ? openNow(title, getFile, turn) : null));
+    return lastImport;
+}
+
+async function openNow(title, getFile, turn) {
+    const isFirst = !editor.files.length;
+    if (isFirst) {
+        showPage('editor');
+        $('emptyView').hidden = true;
+        showPreviewMessage(`Opening ${title}`);
+    }
     try {
         const imported = await getFile();
         const info = await getJson(`/api/probe/${imported.id}`);
         if (turn !== importing) return;
-        showImported(imported, info);
-        if (!window.videoforge) saveToRecent(file);
+        const added = editor.makeFile(imported, info);
+        placeFile(added);
+        if (!window.videoforge) saveToRecent(added);
     } catch (err) {
         if (turn !== importing) return;
-        clearWorkspace();
-        showError(err.message);
+        if (isFirst) clearWorkspace();
+        showError(isFirst ? err.message : `${title}: ${err.message}`);
     }
 }
 
-/** saved: the edit of a project with this file */
-function showImported({ id, originalName, size, ext }, info, saved = null) {
-    file = { id, name: originalName, size, ext, info };
-    player.open(id, info);
-    showFile();
-    editor.open(id, originalName, info, saved);
-    settingsChanged();
+/**
+ * The first video goes to the timeline by itself, and the ones after it wait in Media. But someone who
+ * converts one disc after the other never edits: the next one takes the place of one that is exported.
+ */
+function placeFile(added) {
+    const { current } = editor;
+    if (!current && !editor.history) {
+        editor.start(added);
+        return openInPlayer(added);
+    }
+    const isDone = current && exported.has(current.id) && !work.hasFile() && editor.untouched;
+    const isFirstVideo = editor.main?.state === 'sound';
+    if (added.info.video && (isDone || isFirstVideo)) {
+        editor.replace(added);
+        openInPlayer(added);
+        if (isDone) showToast(`${added.name} is in the timeline now. ${current.name} stays in Media, under View.`, false, 6000);
+        return;
+    }
+    editor.addFile(added);
+    openMedia();
+}
+
+/** Play the original of a file, until its frames are counted. */
+function openInPlayer(shown) {
+    showPage('editor');
+    player.open(shown.id, shown.info);
+    $('outputName').value = shown.name.replace(/\.[^.]+$/, '');
+    projectChanged();
 }
 
 function showFile() {
-    const { info, name, ext, size } = file;
+    const { info, name, ext, size } = file || {};
+    const used = editor.joined ? editor.used.length : 1;
+    $('fileName').hidden = !file || used > 1;
+    $('fileFacts').textContent = '';
+    if (!file) return;
     const kind = { '.dat': 'VCD', '.vob': 'DVD' }[ext] || ext.slice(1).toUpperCase();
     $('fileName').textContent = name;
-    $('fileName').hidden = false;
-    $('fileFacts').textContent = [kind, info.video && `${info.video.fps} fps`, formatBytes(size)].filter(Boolean).join(', ');
-    $('outputName').value = name.replace(/\.[^.]+$/, '');
+    $('fileFacts').textContent = used > 1 ? `${editor.clips.length} clips from ${used} files`
+        : [kind, info.video && `${info.video.fps} fps`, formatBytes(size)].filter(Boolean).join(', ');
 }
 
 function clearWorkspace() {
@@ -137,9 +170,9 @@ function clearWorkspace() {
     editor.close();
     player.close();
     compare.clear();
+    view.open = false;
+    showView();
     $('emptyView').hidden = false;
-    $('fileName').hidden = true;
-    $('fileFacts').textContent = '';
     $('outputName').value = '';
     $('fileInput').value = '';
     showRecent();
@@ -148,23 +181,35 @@ function clearWorkspace() {
 
 const chooseFile = () => $('fileInput').click();
 $('importBtn').addEventListener('click', chooseFile);
-$('fileInput').addEventListener('change', () => { if ($('fileInput').files[0]) importFile($('fileInput').files[0]); });
-window.addEventListener('dragover', (e) => { e.preventDefault(); $('preview').classList.add('dragging'); });
+$('fileInput').addEventListener('change', () => {
+    importFiles([...$('fileInput').files]);
+    $('fileInput').value = ''; // the same file can be chosen again
+});
+window.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    if (e.dataTransfer.types.includes('Files')) $('preview').classList.add('dragging');
+});
 window.addEventListener('dragleave', (e) => { if (!e.relatedTarget) $('preview').classList.remove('dragging'); });
 window.addEventListener('drop', (e) => {
     e.preventDefault();
     $('preview').classList.remove('dragging');
-    const [dropped] = e.dataTransfer.files;
-    if (!dropped || document.querySelector('dialog[open]')) return; // a question comes first
-    if (work.isProject(dropped.name)) work.open(() => window.videoforge.readProject(dropped));
-    else importFile(dropped);
+    const list = [...e.dataTransfer.files];
+    const dropped = list.find(({ name }) => work.isProject(name));
+    if (!list.length || document.querySelector('dialog[open]')) return; // a question comes first
+    if (dropped) work.open(() => window.videoforge.readProject(dropped));
+    else importFiles(list);
 });
 
-$('fileName').addEventListener('click', () => {
+/** Seconds, from the counted frames if they are known. */
+const lengthOf = ({ found, info, length = 0 }) => (found ? found.duration / 1e6 : Number(info?.duration) || length);
+
+$('fileName').addEventListener('click', () => showFileInfo(file, $('fileName')));
+
+function showFileInfo(file, anchor) {
     const { info, size } = file;
     const facts = {
         Container: info.container,
-        Length: formatClock(editor.video ? editor.seconds(editor.video.frames) : info.duration), // counted, if it is known
+        Length: formatClock(lengthOf(file)),
         Size: formatBytes(size),
         Bitrate: info.bitrate === 'N/A' ? '' : `${info.bitrate} kbps`,
         Video: info.video && `${info.video.codecShort}, ${info.video.width} × ${info.video.height}, ${info.video.fps} fps, ${info.video.pixelFormat}`,
@@ -176,8 +221,8 @@ $('fileName').addEventListener('click', () => {
         copyText([`File: ${file.name}`, ...lines].join('\n'), 'File info copied');
         closePopup(true);
     });
-    openPopup($('fileName'), el('div', { className: 'info' }, factList(facts), copy));
-});
+    openPopup(anchor, el('div', { className: 'info' }, factList(facts), copy));
+}
 
 async function copyText(text, message) {
     try {
@@ -246,6 +291,7 @@ function settingsChanged() {
     $('sharpen').title = upscale ? 'Not used together with AI upscale.' : '';
 
     compare.update(Boolean(file) && upscale);
+    showJoin();
     showTimes();
     planEstimates();
     work.changed();
@@ -259,7 +305,8 @@ function aiNote() {
     }
     if (!usesAI() || !file || options.resolution !== 'source') return '';
     // Limits of the GPU encoders, see encoders.js
-    const side = Math.max(file.info.video.width, file.info.video.height) * parseInt(options.scale, 10);
+    const { width, height } = editor.joined ? editor.project.output : file.info.video;
+    const side = Math.max(width, height) * parseInt(options.scale, 10);
     const limit = ['mp4', 'mkv', 'mov'].includes(options.format) ? 8192 : 4096;
     if (side <= limit || CPU_FORMATS.includes(options.format)) return '';
     return `The result is ${side} pixels long. That is too large for the GPU encoder, so the CPU has to do it, which is slow.`;
@@ -304,7 +351,8 @@ $('compareBtn').addEventListener('click', () => {
         return;
     }
     stopEstimates(); // they would keep the GPU busy
-    compare.start(aiRequest(), upscaleName()).finally(planEstimates);
+    const { width, height } = editor.joined ? finalSize() : {};
+    compare.start({ ...aiRequest(), ...(width ? { joinSize: `${width}x${height}` } : {}) }, upscaleName()).finally(planEstimates);
 });
 
 // ─── Time estimates ─────────────────────────────────────────────────
@@ -358,12 +406,36 @@ async function estimate(model, signal, scale = options.scale) {
 function secondsFor(model, scale = options.scale) {
     const measured = estimates.get(estimateKey(model, scale));
     if (!measured) return undefined;
-    return measured.seconds * (editor.project ? editor.frames / measured.frames : 1);
+    if (!editor.joined) return measured.seconds * (editor.project ? editor.frames / measured.frames : 1);
+    // The time depends on the number of pixels. Clips that are large enough need no AI.
+    const { output, media } = editor.project;
+    const factor = parseInt(scale, 10);
+    const size = finalSize(scale === options.scale ? undefined : { width: output.width * factor, height: output.height * factor });
+    const pixels = ({ width, height }) => width * height;
+    const work = VideoForgeProject.keptParts(editor.project).reduce((sum, part) => {
+        const source = media.find(({ id }) => id === part.mediaId);
+        const fit = VideoForgeProject.fitInto(size, source);
+        const isLarge = source.displayWidth >= fit.width && source.displayHeight >= fit.height;
+        return sum + (isLarge ? 0 : (part.out - part.in) * pixels(source));
+    }, 0);
+    return measured.seconds / measured.frames * work / pixels(media.find(({ id }) => id === file.mediaId));
+}
+
+/** Width and height of the exported picture of a join. */
+function finalSize({ width, height } = {}) {
+    if (options.resolution !== 'source' && options.format !== 'gif') {
+        const [w, h] = options.resolution.split('x').map(Number);
+        return { width: w, height: h };
+    }
+    if (width) return { width, height };
+    const { output } = editor.project;
+    const factor = usesAI() ? parseInt(options.scale, 10) : 1;
+    return { width: output.width * factor, height: output.height * factor };
 }
 
 /** Is the chosen resolution larger than the result of 2x? Then 4x gives a sharper picture. */
 function hasMoreRoom() {
-    const size = file?.info.video?.square;
+    const size = editor.joined ? editor.project.output : file?.info.video?.square;
     if (!size || !usesAI() || options.scale !== '2x' || options.resolution === 'source') return false;
     const [width, height] = options.resolution.split('x').map(Number);
     return Math.min(width, height * size.width / size.height) > size.width * 2;
@@ -388,10 +460,21 @@ function showTimes() {
     $('exportBtn').textContent = `Export${length}${seconds === undefined ? '' : `, ${seconds < 60 ? '' : 'about '}${formatEstimate(seconds)}`}`;
     $('exportBtn').disabled = !file || editor.empty || Boolean(work.problem());
     $('exportBtn').title = work.problem();
+    for (const key of ['textContent', 'disabled', 'title']) $('smallExport')[key] = $('exportBtn')[key];
 }
 
-/** The length changed, or the frames were counted. The settings are the same. */
+/** The length changed, or the frames were counted, or another file is the first one. */
 function projectChanged() {
+    const { current } = editor;
+    const next = current?.info && current.id ? current : null;
+    if (current || !editor.history) {
+        const isOther = next !== file;
+        file = next;
+        if (isOther) settingsChanged(); // some of them depend on the file
+    }
+    showFile();
+    showJoin();
+    media.render();
     const note = work.problem() || (editor.edited ? cutText() : '');
     $('cutNote').hidden = !note;
     $('cutNote').textContent = $('cutNote').title = note;
@@ -400,15 +483,57 @@ function projectChanged() {
 }
 
 function cutText() {
-    const whole = editor.video.frames;
+    if (editor.joined) return `${editor.clips.length} clips joined from ${editor.used.length} files`;
+    const whole = editor.used[0].found.frames;
     const cut = whole - editor.frames;
     if (!cut) return 'Clips moved, nothing cut out';
     const seconds = editor.seconds(cut);
     return `${seconds < 1 ? `${cut} ${cut === 1 ? 'frame' : 'frames'}` : formatClock(seconds)} cut out of ${formatClock(editor.seconds(whole))}`;
 }
 
+// ─── Clips that differ ──────────────────────────────────────────────
+const rateText = (fps) => `${Number((fps.split('/').reduce((a, b) => a / b)).toFixed(2))} fps`;
+const sizeName = (size) => size.replace('x', ' × ');
+
+/** What an export makes of clips with another size, rate or sound. Always there while they differ. */
+function showJoin() {
+    const found = editor.joined ? VideoForgeProject.differences(editor.project) : null;
+    $('joinNote').hidden = !found;
+    if (!found) return;
+    const { rates, lostSound, larger, first } = found;
+    const { fps, width, height } = editor.project.output;
+    const size = finalSize();
+    const hasBars = VideoForgeProject.usedMedia(editor.project).some((source) => {
+        const fit = VideoForgeProject.fitInto(size, source);
+        return fit.width < size.width || fit.height < size.height;
+    });
+    const result = isAudio() ? '' : options.format === 'gif' ? '480 pixels wide at 10 fps' : `${size.width} × ${size.height} at ${rateText(fps)}`;
+    $('joinText').textContent = [
+        result && `The clips differ, so all become ${result}.`,
+        result && hasBars && 'Clips with another shape get black bars.',
+        result && 'Look and Clean up are the same for all.',
+        lostSound && options.format !== 'gif' && 'Surround sound becomes stereo.',
+    ].filter(Boolean).join(' ');
+    // A fixed resolution decides the size, so there is nothing to choose
+    const choice = options.resolution === 'source' && result ? larger || first : null;
+    $('joinSize').hidden = !choice;
+    $('joinSizeText').textContent = larger ? `A clip is larger than ${width} × ${height}.` : 'You chose the larger size.';
+    $('joinSizeBtn').textContent = choice ? `Use ${sizeName(choice)}` : '';
+    $('joinSizeBtn').value = choice === first && !larger ? '' : choice || '';
+    $('joinRateRow').hidden = rates.length < 2 || !result || options.format === 'gif';
+    $('joinRate').replaceChildren(...rates.map(rate => el('option', { value: rate, textContent: rateText(rate) })));
+    $('joinRate').value = fps;
+}
+$('joinSizeBtn').addEventListener('click', () => {
+    const before = document.activeElement === $('joinSizeBtn');
+    editor.pick({ pickedSize: $('joinSizeBtn').value });
+    if (before && !$('joinSize').hidden) $('joinSizeBtn').focus();
+});
+$('joinRate').addEventListener('change', () => editor.pick({ pickedFps: $('joinRate').value }));
+
 // ─── Start an export ────────────────────────────────────────────────
 let starting = false;
+const exported = new Set(); // ids of files whose export was started
 
 function exportRequest() {
     const upscale = usesAI();
@@ -424,6 +549,7 @@ function exportRequest() {
         deinterlace: options.deinterlace,
         // Without any cut, the export is the one of a file that was never edited
         ...(editor.edited ? { project: editor.project } : {}),
+        ...(editor.joined ? { files: Object.fromEntries(editor.used.map(({ mediaId, id }) => [mediaId, id])) } : {}),
         ...(upscale
             ? { upscale: true, aiUpscale: true, ...aiRequest() }
             : { upscale: Boolean(filters.noise || filters.sharpen), upscaleMode: filters.noise ? 'denoise' : 'sharpen', sharpen: Boolean(filters.sharpen) }),
@@ -435,17 +561,17 @@ async function startExport() {
     if (work.problem()) return showError(work.problem());
     if (editor.trimming) editor.endTrim();
     starting = true;
-    $('exportBtn').disabled = true;
+    $('exportBtn').disabled = $('smallExport').disabled = true;
     const body = exportRequest();
     const encoder = usesCpu() ? 'CPU' : 'GPU';
     const job = {
-        body, fileId: file.id, sourceSize: file.size,
-        what: [usesAI() ? upscaleName() : 'Convert only', FORMAT_NAMES[options.format], hasVideoOptions() && encoder, editor.edited && `cut to ${formatClock(editor.seconds(editor.frames))}`].filter(Boolean).join(', '),
+        body, fileId: file.id, sourceSize: editor.joined ? editor.used.reduce((sum, { size }) => sum + size, 0) : file.size,
+        what: [usesAI() ? upscaleName() : 'Convert only', FORMAT_NAMES[options.format], hasVideoOptions() && encoder, editor.edited && `${editor.joined ? `joined from ${editor.used.length} files,` : 'cut to'} ${formatClock(editor.seconds(editor.frames))}`].filter(Boolean).join(', '),
     };
     try {
         if (usesAI() && !await confirmTime(job)) return;
         await sendExport(job);
-        if (!['editor', 'queue'].includes(page)) showToast('Added to the queue');
+        if (!['editor', 'queue'].includes(page) || (page === 'editor' && !view.queue)) showToast('Added to the queue');
     } catch (err) {
         showError(err.message);
     } finally {
@@ -457,12 +583,13 @@ async function startExport() {
 
 async function sendExport(job) {
     const { id, outputFileName } = await getJson('/api/convert', job.body);
+    exported.add(job.fileId);
     addJobRow(id, { ...job, name: outputFileName });
 }
 
 /** Ask before a long export. Returns false if the user says no. Can change the model of the job. */
 async function confirmTime(job) {
-    $('exportBtn').textContent = 'Estimating the time';
+    $('exportBtn').textContent = $('smallExport').textContent = 'Estimating the time';
     // Do not start again if the chosen model is being measured right now
     if (measuring?.key === estimateKey(modelInUse())) await measuring.result.catch(() => {});
     stopEstimates();
@@ -661,17 +788,20 @@ function readStored(key) {
     }
 }
 
-let library = { history: readStored('vf_history'), recent: readStored('vf_recent') };
+let library = { history: readStored('vf_history'), recent: readStored('vf_recent'), view: readStored('vf_view') };
+if (!window.videoforge) loadView(library.view);
 
 // The desktop app keeps the lists in a file. localStorage is lost when the port changes.
 window.videoforge?.loadLibrary().then((saved) => {
     if (saved) library = saved;
+    loadView(library.view);
     if (page === 'history') showPage('history');
 });
 
 function saveLibrary() {
     localStorage.setItem('vf_history', JSON.stringify(library.history));
     localStorage.setItem('vf_recent', JSON.stringify(library.recent));
+    localStorage.setItem('vf_view', JSON.stringify(library.view || {}));
     window.videoforge?.saveLibrary(library);
 }
 
@@ -824,7 +954,7 @@ function settingsPage() {
     });
 
     const cache = el('div', { className: 'small num', textContent: 'Copies and temporary files' });
-    getJson(`/api/cache?keep=${file?.id || ''}`).then(({ bytes }) => {
+    getJson(`/api/cache?keep=${openIds().join()}`).then(({ bytes }) => {
         cache.textContent = bytes ? `Frees ${formatBytes(bytes)} of copies and temporary files. Exports stay.` : 'Nothing to clear';
         clear.disabled = !bytes;
     }).catch(() => {});
@@ -849,9 +979,12 @@ function refreshSettings() {
     controls()[at]?.focus();
 }
 
+/** Files in Media, also one that was taken out, because undo brings it back. */
+const openIds = () => editor.files.map(({ id }) => id).filter(Boolean);
+
 async function clearCache() {
     try {
-        const { freedBytes } = await getJson('/api/clear-cache', { keep: file?.id });
+        const { freedBytes } = await getJson('/api/clear-cache', { keep: openIds() });
         compare.clear();
         showToast(`Cache cleared, ${formatBytes(freedBytes)} freed`);
     } catch (err) {
@@ -926,6 +1059,7 @@ function browseFolders() {
 function openGuide() {
     const texts = {
         'How do I cut a video?': 'Click a clip in the timeline and drag its ends, or move the playhead and press Split. Delete removes the selected clip and closes the gap. Drag a clip to give it another place. Undo brings everything back, and the original file is never changed.',
+        'How do I join videos?': 'Import another video. It waits in Media, which you can turn on and off under View. Press + to add it to the end of the timeline, or drag it to a place. The first clip sets the size and the frame rate. Clips with another shape get black bars, and clips without sound are silent.',
         'Why do DAT and VOB files not open in my editor?': 'Newer editors dropped these old MPEG formats. Export to MP4 and the file opens normally. The preset "Premiere and After Effects" is made for this.',
         'How does AI upscale work?': 'Real-ESRGAN enlarges every frame on your graphics card and adds detail. Press "Preview upscale" to compare one frame before you start a long export.',
         'When should I deinterlace?': 'When moving edges show thin horizontal lines, as on many VHS tapes, VCDs and DVDs.',
@@ -937,7 +1071,7 @@ function openGuide() {
 }
 
 const openShortcuts = () => openDialog('Keyboard shortcuts', factList({
-    'Ctrl + O': 'Import', 'Ctrl + E': 'Export',
+    'Ctrl + O': 'Import, also several files', 'Ctrl + E': 'Export',
     ...(window.videoforge ? { 'Ctrl + N': 'New project', 'Ctrl + Shift + O': 'Open project', 'Ctrl + S': 'Save', 'Ctrl + Shift + S': 'Save as' } : { 'Ctrl + N': 'Clear workspace' }), Space: 'Play or pause', 'Left, Right': 'Move one frame', 'Home, End': 'Go to the start or the end',
     S: 'Split at the playhead', Delete: 'Delete the selected clip', 'Ctrl + Left, Ctrl + Right': 'Move the selected clip', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
     'Left, Right on a trim handle': 'Trim one frame, with Shift 10 frames', Esc: 'Stop a drag, close menus and dialogs',
@@ -990,6 +1124,7 @@ const MENUS = {
         ] : []),
         { label: 'Reset export settings', action: resetSettings },
     ],
+    view: viewMenu,
     presets: () => PRESETS.map(preset => ({ label: preset[0], action: () => applyPreset(preset) })),
     help: () => [
         { label: 'Guide', action: openGuide },
@@ -1055,7 +1190,7 @@ function editorKey(e) {
     else if (e.key.toLowerCase() === 's') action = 'split';
     else if (e.key === 'Delete') action = 'remove';
     else if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key) && !e.target.closest('input[type="range"]')) action = e.key;
-    if (!action || !file) return;
+    if (!action || !editor.files.length) return;
     e.preventDefault();
     if (action === 'toggle') return player.toggle();
     if (action === 'left' || action === 'right') return editor.moveSelected(action === 'left' ? -1 : 1);
@@ -1065,9 +1200,10 @@ function editorKey(e) {
     }
     const step = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity }[action];
     if (editor.ready) editor.step(step);
-    else if (player.duration) player.seek({ Home: 0, End: player.duration }[action] ?? video.currentTime + step / (Number(file.info.video?.fps) || 25));
+    else if (player.duration && file) player.seek({ Home: 0, End: player.duration }[action] ?? video.currentTime + step / (Number(file.info.video?.fps) || 25));
 }
 
+showView();
 settingsChanged();
 showRecent();
 checkStatus();

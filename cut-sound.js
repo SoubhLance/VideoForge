@@ -27,14 +27,16 @@ function checkSpace(dir, bytes) {
 }
 
 /**
- * parts: [{ input: options up to the file, start, end: seconds, ranges: [{ first, length, at }] in samples }].
+ * parts: [{ input: options up to the file, start, end: seconds, ranges: [{ first, length, at }] in samples, source }].
+ * source: only for a join, where every file has its own. All of them say the same sound format there.
+ * total: samples of the whole result, if there can be places without any sound. They are silent.
  * The ranges of a part go forward in the source. at: the place in the result, so clips that were
  * moved do not need another reading. Without ranges the whole sound is saved. Checks that not one
  * sample is missing.
  */
-async function saveSound(job, ffmpegPath, source, parts, file, watch = control.noWatch) {
+async function saveSound(job, ffmpegPath, source, parts, file, watch = control.noWatch, total = 0) {
     const wanted = parts.reduce((sum, { ranges = [] }) => sum + ranges.reduce((all, { length }) => all + length, 0), 0) * 2 * source.channels;
-    checkSpace(path.dirname(file), wanted);
+    checkSpace(path.dirname(file), Math.max(wanted, total * 2 * source.channels));
     const out = await fs.promises.open(file, 'w');
     const frameBytes = 2 * source.channels; // s16
     let written = 0;
@@ -43,12 +45,12 @@ async function saveSound(job, ffmpegPath, source, parts, file, watch = control.n
         written += data.length;
     };
     try {
-        for (const [i, { input, start = 0, end = 0, ranges }] of parts.entries()) {
+        for (const [i, { input, start = 0, end = 0, ranges, source: own = source }] of parts.entries()) {
             control.throwIfCancelled(job);
             const shift = start ? `asetpts=PTS-${start.toFixed(6)}/TB,` : '';
-            const reader = run(job, ffmpegPath, ['-v', 'error', '-nostdin', ...input, ...evenSound(source, end), 'pipe:1', ...readBoth(source, { sound: true }, end)],
+            const reader = run(job, ffmpegPath, ['-v', 'error', '-nostdin', ...input, ...evenSound(own, end), 'pipe:1', ...readBoth(own, { sound: true }, end)],
                 { stdio: ['ignore', 'pipe', 'pipe'] });
-            const counter = run(job, ffmpegPath, ['-v', 'error', '-copyts', '-f', 'nut', '-i', 'pipe:0', '-af', `${shift}${countedSound(source)}`, '-f', 's16le', 'pipe:1'],
+            const counter = run(job, ffmpegPath, ['-v', 'error', '-copyts', '-f', 'nut', '-i', 'pipe:0', '-af', `${shift}${countedSound(own)}`, '-f', 's16le', 'pipe:1'],
                 { stdio: ['pipe', 'pipe', 'pipe'] });
             counter.proc.stdin.on('error', () => {}); // it has enough, or its exit code says why
             reader.proc.stdout.pipe(counter.proc.stdin);
@@ -83,6 +85,7 @@ async function saveSound(job, ffmpegPath, source, parts, file, watch = control.n
                 await Promise.all([stop(reader), stop(counter)]);
             }
         }
+        if (total) await out.truncate(total * frameBytes); // also makes it longer
     } finally {
         await out.close();
     }

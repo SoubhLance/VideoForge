@@ -309,11 +309,11 @@ const compare = {
 
     async start(options, name) {
         player.pause();
-        const { id } = player;
+        const { file: { id }, seconds: at } = player.edited ? player.edited.shown() : { file: { id: player.id }, seconds: player.time() };
         const running = this.running = new AbortController();
         this.showStatus('Starting');
         try {
-            const res = await request('/api/compare', { id, at: player.time(), ...options }, running.signal);
+            const res = await request('/api/compare', { id, at, ...options }, running.signal);
             const result = await this.follow(res);
             const load = (img, side) => {
                 img.src = `/api/compare/${id}/${side}?key=${encodeURIComponent(result.key)}`;

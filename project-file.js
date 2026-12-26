@@ -14,7 +14,7 @@ const projects = require('./public/project');
 const { writeSafely } = require('./storage');
 
 const ENDING = '.vforge';
-const VERSION = 1;
+const VERSION = 2; // 1: one video. Still opened, and only written again when the user saves
 const MAX_BYTES = 20 * 1024 * 1024; // the largest project has about 2 MB
 const SETTINGS = {
     format: ['mp4', 'avi', 'mkv', 'mov', 'webm', 'flv', '3gp', 'mpeg', 'gif', 'mp3', 'wav', 'aac', 'flac'],
@@ -25,8 +25,9 @@ const SETTINGS = {
 const FIELDS = {
     file: ['app', 'type', 'version', 'project', 'settings', 'outputName'],
     project: ['version', 'nextId', 'output', 'media', 'layers'],
-    output: ['width', 'height', 'fps'],
-    media: ['id', 'path', 'relative', 'name', 'kind', 'duration', 'width', 'height', 'fps', 'frames', 'numbering', 'hasSound', 'size', 'modified'],
+    output: ['width', 'height', 'fps', 'pickedSize', 'pickedFps'],
+    media: ['id', 'path', 'relative', 'name', 'kind', 'duration', 'width', 'height', 'fps', 'frames', 'numbering', 'hasSound', 'size', 'modified',
+        'displayWidth', 'displayHeight', 'sampleRate', 'channels', 'layout', 'hdr'],
     layer: ['id', 'type', 'main', 'name', 'muted', 'hidden', 'locked', 'items'],
     item: ['id', 'mediaId', 'inFrame', 'outFrame', 'start', 'in', 'out'],
 };
@@ -78,9 +79,10 @@ function check(data, extensions) {
     if ((Number.isInteger(versions[0]) && versions[0] > VERSION) || (Number.isInteger(versions[1]) && versions[1] > projects.VERSION)) {
         throw new ProjectError('This project was made with a newer VideoForge. Please update the app to open it. The file was not changed.');
     }
-    if (versions[0] !== VERSION) throw new ProjectError('The version of this project file is not valid.');
+    if (![1, VERSION].includes(versions[0])) throw new ProjectError('The version of this project file is not valid.');
     onlyKnown(data, FIELDS.file, 'its content');
-    const { project, settings, outputName } = data;
+    const { settings, outputName } = data;
+    let { project } = data;
     onlyKnown(project, FIELDS.project, 'the edit');
     onlyKnown(project.output, FIELDS.output, 'the output');
     for (const [list, fields, what] of [[project.media, FIELDS.media, 'a video'], [project.layers, FIELDS.layer, 'a layer']]) {
@@ -88,9 +90,10 @@ function check(data, extensions) {
         for (const entry of list) onlyKnown(entry, fields, what);
     }
     for (const { items } of project.layers) for (const item of Array.isArray(items) ? items : []) onlyKnown(item, FIELDS.item, 'a clip');
+    if (project.version === 1 && project.media.every(isObject)) project = projects.upgrade(project);
     const problem = projects.validate(project, { allowOutside: true }); // see renumber() in project.js
     if (problem) throw new ProjectError(problem);
-    if (project.media.length !== 1 || project.layers.length !== 1) throw new ProjectError('This version can only open projects with one video and one layer.');
+    if (project.layers.length !== 1) throw new ProjectError('This version can only open projects with one layer.');
 
     for (const media of project.media) {
         const { path: file, relative, name, kind, duration, hasSound, size, modified } = media;
@@ -99,7 +102,7 @@ function check(data, extensions) {
         for (const place of [file, relative].filter(Boolean)) {
             if (!extensions.includes(path.extname(place).toLowerCase())) throw new ProjectError('The project names a file that is not a video.');
         }
-        if (kind !== 'video' || typeof hasSound !== 'boolean' || name.length > 300 || ![duration, size, modified].every(value => Number.isFinite(value) && value >= 0)) {
+        if (!['video', 'sound'].includes(kind) || typeof hasSound !== 'boolean' || name.length > 300 || ![duration, size, modified].every(value => Number.isFinite(value) && value >= 0)) {
             throw new ProjectError('A video in the project is not valid.');
         }
     }

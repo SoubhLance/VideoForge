@@ -179,6 +179,11 @@ test('times are calculated from the frame, also after many hours', () => {
 
 test('what this version cannot render is refused, never left out', () => {
     const project = P.create(media());
+    const joined = (more, item) => { // with a second file
+        const { history, id } = P.addMedia(P.createHistory(project), media({ name: 'b.mp4', ...more }));
+        const { project: both } = P.insert(history.present, id);
+        return item ? P.trim(both, items(both)[1].id, 'out', item).project : both;
+    };
     const [layer] = project.layers;
     const withLayer = (more) => ({ ...project, layers: [{ ...layer, ...more }] });
     assert.match(P.exportProblem(withLayer({ hidden: true })), /hidden/);
@@ -186,15 +191,16 @@ test('what this version cannot render is refused, never left out', () => {
     assert.match(P.exportProblem(withLayer({ items: [{ ...layer.items[0], crop: {} }] })), /crop/);
     assert.match(P.exportProblem({ ...project, layers: [{ ...layer, id: 't', type: 'text', main: false, name: 'Title', items: [{ id: 'x' }] }, layer] }), /Title/);
     assert.match(P.exportProblem({ ...project, output: { ...project.output, width: 100 } }), /size/);
-    const second = { ...project.media[0], id: 'm2' };
-    assert.match(P.exportProblem({ ...project, media: [project.media[0], second], layers: [{ ...layer, items: [layer.items[0], { ...layer.items[0], id: 'b', mediaId: 'm2' }] }] }), /join/);
+    assert.equal(P.exportProblem(joined({ fps: '30/1' })), null);
+    assert.match(P.exportProblem(joined({ hdr: true })), /b\.mp4 is an HDR video/);
+    assert.match(P.exportProblem(joined({ fps: '100/1' }, 1)), /too short/);
 });
 
 test('a project from outside is checked, and its times are calculated again', () => {
     const good = P.create(media());
     const change = (edit) => { const copy = structuredClone(good); edit(copy); return P.validate(copy); };
     for (const bad of [null, 5, 'x', [], {}]) assert.ok(P.validate(bad));
-    assert.match(change((p) => { p.version = 2; }), /newer/);
+    assert.match(change((p) => { p.version = 3; }), /newer/);
     const wrong = [
         p => { delete p.version; }, p => { p.nextId = -1; }, p => { p.output = null; }, p => { p.output.fps = '25;rm'; }, p => { p.output.fps = '25/0'; },
         p => { p.media = []; }, p => { p.media[0].frames = 1.5; }, p => { p.media[0].numbering = ''; }, p => { p.media.push(p.media[0]); },
@@ -207,6 +213,93 @@ test('a project from outside is checked, and its times are calculated again', ()
     const moved = structuredClone(good);
     Object.assign(moved.layers[0].items[0], { start: 99, in: -5, out: 1 });
     assert.deepEqual(P.normalize(moved), good);
+});
+
+/** A project with these files in this order. */
+function join(...list) {
+    let history = P.createHistory(P.create(media(list[0])));
+    for (const more of list.slice(1)) {
+        const added = P.addMedia(history, media(more));
+        history = P.commit(added.history, P.insert(added.history.present, added.id).project);
+    }
+    return history;
+}
+
+test('clips with different rates are placed from the exact time, and a split changes nothing', () => {
+    const rates = ['25/1', '30000/1001', '50/1', '14985/1000', '24000/1001', '60/1'];
+    for (const first of rates) {
+        const { present } = join({ fps: first, frames: 101 }, ...rates.map((fps, i) => ({ fps, frames: 77 + i, name: fps })), { fps: '25/1', frames: 33 });
+        const { clips, total } = P.layout(present);
+        const rate = (fps) => { const [num, den] = fps.split('/').map(Number); return num / den; };
+        const out = rate(present.output.fps);
+        let time = 0;
+        for (const { clip, start, length, frameOf, placeOf, shift, step, early } of clips) {
+            const source = rate(present.media.find(({ id }) => id === clip.mediaId).fps);
+            assert.ok(Math.abs(start - time * out) <= 0.500001);
+            assert.ok(Math.abs(early - (start / out - time)) < 1e-9);
+            for (let i = 0; i < length; i++) { // the picture in the middle of its time
+                const at = (start + i + 0.5) / out - time;
+                const expected = Math.min(clip.outFrame - 1, Math.floor(at * source + 1e-9));
+                assert.ok([expected, Math.floor(at * source - 1e-9)].includes(frameOf(start + i)));
+            }
+            for (let n = 0; n < clip.outFrame; n++) assert.equal(placeOf(n), start + Math.ceil((shift + n * step[0]) / step[1])); // as FFmpeg does it
+            time += clip.outFrame / source;
+        }
+        assert.ok(Math.abs(total - time * out) <= 0.500001);
+        const shown = (project) => Array.from({ length: total }, (_, i) => { const { item, frame } = P.frameAt(project, i); return `${item.mediaId} ${frame}`; });
+        const before = shown(present);
+        let split = present;
+        for (const { clip } of clips) for (const frame of [50, 13, 1]) if (frame < clip.outFrame) split = P.split(split, clip.id, frame).project;
+        assert.deepEqual(shown(split), before);
+        assert.deepEqual(P.placedParts(split).map(({ start, length }) => [start, length]), P.placedParts(present).map(({ start, length }) => [start, length]));
+    }
+});
+
+test('the first clip decides the size, rate and sound, unless the user picks another', () => {
+    const dvd = { width: 720, height: 576, displayWidth: 1024, displayHeight: 576, sampleRate: 48000, channels: 6, layout: '5.1(side)' };
+    const vcd = { sampleRate: 44100, channels: 2, layout: 'stereo', displayWidth: 384, displayHeight: 288 };
+    const { present } = join(vcd, { ...dvd, fps: '30/1' });
+    const size = ({ output: { width, height, fps } }) => `${width}x${height} ${fps}`;
+    assert.equal(size(present), '384x288 25/1');
+    assert.deepEqual(P.soundFor(present), { sampleRate: 48000, layout: 'stereo', channels: 2 });
+    assert.deepEqual(P.differences(present), { sizes: ['384x288', '1024x576'], rates: ['25/1', '30/1'], lostSound: true, larger: '1024x576', first: null });
+    const picked = P.pickOutput(present, { pickedSize: '1024x576', pickedFps: '30/1' }).project;
+    assert.equal(size(picked), '1024x576 30/1');
+    assert.equal(P.differences(picked).first, '384x288');
+    const [a, b] = items(present);
+    assert.equal(size(P.move(present, b.id, 0).project), '1024x576 30/1');
+    assert.equal(size(P.remove(picked, b.id).project), '352x288 25/1'); // one file keeps its own pixels
+    assert.equal(size(P.remove(picked, a.id).project), '720x576 30/1');
+    assert.equal(P.differences(join(vcd, vcd).present), null);
+    assert.equal(P.soundFor(join(dvd, { ...dvd, hasSound: false }).present).channels, 6);
+});
+
+test('files that wait in Media change nothing, and undo never takes them away', () => {
+    const start = P.commit(P.createHistory(P.create(media())), P.trim(P.create(media()), 'i3', 'out', 500).project);
+    const { history, id } = P.addMedia(start, media({ name: 'b.mp4' }));
+    for (const state of [history.present, P.undo(history).present]) assert.equal(state.media.length, 2);
+    assertValid(history.present);
+    const back = P.undo(history).present;
+    assert.ok(P.isUnedited(back) && P.isUntouched(back) && !P.isJoin(back));
+    const added = P.commit(history, P.insert(history.present, id, 0).project);
+    assert.deepEqual(items(added.present).map(({ mediaId }) => mediaId), [id, 'm1']);
+    const gone = P.removeMedia(added.present, id);
+    assert.deepEqual([gone.media.length, items(gone).length], [1, 1]);
+    const only = P.showOnly(history.present, id).project;
+    assert.ok(P.isUntouched(only) && items(only)[0].mediaId === id);
+    const sound = P.addMedia(history, { kind: 'sound', name: 'a.mp3', duration: 5e6, hasSound: true });
+    assert.equal(P.validate(sound.history.present), null);
+    assert.match(P.insert(sound.history.present, sound.id).problem, /later version/);
+});
+
+test('a project of the version before gets what it did not know', () => {
+    const { displayWidth, displayHeight, sampleRate, channels, layout, hdr, ...known } = P.create(media()).media[0];
+    const old = { ...P.create(media()), version: 1, output: { width: 352, height: 288, fps: '25/1' }, media: [known] };
+    assert.equal(P.validate(P.upgrade(old)), null);
+    const facts = { ...known, displayWidth: 384, displayHeight: 288, sampleRate: 44100, channels: 2, layout: 'stereo', hdr: false };
+    const { project, change } = P.renumber(P.upgrade(old), 'm1', facts);
+    assert.equal(change, null); // nothing the user has to know
+    assert.equal(project.media[0].displayWidth, 384);
 });
 
 test('the same file works in the page', () => {

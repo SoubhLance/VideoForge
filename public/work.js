@@ -6,11 +6,11 @@
  */
 const work = (() => {
     const desktop = window.videoforge;
-    const { isUnedited } = VideoForgeProject;
+    const { isUntouched, isUnedited, exportProblem, usedMedia } = VideoForgeProject;
     let name = null;      // of the project file, or null
     let saved = null;     // what is in the file, as text
     let recovered = false; // or a video was located: not in any file yet
-    let missing = null;   // { id, name } of the video that is not there
+    let missing = null;   // the file in the timeline that is not there
     let opening = false;  // nothing is compared until all of it is there
     let showing = Promise.resolve(); // while a project is opened. Until then nobody knows if it is saved.
     let saving = null;
@@ -19,7 +19,11 @@ const work = (() => {
     /** Also there while the video of an opened project is still being checked. */
     const project = () => editor.saved || editor.project;
     const settings = () => Object.fromEntries(Object.keys(DEFAULTS).map(key => [key, options[key]]));
-    const asText = () => JSON.stringify([project(), settings(), $('outputName').value]);
+    /** What the user made. Files that nothing uses, and facts about files, are no work. */
+    const asText = () => {
+        const { layers, output: { pickedSize, pickedFps } } = project();
+        return JSON.stringify([layers, pickedSize, pickedFps, settings(), $('outputName').value]);
+    };
     const title = () => name || file?.name.replace(/\.[^.]+$/, '') || missing?.name || '';
     const hasWork = () => Boolean(project());
 
@@ -28,10 +32,13 @@ const work = (() => {
         if (!hasWork()) return false;
         if (recovered) return true;
         if (saved !== null) return asText() !== saved;
-        return Boolean(editor.initial) && JSON.stringify(project().layers) !== JSON.stringify(editor.initial.layers);
+        return !isUntouched(project());
     }
 
-    const data = () => ({ project: project(), settings: settings(), outputName: $('outputName').value, files: file ? { [project().media[0].id]: file.id } : {} });
+    const data = () => ({
+        project: project(), settings: settings(), outputName: $('outputName').value,
+        files: Object.fromEntries(editor.files.filter(({ id, mediaId }) => id && mediaId).map(({ id, mediaId }) => [mediaId, id])),
+    });
 
     /** Show the title, and tell the autosave. */
     function changed() {
@@ -39,7 +46,7 @@ const work = (() => {
         const unsaved = isUnsaved();
         document.title = title() ? `${title()}${unsaved ? '*' : ''} - VideoForge` : 'VideoForge';
         if (!desktop) return;
-        const text = unsaved ? asText() + (file?.id || '') : null;
+        const text = unsaved ? asText() + JSON.stringify(editor.files.map(({ id, mediaId }) => [id, mediaId])) : null;
         if (text === sent) return;
         sent = text;
         desktop.projectChanged(unsaved ? { name: title(), data: data() } : null).catch(err => console.error(err));
@@ -86,7 +93,7 @@ const work = (() => {
         recovered = false;
         sent = null;
         changed();
-        showToast('Saved');
+        showToast(editor.listed.some(({ mediaId }) => !mediaId) ? 'Saved, without the files in Media that are still being checked' : 'Saved');
         return true;
     }
 
@@ -162,8 +169,6 @@ const work = (() => {
     async function show(opened) {
         if (opened.error) return void openDialog('The project cannot be opened', el('p', { textContent: opened.error }));
         const turn = ++importing;
-        const [media] = opened.project.media;
-        const [video] = opened.videos;
         showPage('editor');
         clearWorkspace();
         opening = true;
@@ -171,17 +176,16 @@ const work = (() => {
             name = opened.name;
             options = { ...DEFAULTS, ...opened.settings };
             $('emptyView').hidden = true;
-            showPreviewMessage(`Opening ${name || media.name}`);
-            let reason = video.reason;
-            if (video.file) {
-                try {
-                    await showVideo(video.file, opened.project, turn);
-                } catch (err) {
-                    reason = err.message;
-                }
-            }
+            const [first] = usedMedia(opened.project);
+            showPreviewMessage(`Opening ${name || first?.name || 'the project'}`);
+            const files = await Promise.all(opened.project.media.map(media => fileFor(media, opened.videos.find(({ id }) => id === media.id))));
             if (turn !== importing) return;
-            if (reason) showMissing(media, opened.project, video.folder, reason);
+            showPreviewMessage('');
+            editor.openProject(opened.project, files);
+            openMedia();
+            if (editor.current?.info) player.open(editor.current.id, editor.current.info);
+            projectChanged();
+            showMissing();
             $('outputName').value = opened.outputName;
             settingsChanged();
             saved = opened.recovered ? null : asText();
@@ -191,50 +195,57 @@ const work = (() => {
         }
         projectChanged();
         if (opened.older) showNote('An older copy was recovered', 'The newest copy of your work was damaged, so this is the one before it. Your last changes may be missing.');
-        else if (video.changed && video.file) showToast('The video file changed since the project was saved. Please check your cuts.');
+        else {
+            const changedFiles = opened.videos.filter(({ file, changed }) => file && changed);
+            if (changedFiles.length) showToast(`${changedFiles.length === 1 ? 'A video file' : `${changedFiles.length} video files`} changed since the project was saved. Please check your cuts.`);
+        }
     }
 
     const showNote = (heading, text) => openDialog(heading, el('p', { textContent: text }));
 
-    async function showVideo(imported, edit, turn) {
-        const info = await getJson(`/api/probe/${imported.id}`);
-        if (!info.video) throw new Error('This file has no picture.');
-        if (turn !== importing) return;
-        showImported(imported, info, edit);
+    /** A file of the project, or what is known about it if it is not there. */
+    async function fileFor(media, { file, reason, folder }) {
+        const known = { mediaId: media.id, kind: media.kind, name: media.name, size: media.size, length: media.duration / 1e6, folder };
+        if (!file) return editor.makeFile(null, null, { ...known, state: 'missing', reason });
+        try {
+            const info = await getJson(`/api/probe/${file.id}`);
+            if (media.kind === 'video' && !info.video) throw new Error('This file has no picture.');
+            return editor.makeFile(file, info, { mediaId: media.id, folder, state: media.kind === 'sound' ? 'sound' : 'waiting' });
+        } catch (err) {
+            return editor.makeFile(null, null, { ...known, state: 'missing', reason: err.message });
+        }
     }
 
     // ─── Missing videos ─────────────────────────────────────────────
-    function showMissing(media, edit, folder, reason) {
-        missing = { id: media.id, name: media.name, folder };
-        showPreviewMessage('');
-        editor.openMissing(media.name, edit);
+    /** Ask for the first video in the timeline that is not there. The other ones are marked in Media. */
+    function showMissing() {
+        missing = editor.used.find(({ state }) => state === 'missing') || null;
+        $('missingView').hidden = !missing;
+        if (!missing) return;
         $('emptyView').hidden = true;
-        $('missingTitle').textContent = `${media.name} is missing`;
-        $('missingText').textContent = `${reason} It was in ${folder}. Your cuts are safe.`;
-        $('missingView').hidden = false;
+        $('missingTitle').textContent = `${missing.name} is missing`;
+        const more = editor.used.filter(({ state }) => state === 'missing').length - 1;
+        $('missingText').textContent = `${missing.reason} It was in ${missing.folder}. Your cuts are safe.${more ? ` ${more} more ${more === 1 ? 'video is' : 'videos are'} missing.` : ''}`;
     }
 
-    async function locate() {
-        const { id } = missing;
-        const found = await desktop.locateVideo(id);
-        if (!found || missing?.id !== id) return;
+    async function locate(file = missing) {
+        const found = await desktop.locateVideo(file.mediaId);
+        if (!found || !editor.files.includes(file) || file.state !== 'missing') return;
         if (found.error) return showError(found.error);
         try {
             const info = await getJson(`/api/probe/${found.id}`);
-            if (!info.video) throw new Error('This file has no picture.');
-            const before = editor.seconds(editor.video.frames);
+            const media = project().media.find(({ id }) => id === file.mediaId);
+            if (media.kind === 'video' && !info.video) throw new Error('This file has no picture.');
+            const before = media.duration / 1e6;
             if (Math.abs(info.duration - before) > 0.5 && !await ask('Use this video?',
                 `${found.originalName} is ${formatClock(info.duration)} long, but the video of the project was ${formatClock(before)}. Your cuts may not fit.`, 'Use it')) return;
-            const edit = project();
-            const outputName = $('outputName').value;
-            missing = null;
-            $('missingView').hidden = true;
             recovered = true; // its new place is not in the file yet
-            opening = true;
-            showImported(found, info, edit);
-            $('outputName').value = outputName;
-            opening = false;
+            if (media.kind === 'sound') file.state = 'sound';
+            else file.state = 'waiting';
+            editor.located(file, found, info);
+            if (editor.current === file && !player.edited) player.open(file.id, info);
             projectChanged();
+            showMissing();
         } catch (err) {
             showError(err.message);
         }
@@ -242,16 +253,21 @@ const work = (() => {
 
     /** Why nothing can be exported, or an empty text. */
     function problem() {
-        if (editor.state === 'missing') return 'The video is missing. Locate it first.';
+        if (editor.state === 'missing') return `${editor.deciding.name} is missing. Locate it first.`;
         if (editor.saved && !isUnedited(editor.saved)) return 'Your cuts are not ready yet, because the video has to be checked first.';
-        if (editor.outside.length) return 'A clip lies after the end of its video. Trim or delete it first.';
-        return '';
+        if (!editor.project || editor.empty) return '';
+        if (editor.joined && !editor.ready) return editor.error ? `${editor.deciding.name} cannot be cut: ${editor.error}` : `${editor.deciding.name} has to be checked first.`;
+        return exportProblem(editor.project) || '';
     }
 
     /** The frames are not the ones that were saved. Every clip is still there. */
-    editor.onNumbered = (change) => {
-        if (!change) return;
-        const { before, after, outside } = change;
+    editor.onNumbered = (changes) => {
+        if (changes.length > 1) {
+            const names = changes.map(({ name: video }) => video).join(', ');
+            const after = changes.some(({ outside }) => outside) ? ' Clips that lie after the end of their video are marked. Trim or delete them before you export.' : '';
+            return showNote('Please check your cuts', `These videos were numbered again: ${names}. Every clip was kept, but the cuts can be a little off.${after}`);
+        }
+        const [{ before, after, outside }] = changes;
         const end = outside ? ` ${outside === 1 ? 'One clip lies' : `${outside} clips lie`} after the new end and ${outside === 1 ? 'is' : 'are'} marked. Trim or delete ${outside === 1 ? 'it' : 'them'} before you export.` : '';
         const rate = (fps) => fps.split('/').reduce((a, b) => a / b);
         const count = ({ frames, fps }) => `${frames} frames${before.fps === after.fps ? '' : ` at ${Math.round(rate(fps) * 100) / 100} fps`}`;
@@ -311,10 +327,10 @@ const work = (() => {
         else showToast(removed === 1 ? 'The file was removed' : `${removed} files were removed`);
     }
 
-    $('locateBtn').addEventListener('click', locate);
+    $('locateBtn').addEventListener('click', () => locate());
     $('outputName').addEventListener('input', changed);
     desktop?.onQuitQuestion(askToQuit);
     desktop?.onAutosaveProblem(showError);
 
-    return { changed, save, canSave, leave, reset, isProject, open, choose: openChosen, problem, start, isUnsaved };
+    return { hasFile: () => Boolean(name), locate, showMissing, changed, save, canSave, leave, reset, isProject, open, choose: openChosen, problem, start, isUnsaved };
 })();

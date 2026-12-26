@@ -6,13 +6,18 @@
  * Every edit is a pure function: it gets a project and returns { project, problem }. If it cannot
  * be done, problem says why and the project is the same object as before.
  *
- * Project: { version, nextId, output: { width, height, fps }, media: [...], layers: [...] }
- * Media:   { id, path, name, kind, duration, width, height, fps, frames, numbering, hasSound, size, modified }
+ * Project: { version, nextId, output, media: [...], layers: [...] }
+ * Output:  { width, height, fps, pickedSize, pickedFps }. It follows the first clip, see outputFor().
+ * Media:   { id, path, name, kind, duration, width, height, fps, frames, numbering, hasSound, size, modified,
+ *            displayWidth, displayHeight, sampleRate, channels, layout, hdr }. A sound file has no frames.
  * Layer:   { id, type, main, name, muted, hidden, locked, items: [...] }, front first
  * Item:    { id, mediaId, inFrame, outFrame, start, in, out }
+ *
+ * Clips from different files are a join. Its timeline counts frames of the output, and a clip with
+ * another frame rate repeats or leaves out pictures. layout() is the only place that decides which.
  */
 const VideoForgeProject = (() => {
-    const VERSION = 1;
+    const VERSION = 2; // 1: one video, without the facts from displayWidth on
     const LAYER_TYPES = ['video', 'text', 'shape', 'drawing', 'sound'];
     const MAX_ITEMS = 10000;
     const MAX_FRAMES = 1e8; // more than 9 days at 120 fps
@@ -36,7 +41,7 @@ const VideoForgeProject = (() => {
     const mainLayer = (project) => project.layers.find(layer => layer.main);
     const mediaOf = (project, item) => project.media.find(media => media.id === item.mediaId);
     const lengthOf = (item) => item.outFrame - item.inFrame;
-    const totalFrames = (project) => mainLayer(project).items.reduce((sum, item) => sum + lengthOf(item), 0);
+    const totalFrames = (project) => layout(project).total;
     const duration = (project) => toMicroseconds(totalFrames(project), project.output.fps);
 
     function find(project, itemId) {
@@ -47,45 +52,165 @@ const VideoForgeProject = (() => {
         return null;
     }
 
+    // ─── Places of the clips ────────────────────────────────────────
+    const divisor = (a, b) => (b ? divisor(b, a % b) : a);
+    const upTo = (a, b) => (a > 0n ? (a + b - 1n) / b : -(-a / b)); // a / b, rounded up
+    const placesOf = (fps) => { const { num, den } = parseFps(fps); return { num: BigInt(num), den: BigInt(den) }; };
+
+    /**
+     * Places clips end to end on the frames of the output. clips: [{ mediaId, inFrame, outFrame }].
+     * Each frame of the output shows the source at the middle of its time, and that time is counted
+     * exactly from the start of the timeline. So many joins never add up to an error, and a split
+     * alone changes nothing. Adds to every clip:
+     * start, length: in frames of the output. frameOf(place): the frame of the source that is shown there.
+     * placeOf(frame): the first place of a frame of the source.
+     * shift, step: frame n of the clip is first shown at start + ceil((shift + n * step[0]) / step[1])
+     * early: seconds from the exact start of the clip to its first frame in the output
+     */
+    function placeClips(project, clips, outputFps) {
+        const output = placesOf(outputFps);
+        const rates = new Map([...new Set(clips.map(({ mediaId }) => mediaId))].map(id => [id, placesOf(project.media.find(media => media.id === id).fps)]));
+        let base = output.num;
+        for (const { num } of rates.values()) base = base / divisor(base, num) * num;
+        base *= 2n; // so many parts of a second make everything a whole number
+        const half = base * output.den / (2n * output.num);
+        const placeAt = (time) => Number(upTo(time - half, 2n * half));
+        let time = 0n;
+        const placed = clips.map((clip) => {
+            const { num, den } = rates.get(clip.mediaId);
+            const step = base * den / num;
+            const from = time;
+            const start = placeAt(from);
+            time += BigInt(lengthOf(clip)) * step;
+            const shift = from - half - BigInt(start) * 2n * half;
+            const common = divisor(divisor(shift < 0n ? -shift : shift, step), 2n * half);
+            return {
+                clip, start, length: placeAt(time) - start,
+                shift: Number(shift / common), step: [Number(step / common), Number(2n * half / common)],
+                early: Number(BigInt(start) * 2n * half - from) / Number(base),
+                frameOf: (place) => Math.max(clip.inFrame, Math.min(clip.outFrame - 1, clip.inFrame + Number((BigInt(2 * place + 1) * half - from) / step))),
+                placeOf: (frame) => placeAt(from + BigInt(frame - clip.inFrame) * step),
+            };
+        });
+        return { clips: placed, total: placeAt(time) };
+    }
+
+    const layouts = new WeakMap();
+    /** The main layer on the frames of the output: { clips: see placeClips(), total }. */
+    function layout(project) {
+        if (!layouts.has(project)) layouts.set(project, placeClips(project, mainLayer(project).items, project.output.fps));
+        return layouts.get(project);
+    }
+
     /** What the main layer shows at a frame of the timeline: { item, frame } in the source, or null after the end. */
-    function frameAt(project, timelineFrame) {
-        let start = 0;
-        for (const item of mainLayer(project).items) {
-            if (timelineFrame >= start && timelineFrame < start + lengthOf(item)) return { item, frame: item.inFrame + timelineFrame - start };
-            start += lengthOf(item);
-        }
-        return null;
+    function frameAt(project, place) {
+        const found = layout(project).clips.find(({ start, length }) => place >= start && place < start + length);
+        return found ? { item: found.clip, frame: found.frameOf(place) } : null;
+    }
+
+    /** Where a clip is on the timeline: { start, length, frameOf, placeOf } */
+    const placeOfItem = (project, itemId) => layout(project).clips.find(({ clip }) => clip.id === itemId) || null;
+
+    // ─── Size, frame rate and sound of the export ───────────────────
+    /** The files in the main layer, in the order of their first clip. */
+    const usedMedia = (project) => [...new Set(mainLayer(project).items.map(({ mediaId }) => mediaId))].map(id => project.media.find(media => media.id === id));
+    const isJoin = (project) => usedMedia(project).length > 1;
+    const sizeText = ({ displayWidth, displayHeight }) => `${displayWidth}x${displayHeight}`;
+
+    /**
+     * One file keeps its own size and pixels. A join has square pixels, and the first clip decides,
+     * unless the user picked the size or the rate of another clip that is still there.
+     */
+    function outputFor(project) {
+        const used = usedMedia(project);
+        const { output } = project;
+        if (!used.length) return output;
+        const [first] = used;
+        if (used.length === 1) return { ...output, width: first.width, height: first.height, fps: first.fps };
+        const { displayWidth: width, displayHeight: height } = used.find(media => sizeText(media) === output.pickedSize) || first;
+        return { ...output, width, height, fps: used.some(({ fps }) => fps === output.pickedFps) ? output.pickedFps : first.fps };
+    }
+
+    /** The picture of a file inside a join, with the shape that people see: { size, width, height, x, y } */
+    function fitInto({ width, height }, { displayWidth, displayHeight }) {
+        const even = (n) => Math.max(2, Math.round(n / 2) * 2);
+        const middle = (space) => 2 * Math.floor(space / 4); // colours have half the size, so an odd place would blur the edge
+        const shape = displayWidth / displayHeight;
+        const fit = { width: Math.min(width, even(height * shape)), height: Math.min(height, even(width / shape)) };
+        return { size: { width, height }, ...fit, x: middle(width - fit.width), y: middle(height - fit.height) };
+    }
+
+    /** One format for all the sound: { sampleRate, layout, channels }, or null without any. */
+    function soundFor(project) {
+        const heard = usedMedia(project).filter(({ hasSound }) => hasSound);
+        if (!heard.length) return null;
+        const [{ sampleRate, layout, channels }] = heard;
+        return heard.every(media => media.sampleRate === sampleRate && media.layout === layout) ? { sampleRate, layout, channels } : { sampleRate: 48000, layout: 'stereo', channels: 2 };
+    }
+
+    /** What the user has to know about a join, or null if nothing differs. larger: a size that keeps more detail. */
+    function differences(project) {
+        const used = usedMedia(project);
+        if (used.length < 2) return null;
+        const { width, height, pickedSize } = project.output;
+        const sizes = [...new Set(used.map(sizeText))];
+        const rates = [...new Set(used.map(({ fps }) => fps))];
+        const sound = soundFor(project);
+        const lostSound = Boolean(sound) && used.some(({ hasSound, channels }) => hasSound && channels > sound.channels);
+        if (sizes.length === 1 && rates.length === 1 && !lostSound) return null;
+        const area = (media) => media.displayWidth * media.displayHeight;
+        const largest = used.reduce((best, media) => (area(media) > area(best) ? media : best));
+        return {
+            sizes, rates, lostSound,
+            larger: area(largest) > width * height ? sizeText(largest) : null,
+            first: sizes.includes(pickedSize) && pickedSize !== sizes[0] ? sizes[0] : null,
+        };
     }
 
     // ─── Make a project ─────────────────────────────────────────────
-    /** The only place that works out start, in and out. In the main layer clips sit end to end. */
-    function withTimes(project, layer) {
-        let frames = 0;
-        const items = layer.items.map((item) => {
-            const { fps } = mediaOf(project, item);
-            const start = layer.main ? toMicroseconds(frames, project.output.fps) : item.start;
-            frames += lengthOf(item);
-            return { ...item, start, in: toMicroseconds(item.inFrame, fps), out: toMicroseconds(item.outFrame, fps) };
-        });
-        return { ...layer, items };
+    /** The only place that works out the output, and start, in and out of every clip. */
+    function settle(project) {
+        const next = { ...project, output: outputFor(project) };
+        const { clips } = layout(next);
+        const timed = (item, start) => {
+            const media = mediaOf(next, item);
+            return media ? { ...item, start, in: toMicroseconds(item.inFrame, media.fps), out: toMicroseconds(item.outFrame, media.fps) } : item;
+        };
+        const layers = next.layers.map(layer => ({
+            ...layer, items: layer.main ? clips.map(({ clip, start }) => timed(clip, toMicroseconds(start, next.output.fps))) : layer.items.map(item => timed(item, item.start)),
+        }));
+        return { ...next, layers };
     }
 
-    const replaceLayer = (project, old, layer) => ({ ...project, layers: project.layers.map(other => (other === old ? withTimes(project, layer) : other)) });
+    const replaceLayer = (project, old, layer) => settle({ ...project, layers: project.layers.map(other => (other === old ? layer : other)) });
+
+    /** Facts that a file has besides its frames. Other ones here never change a cut. */
+    const FACTS = { displayWidth: 0, displayHeight: 0, sampleRate: 0, channels: 0, layout: '', hdr: false };
+    const asMedia = (found, id) => {
+        const known = Object.fromEntries(Object.entries(FACTS).map(([key, value]) => [key, found[key] ?? value]));
+        return {
+            ...found, ...known, id, kind: found.kind || 'video', displayWidth: known.displayWidth || found.width, displayHeight: known.displayHeight || found.height,
+            duration: found.kind === 'sound' ? found.duration : toMicroseconds(found.frames, found.fps),
+        };
+    };
 
     /** One video, whole and in the main layer. media has no id yet. */
     function create(media) {
-        const project = {
+        return settle({
             version: VERSION, nextId: 4,
-            output: { width: media.width, height: media.height, fps: media.fps },
-            media: [{ ...media, id: 'm1', kind: 'video', duration: toMicroseconds(media.frames, media.fps) }],
-            layers: [],
-        };
-        const layer = {
-            id: 'l2', type: 'video', main: true, name: 'Video', muted: false, hidden: false, locked: false,
-            items: [{ id: 'i3', mediaId: 'm1', inFrame: 0, outFrame: media.frames }],
-        };
-        return { ...project, layers: [withTimes(project, layer)] };
+            output: { width: media.width, height: media.height, fps: media.fps, pickedSize: '', pickedFps: '' },
+            media: [asMedia(media, 'm1')],
+            layers: [{
+                id: 'l2', type: 'video', main: true, name: 'Video', muted: false, hidden: false, locked: false,
+                items: [{ id: 'i3', mediaId: 'm1', inFrame: 0, outFrame: media.frames }],
+            }],
+        });
     }
+
+    /** A project of an older version, with what it did not know yet. */
+    const upgrade = (project) => (project.version !== 1 ? project : {
+        ...project, version: VERSION, output: { ...project.output, pickedSize: '', pickedFps: '' }, media: project.media.map(media => asMedia(media, media.id)),
+    });
 
     // ─── Edits ──────────────────────────────────────────────────────
     const refuse = (project, problem) => ({ project, problem });
@@ -142,41 +267,78 @@ const VideoForgeProject = (() => {
         return { project: replaceLayer(project, layer, { ...layer, items }), problem: null };
     }
 
+    // ─── Several files ──────────────────────────────────────────────
+    /** Put a whole video in the main layer. index: its place, the end if there is none. */
+    function insert(project, mediaId, index = Infinity) {
+        const layer = mainLayer(project);
+        const media = project.media.find(({ id }) => id === mediaId);
+        if (!media) return refuse(project, 'This file is not in Media.');
+        if (media.kind === 'sound') return refuse(project, 'Sound layers are coming in a later version. This file cannot be added yet.');
+        if (layer.locked) return refuse(project, `The layer ${layer.name} is locked.`);
+        const items = [...layer.items];
+        items.splice(Math.max(0, Math.min(items.length, index)), 0, { id: `i${project.nextId}`, mediaId, inFrame: 0, outFrame: media.frames });
+        return { project: { ...replaceLayer(project, layer, { ...layer, items }), nextId: project.nextId + 1 }, problem: null };
+    }
+
+    /** The timeline has only this video now, whole. */
+    const showOnly = (project, mediaId) => insert(replaceLayer(project, mainLayer(project), { ...mainLayer(project), items: [] }), mediaId);
+
+    /** Take a file and all its clips out. */
+    const removeMedia = (project, mediaId) => settle({
+        ...project, media: project.media.filter(({ id }) => id !== mediaId),
+        layers: project.layers.map(layer => ({ ...layer, items: layer.items.filter(item => item.mediaId !== mediaId) })),
+    });
+
+    /** Choose the size ("1280x720") or the rate of one of the clips. Empty: the one of the first clip. */
+    const pickOutput = (project, picked) => ({ project: settle({ ...project, output: { ...project.output, ...picked } }), problem: null });
+
     // ─── Another numbering ──────────────────────────────────────────
     /** Clips that end after the last frame of their video. Only possible after renumber(). */
     const outsideOf = (project) => mainLayer(project).items.filter(item => item.outFrame > mediaOf(project, item).frames);
 
     /**
-     * Fit a project to a video that was counted again: { project, change }. found: { frames, fps, numbering, ... }.
+     * Fit a project to a video of it that was counted again: { project, change }. found: { frames, fps, numbering, ... }.
      * change is null if nothing is different, or says what: { before, after: { frames, fps }, outside: clips }.
      * Every clip stays. Its frames keep their numbers, or their times if the frame rate is another
      * one. What went up to the end of the video still does. A clip after the new end stays as it is.
      */
-    function renumber(project, found) {
-        const media = project.media[0];
+    function renumber(project, mediaId, found) {
+        const media = project.media.find(({ id }) => id === mediaId);
         const keys = ['frames', 'numbering', 'fps', 'width', 'height', 'hasSound'];
-        if (keys.every(key => media[key] === found[key])) return { project, change: null };
+        const isSame = (key) => found[key] === undefined || media[key] === found[key];
+        if ([...keys, ...Object.keys(FACTS)].every(isSame)) return { project, change: null };
+        const counted = asMedia({ ...media, ...Object.fromEntries([...keys, ...Object.keys(FACTS)].filter(key => key in found).map(key => [key, found[key]])) }, mediaId);
+        const withMedia = { ...project, media: project.media.map(other => (other === media ? counted : other)) };
+        if (keys.every(isSame)) return { project: settle(withMedia), change: null };
         const [old, now] = [parseFps(media.fps), parseFps(found.fps)];
         const [up, down] = [old.den * now.num, old.num * now.den];
         const place = (frame) => (up === down ? frame : Math.round(frame * up / down));
         const fit = (item) => {
-            if (item.mediaId !== media.id) return item;
+            if (item.mediaId !== mediaId) return item;
             const inFrame = place(item.inFrame);
             const toEnd = item.outFrame === media.frames && inFrame < found.frames;
             return { ...item, inFrame, outFrame: toEnd ? found.frames : Math.max(inFrame + 1, place(item.outFrame)) };
         };
-        const { width, height, fps } = found;
-        const next = {
-            ...project, output: { width, height, fps },
-            media: [{ ...media, ...Object.fromEntries(keys.map(key => [key, found[key]])), duration: toMicroseconds(found.frames, fps) }, ...project.media.slice(1)],
-        };
-        const result = { ...next, layers: project.layers.map(layer => withTimes(next, { ...layer, items: layer.items.map(fit) })) };
-        return { project: result, change: { before: { frames: media.frames, fps: media.fps }, after: { frames: found.frames, fps }, outside: outsideOf(result).length } };
+        const result = settle({ ...withMedia, layers: project.layers.map(layer => ({ ...layer, items: layer.items.map(fit) })) });
+        const outside = outsideOf(result).filter(item => item.mediaId === mediaId).length;
+        return { project: result, change: { name: media.name, before: { frames: media.frames, fps: media.fps }, after: { frames: found.frames, fps: found.fps }, outside } };
     }
 
     // ─── Undo and redo ──────────────────────────────────────────────
     // { past, present, future, dragStart }. dragStart: the project before a drag that has not ended.
     const createHistory = (project) => ({ past: [], present: project, future: [], dragStart: null });
+
+    /** Change what is no edit, such as the facts of a file, in every step. */
+    const everywhere = (history, change) => ({
+        past: history.past.map(change), present: change(history.present), future: history.future.map(change), dragStart: history.dragStart && change(history.dragStart),
+    });
+
+    /** A new file in Media. That is no step, so undo never takes it away: { history, id }. */
+    function addMedia(history, media) {
+        const next = Math.max(...[...history.past, history.present, ...history.future].map(({ nextId }) => nextId));
+        const id = `m${next}`;
+        return { id, history: everywhere(history, project => ({ ...project, nextId: next + 1, media: [...project.media, asMedia(media, id)] })) };
+    }
 
     /** Show a change while the user drags. It is no step of its own. */
     const drag = (history, project) => ({ ...history, present: project, dragStart: history.dragStart || history.present });
@@ -218,6 +380,22 @@ const VideoForgeProject = (() => {
         return parts;
     }
 
+    /**
+     * How a join is put together, for the export and the player: the kept parts with their places,
+     * see placeClips(). early: seconds from the exact start of a part to its first frame.
+     */
+    function placedParts(project) {
+        const parts = keptParts(project);
+        const placed = placeClips(project, parts.map(part => ({ mediaId: part.mediaId, inFrame: part.in, outFrame: part.out })), project.output.fps);
+        return placed.clips.map(({ clip, ...place }, i) => ({ ...parts[i], ...place }));
+    }
+
+    /** Nothing that would be missed: one whole video, as after an import. Files that wait in Media do not count. */
+    function isUntouched(project) {
+        const { items } = mainLayer(project);
+        return items.length === 1 && isUnedited(project);
+    }
+
     /** One whole video. It is exported without any cutting. */
     function isUnedited(project) {
         const parts = keptParts(project);
@@ -234,12 +412,15 @@ const VideoForgeProject = (() => {
         if (main.hidden || main.muted) return 'This version cannot export a hidden or muted video layer.';
         if (outsideOf(project).length) return 'A clip lies after the end of its video. Trim or delete it first.';
         if (!main.items.length) return 'The timeline is empty, so there is nothing to export.';
-        if (new Set(main.items.map(item => item.mediaId)).size > 1) return 'This version cannot join different videos.';
         const extra = main.items.flatMap(item => Object.keys(item)).find(key => !ITEM_KEYS.includes(key));
         if (extra) return `This version cannot export the clip setting ${extra}.`;
-        const { width, height, fps } = mediaOf(project, main.items[0]);
-        const { output } = project;
-        if (output.width !== width || output.height !== height || output.fps !== fps) return 'This version cannot change the size or frame rate of a project.';
+        const wanted = outputFor(project);
+        if (['width', 'height', 'fps'].some(key => project.output[key] !== wanted[key])) return 'This version cannot change the size or frame rate of a project.';
+        if (!isJoin(project)) return null;
+        const hdr = usedMedia(project).find(media => media.hdr);
+        if (hdr) return `${hdr.name} is an HDR video. This version cannot join HDR with other videos. Export it on its own.`;
+        const short = placedParts(project).find(({ length }) => !length);
+        if (short) return `A clip of ${project.media.find(({ id }) => id === short.mediaId).name} is too short for the frame rate of the export. Make it longer or delete it.`;
         return null;
     }
 
@@ -259,8 +440,13 @@ const VideoForgeProject = (() => {
         if (!isCount(project.nextId)) return 'The project is damaged.';
         if (!isObject(output) || !isCount(output.width, 100000) || !isCount(output.height, 100000) || !isFps(output.fps)) return 'The output size or frame rate of the project is not valid.';
         if (!Array.isArray(media) || !media.length || media.length > MAX_ITEMS || !media.every(isObject) || !isUnique(media)) return 'The list of videos in the project is not valid.';
-        for (const { id, name, frames, numbering, fps, width, height } of media) {
-            if (![id, name, numbering].every(isText) || !isCount(frames) || !isFps(fps) || !isCount(width, 100000) || !isCount(height, 100000)) return 'A video in the project is not valid.';
+        const { pickedSize, pickedFps } = output;
+        if (typeof pickedSize !== 'string' || !/^(\d{1,6}x\d{1,6})?$/.test(pickedSize) || (pickedFps !== '' && !isFps(pickedFps))) return 'The output size or frame rate of the project is not valid.';
+        for (const { id, name, kind, frames, numbering, fps, width, height, displayWidth, displayHeight, sampleRate, channels, layout, hdr } of media) {
+            if (kind === 'sound' && isText(id) && isText(name)) continue;
+            if (![sampleRate, channels].every(value => Number.isInteger(value) && value >= 0) || typeof layout !== 'string' || !/^[\w.()]{0,60}$/.test(layout) || typeof hdr !== 'boolean') return 'A video in the project is not valid.';
+            if (![displayWidth, displayHeight].every(value => isCount(value, 100000))) return 'A video in the project is not valid.';
+            if (kind !== 'video' || ![id, name, numbering].every(isText) || !isCount(frames) || !isFps(fps) || !isCount(width, 100000) || !isCount(height, 100000)) return 'A video in the project is not valid.';
         }
         if (!Array.isArray(layers) || layers.length > MAX_ITEMS || !layers.every(isObject) || !isUnique(layers)) return 'The layers of the project are not valid.';
         if (layers.filter(layer => layer.main).length !== 1) return 'The project needs one main video layer.';
@@ -276,7 +462,7 @@ const VideoForgeProject = (() => {
             if (!isText(item.id)) return 'A clip in the project is not valid.';
             if (item.mediaId === undefined && !mainLayer(project).items.includes(item)) continue; // text or a shape
             const source = mediaOf(project, item);
-            if (!source) return 'A clip in the project has no video.';
+            if (!source || source.kind === 'sound') return 'A clip in the project has no video.';
             const { inFrame, outFrame } = item;
             if (!Number.isInteger(inFrame) || !isCount(outFrame) || inFrame < 0 || outFrame <= inFrame || (outFrame > source.frames && !allowOutside)) return 'A clip in the project is outside its video.';
         }
@@ -284,14 +470,13 @@ const VideoForgeProject = (() => {
     }
 
     /** A valid project with every time calculated again from its frames. */
-    const normalize = (project) => ({
-        ...project, layers: project.layers.map(layer => (layer.items.every(item => mediaOf(project, item)) ? withTimes(project, layer) : layer)),
-    });
+    const normalize = (project) => settle(project);
 
     return {
-        VERSION, LAYER_TYPES, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, totalFrames, duration, find, frameAt,
-        create, trim, split, remove, move, createHistory, drag, commit, cancelDrag, undo, redo, renumber, outsideOf,
-        keptParts, isUnedited, exportProblem, validate, normalize,
+        VERSION, LAYER_TYPES, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, totalFrames, duration, find, frameAt, layout, placeOfItem,
+        create, upgrade, trim, split, remove, move, insert, showOnly, removeMedia, pickOutput,
+        createHistory, everywhere, addMedia, drag, commit, cancelDrag, undo, redo, renumber, outsideOf,
+        usedMedia, isJoin, fitInto, soundFor, differences, keptParts, placedParts, isUnedited, isUntouched, exportProblem, validate, normalize,
     };
 })();
 

@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('crypto');
 const files = require('./project-file');
+const { usedMedia } = require('./public/project');
 const { createAutosave } = require('./autosave');
 const { plainError } = require('./storage');
 
@@ -137,7 +138,7 @@ function createProjects({ dir, server, recent, dialogs, askNetwork, onProblem, d
             picked = null;
             if (!target) {
                 contentOf(data, null); // learns where the video is, for the suggestion
-                const video = videos.get(data.project.media[0].id);
+                const video = videos.get((usedMedia(data.project)[0] || data.project.media[0]).id);
                 const chosen = await dialogs.save(current?.path || path.join(path.dirname(video.path), nameOf(video.path) + files.ENDING));
                 if (!chosen) return { cancelled: true };
                 target = files.withEnding(chosen);
