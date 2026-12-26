@@ -266,12 +266,14 @@ test('a disc with wrong times keeps its length and stays in sync', async () => {
     }
 });
 
-test('a good disc gets no extra options', async () => {
+test('a good disc gets no extra options, only its missing colour tags', async () => {
     const file = flashes('good.dat');
     for (const [format, encoder] of EXPORTS) {
         await exportFile(file, { format, encoder, outputName: 'good' });
         const args = argsOf(format);
-        for (const option of ['-copyts', '-af', '-vf', '-filter:v', '-max_error_rate', '-drop_changed:a']) assert.ok(!args.includes(option), args.join(' '));
+        const filters = args.flatMap((arg, i) => (arg === '-vf' ? [args[i + 1]] : []));
+        assert.deepEqual(filters, format === 'mp3' ? [] : ['setparams=color_primaries=bt470bg:color_trc=smpte170m:colorspace=bt470bg']);
+        for (const option of ['-copyts', '-af', '-filter:v', '-max_error_rate', '-drop_changed:a']) assert.ok(!args.includes(option), args.join(' '));
     }
 });
 
@@ -330,4 +332,51 @@ for (const [name, sar, whiteFrom] of [['16:9', '64/45', 0], ['4:3', '16/15', 240
 test('GIFs of DVD video keep their shape', async () => {
     const { video } = await exportFile(path.join(root, 'dvd-0.mpg'), { format: 'gif' });
     assert.deepEqual([video.width, video.height], [480, 270]);
+});
+
+// ─── Colours ────────────────────────────────────────────────────────
+const tagsOf = ({ color_primaries: primaries, color_transfer: transfer, color_space: space }) => [primaries, transfer, space];
+const PAL = ['bt470bg', 'smpte170m', 'bt470bg'];
+const NTSC = ['smpte170m', 'smpte170m', 'smpte170m'];
+const HD = ['bt709', 'bt709', 'bt709'];
+const NONE = [undefined, undefined, undefined];
+const pictureHash = (...input) => String(ffmpeg(...input, '-map', '0:v', '-f', 'md5', '-'));
+const bars = (size, rate, seconds = 0.4) => ['-f', 'lavfi', '-i', `testsrc2=s=${size}:r=${rate}:d=${seconds}`, '-vf', 'scale=out_color_matrix=bt601,format=yuv420p,setparams=colorspace=unknown'];
+
+for (const [name, tags, input] of [
+    ['VCD, PAL', PAL, [...bars('352x288', 25), '-c:v', 'mpeg1video']],
+    ['DVD, NTSC', NTSC, [...bars('720x480', '30000/1001'), '-c:v', 'mpeg2video']],
+    ['other size, 25 fps', PAL, [...bars('640x360', 25), '-c:v', 'mpeg4']],
+]) {
+    test(`an export without colour tags gets them, and the same picture: ${name}`, async () => {
+        const file = make(`untagged-${name.replace(/\W/g, '')}.avi`, ...input);
+        assert.deepEqual(tagsOf(probe(file).streams[0]), NONE);
+        const plain = make('plain.mp4', '-i', file, '-c:v', 'libx264', '-crf', '23', '-preset', 'fast', '-pix_fmt', 'yuv420p');
+        const { job, video } = await exportFile(file, { encoder: 'cpu' });
+        assert.deepEqual(tagsOf(video), tags);
+        assert.equal(pictureHash('-i', job.outputPath), pictureHash('-i', plain));
+        for (const format of ['mkv', 'webm', 'mpeg']) assert.deepEqual(tagsOf((await exportFile(file, { format, encoder: 'cpu' })).video), tags, format);
+        assert.deepEqual(tagsOf((await exportFile(file, { resolution: '854x480' })).video), tags);
+    });
+}
+
+test('SD without colour tags keeps its colours when it becomes HD', async () => {
+    const colours = [[200, 40, 40], [40, 200, 40], [40, 40, 200], [224, 172, 140], [128, 128, 128]];
+    for (const [i, colour] of colours.entries()) {
+        const hex = Buffer.from(colour).toString('hex');
+        const file = make(`colour-${i}.mpg`, '-f', 'lavfi', '-i', `color=0x${hex}:s=720x576:r=25:d=0.2,format=rgb24`, '-vf', 'scale=out_color_matrix=bt601,format=yuv420p,setparams=colorspace=unknown', '-c:v', 'mpeg2video', '-q:v', '2');
+        const { job, video } = await exportFile(file, { resolution: '1920x1080', encoder: 'cpu', quality: 'high' });
+        assert.deepEqual(tagsOf(video), HD);
+        const shown = [...ffmpeg('-i', job.outputPath, '-frames:v', '1', '-vf', 'crop=2:2,scale=in_color_matrix=bt709,format=rgb24', '-f', 'rawvideo', '-').subarray(0, 3)];
+        assert.ok(shown.every((value, k) => Math.abs(value - colour[k]) <= 5), `${colour} became ${shown}`);
+    }
+});
+
+test('colour tags of the source stay, and HD without tags gets none', async () => {
+    const tagged = make('tagged.mpg', ...bars('720x576', 25), '-c:v', 'mpeg2video', '-color_primaries', 'bt470bg', '-color_trc', 'gamma28', '-colorspace', 'bt470bg');
+    const before = tagsOf(probe(tagged).streams[0]);
+    assert.notDeepEqual(before, NONE);
+    assert.deepEqual(tagsOf((await exportFile(tagged, { encoder: 'cpu' })).video), before);
+    const hd = make('untagged-hd.mp4', '-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=25:d=0.4', ...X264);
+    assert.deepEqual(tagsOf((await exportFile(hd, { encoder: 'cpu' })).video), NONE);
 });

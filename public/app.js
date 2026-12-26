@@ -757,7 +757,7 @@ const PRESETS = [
 ];
 
 function applyPreset([name, , values]) {
-    Object.assign(options, { deinterlace: false, look: 'sharp' }, values); // sharp: a preset without a look is from before there were looks
+    Object.assign(options, { deinterlace: false }, values); // everything else stays, such as the look
     settingsChanged();
     showToast(`Preset: ${name}`);
 }

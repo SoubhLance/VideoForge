@@ -130,7 +130,9 @@ for (const [name, parts] of Object.entries(MOVED)) {
     test(`moved clips are exported in their new order: ${CASES[name][0]}`, async () => {
         const opened = await open(clips[name]);
         const project = arrange(opened.project, parts);
-        check(await exportProject(opened, project, { format: 'mp4' }), opened, parts);
+        const plain = await exportProject(opened, project, { format: 'mp4' });
+        check(plain, opened, parts);
+        assert.equal(probe(plain.outputPath).streams.find(s => s.codec_type === 'video').color_space, 'bt470bg'); // the clips are 288 lines high and have no colour tags
         check(await exportProject(opened, project, { upscale: true, upscaleMode: '2x', aiModel: 'animation', deinterlace: true, denoise: true }), opened, parts);
     });
 }

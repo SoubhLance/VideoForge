@@ -969,12 +969,13 @@ app.post('/api/convert', (req, res) => {
     const ai = aiStatus; // a new GPU check must not change a waiting job
     job.finished = queue.add(job, () => runJob(job, partPath, async () => {
         const gpuEncoders = encoder === 'gpu' ? await encoderCheck : [];
+        const colours = useAI || !settings.vcodec ? null : await missingColours(job.inputPath, resolution);
         if (cut.clips) {
             return runCut(job, cut, {
-                useAI, ai, gpuEncoders, format, settings, resolution, upscale, upscaleMode, aiModel, look, deinterlace, denoise, sharpen, partPath
+                useAI, ai, gpuEncoders, format, settings, resolution, colours, upscale, upscaleMode, aiModel, look, deinterlace, denoise, sharpen, partPath
             });
         }
-        if (!useAI) return runFFmpegPipeline(job, { format, resolution, upscale, upscaleMode, deinterlace, sharpen, settings, partPath, gpuEncoders });
+        if (!useAI) return runFFmpegPipeline(job, { format, resolution, colours, upscale, upscaleMode, deinterlace, sharpen, settings, partPath, gpuEncoders });
         return aiUpscaler.processVideoWithAI(job, {
             ai, ffmpegPath: ffmpegBinary, gpuEncoders, format, settings, resolution,
             scale: AI_SCALES[upscaleMode], model: aiModel, look, deinterlace, denoise, partPath
@@ -1182,9 +1183,31 @@ function longestSide(inputPath, resolution) {
     });
 }
 
+/**
+ * Old discs do not say which colours they use, and a player that guesses wrong shows them a bit off.
+ * Returns the tags for the export of an SD video without any: { space, primaries, transfer, convert }.
+ * convert: it becomes HD, where players expect BT.709. Null: the export keeps what the source says.
+ */
+async function missingColours(inputPath, resolution) {
+    try {
+        const [source, { format, space, primaries, transfer }] = await Promise.all([aiUpscaler.probeSource(inputPath), aiUpscaler.probeColours(inputPath)]);
+        const isYuv = /^(yuv|nv)/.test(format);
+        if (space || primaries || transfer || !isYuv || source.matrix !== 'bt601') return null;
+        if (resolution !== 'source' && Number(resolution.split('x')[1]) >= 720) {
+            return { space: 'bt709', primaries: 'bt709', transfer: 'bt709', convert: true };
+        }
+        const { height, fps } = source;
+        const isPal = [288, 576].includes(height) || (![240, 480].includes(height) && [25, 50].includes(aiUpscaler.toNumber(fps)));
+        const type = isPal ? 'bt470bg' : 'smpte170m';
+        return { space: type, primaries: type, transfer: 'smpte170m', convert: false }; // BT.601 has one transfer for both
+    } catch (e) {
+        return null; // FFmpeg says what is wrong with the file
+    }
+}
+
 /** Pictures of a GIF, or the filters of a video. Cut and uncut exports use the same ones. */
 function videoFilters(options) {
-    const { format, resolution, upscale, upscaleMode } = options;
+    const { format, resolution, colours, upscale, upscaleMode } = options;
     if (format === 'gif') return ["fps=10,scale=480:'trunc(480/dar)':flags=lanczos,setsar=1"];
     const filters = [];
 
@@ -1198,7 +1221,8 @@ function videoFilters(options) {
         // 'dar' is the shape the video is shown in. DVD and VCD pixels are not
         // square, so using the stored width and height would distort them.
         const [w, h] = resolution.split('x');
-        filters.push(`scale='trunc(min(${w},${h}*dar)/2)*2':'trunc(min(${h},${w}/dar)/2)*2',setsar=1,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2`);
+        const convert = colours?.convert ? ':in_color_matrix=bt601:out_color_matrix=bt709' : '';
+        filters.push(`scale='trunc(min(${w},${h}*dar)/2)*2':'trunc(min(${h},${w}/dar)/2)*2'${convert},setsar=1,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2`);
     }
 
     // FFmpeg filters. 2x and 4x always use the AI pipeline.
@@ -1210,6 +1234,7 @@ function videoFilters(options) {
             filters.push('unsharp=5:5:1.5:5:5:0.5');
         }
     }
+    if (colours) filters.push(`setparams=color_primaries=${colours.primaries}:color_trc=${colours.transfer}:colorspace=${colours.space}`);
     return filters;
 }
 

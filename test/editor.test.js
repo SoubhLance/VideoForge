@@ -178,3 +178,15 @@ test('a player that cannot show the original gets a copy, and the edit stays', a
     for (let i = 0; i < 2; i++) { editor.playerFailed(); await new Promise(resolve => setTimeout(resolve, 20)); }
     assert.equal(editor.state, 'error');
 });
+
+test('a preset keeps the look of AI upscale', () => {
+    const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+    const part = app.slice(app.indexOf('const PRESETS'), app.indexOf('function presetsPage'));
+    for (const look of ['natural', 'balanced', 'sharp']) {
+        const options = { look, deinterlace: true };
+        const presets = vm.runInNewContext(`${part}\nPRESETS.forEach(preset => { applyPreset(preset); looks.push(options.look); }); PRESETS;`,
+            { options, looks: [], settingsChanged() {}, showToast() {} });
+        assert.ok(presets.length > 0);
+        assert.equal(options.look, look);
+    }
+});
