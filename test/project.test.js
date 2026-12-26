@@ -200,7 +200,7 @@ test('a project from outside is checked, and its times are calculated again', ()
     const good = P.create(media());
     const change = (edit) => { const copy = structuredClone(good); edit(copy); return P.validate(copy); };
     for (const bad of [null, 5, 'x', [], {}]) assert.ok(P.validate(bad));
-    assert.match(change((p) => { p.version = 3; }), /newer/);
+    assert.match(change((p) => { p.version = 4; }), /newer/);
     const wrong = [
         p => { delete p.version; }, p => { p.nextId = -1; }, p => { p.output = null; }, p => { p.output.fps = '25;rm'; }, p => { p.output.fps = '25/0'; },
         p => { p.media = []; }, p => { p.media[0].frames = 1.5; }, p => { p.media[0].numbering = ''; }, p => { p.media.push(p.media[0]); },
@@ -292,10 +292,37 @@ test('files that wait in Media change nothing, and undo never takes them away', 
     assert.match(P.insert(sound.history.present, sound.id).problem, /later version/);
 });
 
+test('ratio and resolution give even sizes that are never too large', () => {
+    const file = (displayWidth, displayHeight) => P.create({ ...media(), width: displayWidth, height: displayHeight, displayWidth, displayHeight });
+    const size = (project, output, target) => Object.values(P.frameSize(P.pickOutput(project, output).project, target)).join('x');
+    const hd = file(1920, 1080);
+    const fill = { picture: 'fill' };
+    assert.deepEqual(['9:16', '1:1', '2.35:1', '16:9'].map(ratio => size(hd, { ratio, ...fill })), ['608x1080', '1080x1080', '1920x818', '1920x1080']);
+    assert.deepEqual(['9:16', '1:1', '2.35:1'].map(ratio => size(hd, { ratio })), ['1920x3414', '1920x1920', '2538x1080']);
+    const box = { resolution: '1920x1080', scale: 2 };
+    assert.deepEqual(['9:16', '1:1', '2.35:1', 'original'].map(ratio => size(hd, { ratio, ...fill }, box)), ['1080x1920', '1080x1080', '1920x816', '1920x1080']);
+    for (const [w, h] of [[352, 288], [353, 241], [768, 576], [1080, 1920], [4096, 2160]]) {
+        for (const ratio of Object.keys(P.RATIOS).slice(1)) for (const picture of P.PICTURES) for (const resolution of ['source', '854x480', '1280x720', '3840x2160']) {
+            const { width, height } = P.frameSize(P.pickOutput(file(w, h), { ratio, picture }).project, { resolution });
+            assert.ok(width % 2 === 0 && height % 2 === 0, `${width}x${height}`);
+            assert.ok(Math.abs(width / height / P.RATIOS[ratio] - 1) < 0.01, `${ratio}: ${width}x${height}`);
+            if (resolution === 'source') continue;
+            const [long, short] = resolution.split('x').map(Number);
+            assert.ok(Math.max(width, height) <= long && Math.min(width, height) <= short);
+        }
+    }
+    assert.equal(P.isUntouched(P.pickOutput(hd, { ratio: '1:1' }).project), false);
+    assert.match(P.validate(P.pickOutput(hd, { ratio: '4:1' }).project), /ratio/);
+    assert.match(P.validate(P.pickOutput(hd, { ratio: 'toString' }).project), /ratio/);
+});
+
 test('a project of the version before gets what it did not know', () => {
     const { displayWidth, displayHeight, sampleRate, channels, layout, hdr, ...known } = P.create(media()).media[0];
     const old = { ...P.create(media()), version: 1, output: { width: 352, height: 288, fps: '25/1' }, media: [known] };
     assert.equal(P.validate(P.upgrade(old)), null);
+    const { ratio, picture, ...output } = P.create(media()).output; // version 2 had no ratio
+    const two = P.upgrade({ ...P.create(media()), version: 2, output: { ...output, pickedSize: '1x1' } });
+    assert.deepEqual([P.validate(two), two.output.ratio, two.output.picture, two.output.pickedSize], [null, 'original', 'fit', '1x1']);
     const facts = { ...known, displayWidth: 384, displayHeight: 288, sampleRate: 44100, channels: 2, layout: 'stereo', hdr: false };
     const { project, change } = P.renumber(P.upgrade(old), 'm1', facts);
     assert.equal(change, null); // nothing the user has to know

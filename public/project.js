@@ -7,7 +7,8 @@
  * be done, problem says why and the project is the same object as before.
  *
  * Project: { version, nextId, output, media: [...], layers: [...] }
- * Output:  { width, height, fps, pickedSize, pickedFps }. It follows the first clip, see outputFor().
+ * Output:  { width, height, fps, pickedSize, pickedFps, ratio, picture }. It follows the first clip, see outputFor().
+ *          ratio and picture change the shape of the export, see frameSize() and place().
  * Media:   { id, path, name, kind, duration, width, height, fps, frames, numbering, hasSound, size, modified,
  *            displayWidth, displayHeight, sampleRate, channels, layout, hdr }. A sound file has no frames.
  * Layer:   { id, type, main, name, muted, hidden, locked, items: [...] }, front first
@@ -17,7 +18,10 @@
  * another frame rate repeats or leaves out pictures. layout() is the only place that decides which.
  */
 const VideoForgeProject = (() => {
-    const VERSION = 2; // 1: one video, without the facts from displayWidth on
+    const VERSION = 3; // 1: one video, without the facts from displayWidth on. 2: without ratio and picture
+    const RATIOS = { original: null, '16:9': 16 / 9, '1:1': 1, '9:16': 9 / 16, '2.35:1': 2.35 };
+    const PICTURES = ['fit', 'fill', 'stretch'];
+    const MAX_SIDE = 16384; // what the encoders can do
     const LAYER_TYPES = ['video', 'text', 'shape', 'drawing', 'sound'];
     const MAX_ITEMS = 10000;
     const MAX_FRAMES = 1e8; // more than 9 days at 120 fps
@@ -131,13 +135,56 @@ const VideoForgeProject = (() => {
         return { ...output, width, height, fps: used.some(({ fps }) => fps === output.pickedFps) ? output.pickedFps : first.fps };
     }
 
-    /** The picture of a file inside a join, with the shape that people see: { size, width, height, x, y } */
-    function fitInto({ width, height }, { displayWidth, displayHeight }) {
-        const even = (n) => Math.max(2, Math.round(n / 2) * 2);
-        const middle = (space) => 2 * Math.floor(space / 4); // colours have half the size, so an odd place would blur the edge
+    const even = (n) => Math.max(2, Math.round(n / 2) * 2);
+
+    /**
+     * Where the picture of a file is inside the result, with the shape that people see: { size, width, height, x, y }.
+     * fit: all of it, with black bars. fill: larger than the result, so x and y can be negative. stretch: another shape.
+     */
+    function place({ width, height }, { displayWidth, displayHeight }, picture = 'fit') {
+        const middle = (space) => 2 * Math.floor(space / 4) || 0; // colours have half the size, so an odd place would blur the edge
+        const size = { width, height };
+        if (picture === 'stretch') return { size, width, height, x: 0, y: 0 };
         const shape = displayWidth / displayHeight;
-        const fit = { width: Math.min(width, even(height * shape)), height: Math.min(height, even(width / shape)) };
-        return { size: { width, height }, ...fit, x: middle(width - fit.width), y: middle(height - fit.height) };
+        const limit = picture === 'fill' ? Math.max : Math.min;
+        const fit = { width: limit(width, even(height * shape)), height: limit(height, even(width / shape)) };
+        return { size, ...fit, x: middle(width - fit.width), y: middle(height - fit.height) };
+    }
+
+    /** The size before ratio and resolution: of the join, or of the only file as people see it. */
+    function baseSize(project) {
+        const used = usedMedia(project);
+        if (used.length !== 1) return { width: project.output.width, height: project.output.height };
+        return { width: used[0].displayWidth, height: used[0].displayHeight };
+    }
+
+    /**
+     * Width and height of the exported picture. target: { resolution: 'source' or '1920x1080', scale: of the AI }.
+     * Another ratio keeps every pixel of the first picture at its size: black bars or a stretch make the frame
+     * larger, and fill makes it smaller. A resolution is the most that is allowed, turned upright for tall ratios.
+     */
+    function frameSize(project, { resolution = 'source', scale = 1 } = {}) {
+        const ratio = RATIOS[project.output.ratio];
+        const base = baseSize(project);
+        const [width, height] = resolution === 'source' ? [base.width * scale, base.height * scale] : resolution.split('x').map(Number);
+        if (!ratio) return { width, height };
+        if (resolution !== 'source') {
+            const box = ratio < 1 ? { width: Math.min(width, height), height: Math.max(width, height) } : { width, height };
+            const inside = (n) => Math.max(2, 2 * Math.floor(n / 2 + 1e-6)); // never more than allowed
+            return { width: Math.min(box.width, inside(box.height * ratio)), height: Math.min(box.height, inside(box.width / ratio)) };
+        }
+        const isWider = width / height > ratio;
+        const keepsWidth = project.output.picture === 'fill' ? !isWider : isWider;
+        return keepsWidth ? { width: even(width), height: even(width / ratio) } : { width: even(height * ratio), height: even(height) };
+    }
+
+    /** Do ratio and picture change anything for a single file? If not, it is exported like before there were any. */
+    function isFramed(project, target = {}) {
+        const { ratio, picture } = project.output;
+        const used = usedMedia(project);
+        if (used.length !== 1 || (ratio === 'original' && picture === 'fit')) return false;
+        const [size, usual] = [frameSize(project, target), frameSize({ ...project, output: { ...project.output, ratio: 'original' } }, target)];
+        return JSON.stringify(place(size, used[0], picture)) !== JSON.stringify(place(usual, used[0]));
     }
 
     /** One format for all the sound: { sampleRate, layout, channels }, or null without any. */
@@ -198,7 +245,7 @@ const VideoForgeProject = (() => {
     function create(media) {
         return settle({
             version: VERSION, nextId: 4,
-            output: { width: media.width, height: media.height, fps: media.fps, pickedSize: '', pickedFps: '' },
+            output: { width: media.width, height: media.height, fps: media.fps, pickedSize: '', pickedFps: '', ratio: 'original', picture: 'fit' },
             media: [asMedia(media, 'm1')],
             layers: [{
                 id: 'l2', type: 'video', main: true, name: 'Video', muted: false, hidden: false, locked: false,
@@ -208,9 +255,12 @@ const VideoForgeProject = (() => {
     }
 
     /** A project of an older version, with what it did not know yet. */
-    const upgrade = (project) => (project.version !== 1 ? project : {
-        ...project, version: VERSION, output: { ...project.output, pickedSize: '', pickedFps: '' }, media: project.media.map(media => asMedia(media, media.id)),
-    });
+    function upgrade(project) {
+        if (![1, 2].includes(project.version)) return project;
+        const picked = project.version === 1 ? { pickedSize: '', pickedFps: '' } : {};
+        const media = project.version === 1 ? project.media.map(one => asMedia(one, one.id)) : project.media;
+        return { ...project, version: VERSION, output: { ...project.output, ...picked, ratio: 'original', picture: 'fit' }, media };
+    }
 
     // ─── Edits ──────────────────────────────────────────────────────
     const refuse = (project, problem) => ({ project, problem });
@@ -289,7 +339,7 @@ const VideoForgeProject = (() => {
         layers: project.layers.map(layer => ({ ...layer, items: layer.items.filter(item => item.mediaId !== mediaId) })),
     });
 
-    /** Choose the size ("1280x720") or the rate of one of the clips. Empty: the one of the first clip. */
+    /** Choose the size ("1280x720") or the rate of one of the clips. Empty: the one of the first clip. Also ratio and picture. */
     const pickOutput = (project, picked) => ({ project: settle({ ...project, output: { ...project.output, ...picked } }), problem: null });
 
     // ─── Another numbering ──────────────────────────────────────────
@@ -392,11 +442,11 @@ const VideoForgeProject = (() => {
 
     /** Nothing that would be missed: one whole video, as after an import. Files that wait in Media do not count. */
     function isUntouched(project) {
-        const { items } = mainLayer(project);
-        return items.length === 1 && isUnedited(project);
+        const { ratio, picture } = project.output;
+        return mainLayer(project).items.length === 1 && isUnedited(project) && ratio === 'original' && picture === 'fit';
     }
 
-    /** One whole video. It is exported without any cutting. */
+    /** One whole video. It is exported without any cutting. Its ratio can be another one, see isFramed(). */
     function isUnedited(project) {
         const parts = keptParts(project);
         return project.layers.length === 1 && parts.length === 1 && parts[0].in === 0 && parts[0].out === project.media.find(({ id }) => id === parts[0].mediaId).frames;
@@ -404,8 +454,8 @@ const VideoForgeProject = (() => {
 
     const ITEM_KEYS = ['id', 'mediaId', 'inFrame', 'outFrame', 'start', 'in', 'out'];
 
-    /** Why this version cannot export a valid project, or null. Nothing is ever left out silently. */
-    function exportProblem(project) {
+    /** Why this version cannot export a valid project, or null. Nothing is ever left out silently. target: see frameSize(), or null if only the sound is exported. */
+    function exportProblem(project, target = {}) {
         const main = mainLayer(project);
         const other = project.layers.find(layer => layer !== main && layer.items.length);
         if (other) return `This version cannot export the layer ${other.name}.`;
@@ -416,8 +466,11 @@ const VideoForgeProject = (() => {
         if (extra) return `This version cannot export the clip setting ${extra}.`;
         const wanted = outputFor(project);
         if (['width', 'height', 'fps'].some(key => project.output[key] !== wanted[key])) return 'This version cannot change the size or frame rate of a project.';
-        if (!isJoin(project)) return null;
+        if (!isJoin(project) && !(target && isFramed(project, target))) return null;
+        const { width, height } = frameSize(project, target || {});
+        if (target && Math.max(width, height) > MAX_SIDE) return `The result would be ${width} × ${height}, which is too large. Choose a Resolution under More options.`;
         const hdr = usedMedia(project).find(media => media.hdr);
+        if (hdr && !isJoin(project)) return `${hdr.name} is an HDR video. This version cannot change its ratio or picture. Choose Original and Fit.`;
         if (hdr) return `${hdr.name} is an HDR video. This version cannot join HDR with other videos. Export it on its own.`;
         const short = placedParts(project).find(({ length }) => !length);
         if (short) return `A clip of ${project.media.find(({ id }) => id === short.mediaId).name} is too short for the frame rate of the export. Make it longer or delete it.`;
@@ -440,7 +493,8 @@ const VideoForgeProject = (() => {
         if (!isCount(project.nextId)) return 'The project is damaged.';
         if (!isObject(output) || !isCount(output.width, 100000) || !isCount(output.height, 100000) || !isFps(output.fps)) return 'The output size or frame rate of the project is not valid.';
         if (!Array.isArray(media) || !media.length || media.length > MAX_ITEMS || !media.every(isObject) || !isUnique(media)) return 'The list of videos in the project is not valid.';
-        const { pickedSize, pickedFps } = output;
+        const { pickedSize, pickedFps, ratio, picture } = output;
+        if (typeof ratio !== 'string' || !Object.hasOwn(RATIOS, ratio) || !PICTURES.includes(picture)) return 'The ratio or picture setting of the project is not valid.';
         if (typeof pickedSize !== 'string' || !/^(\d{1,6}x\d{1,6})?$/.test(pickedSize) || (pickedFps !== '' && !isFps(pickedFps))) return 'The output size or frame rate of the project is not valid.';
         for (const { id, name, kind, frames, numbering, fps, width, height, displayWidth, displayHeight, sampleRate, channels, layout, hdr } of media) {
             if (kind === 'sound' && isText(id) && isText(name)) continue;
@@ -473,10 +527,10 @@ const VideoForgeProject = (() => {
     const normalize = (project) => settle(project);
 
     return {
-        VERSION, LAYER_TYPES, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, totalFrames, duration, find, frameAt, layout, placeOfItem,
+        VERSION, RATIOS, PICTURES, LAYER_TYPES, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, totalFrames, duration, find, frameAt, layout, placeOfItem,
         create, upgrade, trim, split, remove, move, insert, showOnly, removeMedia, pickOutput,
         createHistory, everywhere, addMedia, drag, commit, cancelDrag, undo, redo, renumber, outsideOf,
-        usedMedia, isJoin, fitInto, soundFor, differences, keptParts, placedParts, isUnedited, isUntouched, exportProblem, validate, normalize,
+        usedMedia, isJoin, place, baseSize, frameSize, isFramed, soundFor, differences, keptParts, placedParts, isUnedited, isUntouched, exportProblem, validate, normalize,
     };
 })();
 

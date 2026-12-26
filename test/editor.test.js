@@ -179,6 +179,26 @@ test('a player that cannot show the original gets a copy, and the edit stays', a
     assert.equal(editor.state, 'error');
 });
 
+test('ratio, picture and resolution move the picture, without stopping the playback', async () => {
+    const { editor } = await openEditor([{ ...READY, displayWidth: 384, displayHeight: 288 }]);
+    const fit = () => editor.cut.parts[0].source.fit;
+    const { parts } = editor.cut;
+    assert.deepEqual([fit(), editor.framed, editor.edited], [null, false, false]);
+    editor.toggle();
+    editor.pick({ ratio: '9:16', picture: 'fill' });
+    assert.deepEqual([editor.playing, editor.cut.parts === parts, editor.framed, editor.edited, editor.untouched], [true, true, true, false, false]);
+    assert.deepEqual([fit().size.width, fit().size.height, fit().x < 0], [162, 288, true]);
+    editor.setTarget({ resolution: '1280x720', scale: 2 }); // AI makes the same picture, only larger
+    assert.deepEqual([fit().size.width, fit().size.height, editor.playing], [720, 1280, true]);
+    editor.setTarget(null); // only the sound
+    assert.equal(editor.framed, false);
+    editor.setTarget({ resolution: 'source', scale: 1 });
+    editor.undo();
+    assert.deepEqual([fit(), editor.framed, editor.canUndo, editor.canRedo], [null, false, false, true]);
+    editor.redo();
+    assert.equal(editor.project.output.ratio, '9:16');
+});
+
 // ─── Several files ──────────────────────────────────────────────────
 const wait = () => new Promise(resolve => setTimeout(resolve, 20));
 const SMALL = { ...READY, frames: 90, fps: '30/1', width: 640, height: 360, displayWidth: 640, displayHeight: 360, duration: 3e6, sampleRate: 48000, channels: 2, layout: 'stereo', hdr: false };
@@ -189,8 +209,8 @@ async function openPage() {
     const { page, editor } = opened;
     const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
     const media = fs.readFileSync(path.join(__dirname, '..', 'public', 'media.js'), 'utf8');
-    Object.assign(page, { exported: new Set(), view: { media: undefined, open: false }, saved: false, shown: [], showView() {} });
-    vm.runInContext(`const work = { hasFile: () => saved }; const openInPlayer = file => shown.push(file.name);\n${app.slice(app.indexOf('function placeFile'), app.indexOf('/** Play the original of a file'))}\n${media.slice(media.indexOf('function openMedia'), media.indexOf('function setView'))}`, page);
+    Object.assign(page, { exported: new Set(), view: { media: undefined, open: false }, saved: false, shown: [], panels: { render() {} } });
+    vm.runInContext(`const work = { hasFile: () => saved }; const openInPlayer = file => shown.push(file.name);\n${app.slice(app.indexOf('function placeFile'), app.indexOf('/** Play the original of a file'))}\n${media.slice(media.indexOf('function openMedia'), media.indexOf('// ─── Media ──'))}`, page);
     const add = async (id, info = { video: {}, duration: 3 }, answer = SMALL) => {
         const real = page.getJson;
         page.getJson = async (url, body) => (url.startsWith(`/api/edit/${id}`) ? answer : real(url, body));

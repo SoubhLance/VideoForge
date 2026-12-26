@@ -468,11 +468,12 @@ const COUNTED_AGAIN = 'The frames of this video were counted in another way when
  * there are clips from different files, or { status, error }. files: { media id: id of its job }. The
  * result does not change when the user goes on editing.
  */
-function readProject(project, job, files) {
+function readProject(project, job, files, target = null) {
     if (project === undefined || project === null) return { clips: null };
-    const problem = projects.validate(project) || projects.exportProblem(project);
+    const problem = projects.validate(project) || projects.exportProblem(project, target);
     if (problem) return { status: 400, error: problem };
-    if (projects.isJoin(project)) return readJoin(project, files);
+    if (projects.isJoin(project)) return readJoin(project, media => getOrCreateJob(files?.[media.id]), target);
+    if (target && projects.isFramed(project, target)) return readJoin(project, () => job, target);
     const clips = projects.keptParts(project);
     const media = project.media.find(({ id }) => id === clips[0].mediaId);
     const map = job.edit?.map;
@@ -483,10 +484,11 @@ function readProject(project, job, files) {
 
 const isSameCount = (media, map) => media.frames === map.frames && media.numbering === map.numbering && media.fps === map.source.fps;
 
-function readJoin(project, files) {
+/** jobOf: gives the job of a file in Media. */
+function readJoin(project, jobOf, target) {
     const found = new Map();
     for (const media of projects.usedMedia(project)) {
-        const job = getOrCreateJob(files?.[media.id]);
+        const job = jobOf(media);
         if (!job || !fs.existsSync(job.inputPath)) return { status: 404, error: `${media.name} was moved or deleted. Please import it again.` };
         if (!job.edit?.map) return { status: 409, error: `${media.name} is not ready for editing yet.` };
         if (!isSameCount(media, job.edit.map)) return { status: 409, error: `${media.name}: ${COUNTED_AGAIN}` };
@@ -494,13 +496,13 @@ function readJoin(project, files) {
     }
     // Sizes, rates and sound come from the files, not from the page
     const known = projects.normalize({ ...project, media: project.media.map(media => (found.has(media.id) ? { ...media, ...factsOf(found.get(media.id).edit) } : media)) });
-    const problem = projects.exportProblem(known);
+    const problem = projects.exportProblem(known, target);
     if (problem) return { status: 400, error: problem };
-    const { width, height, fps } = known.output;
+    const { fps, picture } = known.output;
     return {
         clips: null, frames: projects.totalFrames(known),
         join: {
-            size: { width, height }, fps, sound: projects.soundFor(known), parts: projects.placedParts(known),
+            size: projects.frameSize(known, target || {}), picture, fps, sound: projects.soundFor(known), parts: projects.placedParts(known),
             files: new Map([...found].map(([id, { inputPath, inputExt, originalName, edit }]) => [id, { file: { inputPath, inputExt, originalName }, map: edit.map }])),
         },
     };
@@ -667,26 +669,28 @@ let comparison = null; // the last result: { id, key, before, after, from, to }
 
 // The reply is one JSON object per line: { state: 'waiting' }, { progress }, then { key, from, to } or { error }
 app.post('/api/compare', async (req, res) => {
-    const { id, at, upscaleMode, aiModel, look = 'sharp', deinterlace, denoise, joinSize = null } = req.body;
+    const { id, at, upscaleMode, aiModel, look = 'sharp', deinterlace, denoise, joinSize = null, picture = 'fit' } = req.body;
     const job = getOrCreateJob(id);
     if (!job) return res.status(404).json({ error: 'File not found' });
     if (!Number.isFinite(at) || at < 0) return res.status(400).json({ error: 'Invalid time' });
-    // In a join, every clip is fitted into the size of the result
+    // In a join or another ratio, the picture gets its place in a result of this size
     const isSize = joinSize === null || (/^\d{2,5}x\d{2,5}$/.test(joinSize) && joinSize.split('x').every(side => side <= 16384));
     const resolution = joinSize || req.body.resolution || 'source';
-    if (!isSize || (!joinSize && !VALID_RESOLUTIONS.includes(resolution))) return res.status(400).json({ error: `Invalid resolution '${resolution}'` });
+    if (!isSize || !projects.PICTURES.includes(picture) || (!joinSize && !VALID_RESOLUTIONS.includes(resolution))) return res.status(400).json({ error: `Invalid resolution '${resolution}'` });
     const problem = aiProblem(upscaleMode, aiModel, look);
     if (problem) return res.status(problem.status).json({ error: problem.error });
 
     const send = (line) => { if (!res.closed) res.write(`${JSON.stringify(line)}\n`); };
-    const key = [at.toFixed(3), upscaleMode, aiModel, look, resolution, Boolean(deinterlace), Boolean(denoise)].join('_');
+    const [width, height] = (joinSize || '').split('x').map(Number);
+    const frame = joinSize ? { width, height } : null;
+    const key = [at.toFixed(3), upscaleMode, aiModel, look, resolution, picture, Boolean(deinterlace), Boolean(denoise)].join('_');
     res.type('application/x-ndjson');
     try {
         if (comparison?.id !== id || comparison.key !== key) {
             const pictures = await onGpu(res, task => {
                 send({ progress: 0 });
                 return aiUpscaler.upscaleFrame(task, job, {
-                    ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, look, scale: AI_SCALES[upscaleMode], resolution, deinterlace, denoise, at
+                    ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, look, scale: AI_SCALES[upscaleMode], resolution, deinterlace, denoise, at, frame, picture
                 }, progress => send({ progress }));
             }, () => send({ state: 'waiting' }));
             comparison = { id, key, ...pictures };
@@ -972,7 +976,9 @@ app.post('/api/convert', (req, res) => {
         if (problem) return res.status(problem.status).json({ error: problem.error });
     }
 
-    const cut = readProject(project, job, files);
+    // GIFs have a size of their own, and sound has none
+    const target = isAudioOnly ? null : { resolution: format === 'gif' ? 'source' : resolution, scale: useAI ? AI_SCALES[upscaleMode] : 1 };
+    const cut = readProject(project, job, files, target);
     if (cut.error) return res.status(cut.status).json({ error: cut.error });
 
     const defaultBaseName = path.basename(job.originalName, path.extname(job.originalName));
@@ -1193,27 +1199,24 @@ async function runCut(job, { clips, map }, options) {
     });
 }
 
-/** Clips from different files. The result has the size of the join, or the chosen resolution. */
+/** Clips from different files, or one file in another ratio. */
 async function runJoin(job, join, options) {
-    const { useAI, gpuEncoders, format, settings, resolution, partPath, deinterlace, denoise } = options;
+    const { useAI, gpuEncoders, format, settings, partPath, deinterlace, denoise } = options;
     for (const { file, map } of join.files.values()) {
         if (!fs.existsSync(file.inputPath)) throw new Error(`${file.originalName} was moved or deleted.`);
         if (await previewCopy.keyOf(file.inputPath, ffmpegBinary) !== map.key) throw new Error(`${file.originalName} was changed after it was edited. Please import it again.`);
     }
-    const scale = useAI ? AI_SCALES[options.upscaleMode] : 1;
-    const { frame: size } = aiUpscaler.outputSize({ ...join.size, shape: join.size.width / join.size.height }, scale, format === 'gif' ? 'source' : resolution);
-    const sized = { ...join, size };
+    const { size } = join;
     await withCutDir(job, options, async (common) => {
         if (useAI) {
-            const cut = await cutJoin.aiJoin(job, sized, { ...common, deinterlace, denoise });
+            const cut = await cutJoin.aiJoin(job, join, { ...common, deinterlace, denoise });
             common.watch.end();
             return enhanceCut(job, cut, options);
         }
         const encoders = settings.vcodec === 'libx264' ? chooseEncoders(format, Math.max(size.width, size.height), gpuEncoders) : [settings.vcodec];
         // The size and the colours are set by the join itself
-        const all = videoFilters({ ...options, resolution: 'source', colours: null });
-        const filters = format === 'gif' ? { last: all } : splitFilters(all);
-        return cutJoin.exportJoin(job, sized, { ...common, format, settings, encoders, filters, partPath });
+        const filters = format === 'gif' ? { last: ['fps=10', 'scale=480:-2:flags=lanczos', 'setsar=1'] } : splitFilters(videoFilters({ ...options, resolution: 'source', colours: null }));
+        return cutJoin.exportJoin(job, join, { ...common, format, settings, encoders, filters, partPath });
     });
 }
 

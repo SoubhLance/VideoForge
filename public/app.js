@@ -171,7 +171,7 @@ function clearWorkspace() {
     player.close();
     compare.clear();
     view.open = false;
-    showView();
+    panels.render();
     $('emptyView').hidden = false;
     $('outputName').value = '';
     $('fileInput').value = '';
@@ -290,8 +290,10 @@ function settingsChanged() {
     $('sharpen').disabled ||= upscale;
     $('sharpen').title = upscale ? 'Not used together with AI upscale.' : '';
 
+    editor.setTarget(exportTarget());
     compare.update(Boolean(file) && upscale);
     showJoin();
+    viewer.update(finalSize());
     showTimes();
     planEstimates();
     work.changed();
@@ -305,8 +307,9 @@ function aiNote() {
     }
     if (!usesAI() || !file || options.resolution !== 'source') return '';
     // Limits of the GPU encoders, see encoders.js
-    const { width, height } = editor.joined ? editor.project.output : file.info.video;
-    const side = Math.max(width, height) * parseInt(options.scale, 10);
+    const factor = parseInt(options.scale, 10);
+    const { width, height } = editor.joined || editor.framed ? finalSize() : { width: file.info.video.width * factor, height: file.info.video.height * factor };
+    const side = Math.max(width, height);
     const limit = ['mp4', 'mkv', 'mov'].includes(options.format) ? 8192 : 4096;
     if (side <= limit || CPU_FORMATS.includes(options.format)) return '';
     return `The result is ${side} pixels long. That is too large for the GPU encoder, so the CPU has to do it, which is slow.`;
@@ -351,8 +354,8 @@ $('compareBtn').addEventListener('click', () => {
         return;
     }
     stopEstimates(); // they would keep the GPU busy
-    const { width, height } = editor.joined ? finalSize() : {};
-    compare.start({ ...aiRequest(), ...(width ? { joinSize: `${width}x${height}` } : {}) }, upscaleName()).finally(planEstimates);
+    const { width, height } = editor.joined || editor.framed ? finalSize() : {};
+    compare.start({ ...aiRequest(), ...(width ? { joinSize: `${width}x${height}`, picture: editor.project.output.picture } : {}) }, upscaleName()).finally(planEstimates);
 });
 
 // ─── Time estimates ─────────────────────────────────────────────────
@@ -409,34 +412,36 @@ function secondsFor(model, scale = options.scale) {
     if (!editor.joined) return measured.seconds * (editor.project ? editor.frames / measured.frames : 1);
     // The time depends on the number of pixels. Clips that are large enough need no AI.
     const { output, media } = editor.project;
-    const factor = parseInt(scale, 10);
-    const size = finalSize(scale === options.scale ? undefined : { width: output.width * factor, height: output.height * factor });
+    const size = VideoForgeProject.frameSize(editor.project, { ...exportTarget(), scale: parseInt(scale, 10) });
     const pixels = ({ width, height }) => width * height;
     const work = VideoForgeProject.keptParts(editor.project).reduce((sum, part) => {
         const source = media.find(({ id }) => id === part.mediaId);
-        const fit = VideoForgeProject.fitInto(size, source);
+        const fit = VideoForgeProject.place(size, source, output.picture);
         const isLarge = source.displayWidth >= fit.width && source.displayHeight >= fit.height;
         return sum + (isLarge ? 0 : (part.out - part.in) * pixels(source));
     }, 0);
     return measured.seconds / measured.frames * work / pixels(media.find(({ id }) => id === file.mediaId));
 }
 
-/** Width and height of the exported picture of a join. */
-function finalSize({ width, height } = {}) {
-    if (options.resolution !== 'source' && options.format !== 'gif') {
-        const [w, h] = options.resolution.split('x').map(Number);
-        return { width: w, height: h };
-    }
-    if (width) return { width, height };
-    const { output } = editor.project;
-    const factor = usesAI() ? parseInt(options.scale, 10) : 1;
-    return { width: output.width * factor, height: output.height * factor };
+/** What decides the size, see frameSize() in project.js. null: only the sound is exported. A GIF has no resolution. */
+const exportTarget = () => (isAudio() ? null : { resolution: options.format === 'gif' ? 'source' : options.resolution, scale: usesAI() ? parseInt(options.scale, 10) : 1 });
+
+/** Width and height of the exported picture, or null. */
+function finalSize() {
+    if (!editor.project || editor.empty || isAudio()) return null;
+    const size = VideoForgeProject.frameSize(editor.project, exportTarget());
+    return options.format === 'gif' ? { width: 480, height: 2 * Math.round(240 * size.height / size.width) } : size;
 }
 
 /** Is the chosen resolution larger than the result of 2x? Then 4x gives a sharper picture. */
 function hasMoreRoom() {
-    const size = editor.joined ? editor.project.output : file?.info.video?.square;
-    if (!size || !usesAI() || options.scale !== '2x' || options.resolution === 'source') return false;
+    if (!usesAI() || !file || options.scale !== '2x' || options.resolution === 'source') return false;
+    if (editor.framed) {
+        const [source] = editor.used.map(({ mediaId }) => editor.project.media.find(({ id }) => id === mediaId));
+        return VideoForgeProject.place(finalSize(), source, editor.project.output.picture).width > source.displayWidth * 2;
+    }
+    const size = editor.joined ? editor.project.output : file.info.video?.square;
+    if (!size) return false;
     const [width, height] = options.resolution.split('x').map(Number);
     return Math.min(width, height * size.width / size.height) > size.width * 2;
 }
@@ -474,6 +479,7 @@ function projectChanged() {
     }
     showFile();
     showJoin();
+    viewer.update(finalSize());
     media.render();
     const note = work.problem() || (editor.edited ? cutText() : '');
     $('cutNote').hidden = !note;
@@ -495,24 +501,30 @@ function cutText() {
 const rateText = (fps) => `${Number((fps.split('/').reduce((a, b) => a / b)).toFixed(2))} fps`;
 const sizeName = (size) => size.replace('x', ' × ');
 
-/** What an export makes of clips with another size, rate or sound. Always there while they differ. */
+/** What an export makes of clips with another size, rate or sound. One line while they differ, and more under Details. */
 function showJoin() {
     const found = editor.joined ? VideoForgeProject.differences(editor.project) : null;
     $('joinNote').hidden = !found;
     if (!found) return;
     const { rates, lostSound, larger, first } = found;
-    const { fps, width, height } = editor.project.output;
+    const { fps, width, height, picture } = editor.project.output;
     const size = finalSize();
-    const hasBars = VideoForgeProject.usedMedia(editor.project).some((source) => {
-        const fit = VideoForgeProject.fitInto(size, source);
-        return fit.width < size.width || fit.height < size.height;
+    const whole = size && VideoForgeProject.frameSize(editor.project, exportTarget());
+    const isReshaped = Boolean(size) && VideoForgeProject.usedMedia(editor.project).some((source) => {
+        const at = VideoForgeProject.place(whole, source);
+        return at.width < whole.width || at.height < whole.height;
     });
     const result = isAudio() ? '' : options.format === 'gif' ? '480 pixels wide at 10 fps' : `${size.width} × ${size.height} at ${rateText(fps)}`;
+    const toStereo = lostSound && options.format !== 'gif';
+    $('joinNote').hidden = !result && !toStereo;
+    $('joinLine').textContent = result ? `Export: ${result}` : 'Surround sound becomes stereo';
+    $('joinMore').hidden = !result;
+    $('joinDetails').hidden = !result || $('joinMore').getAttribute('aria-expanded') !== 'true';
     $('joinText').textContent = [
-        result && `The clips differ, so all become ${result}.`,
-        result && hasBars && 'Clips with another shape get black bars.',
-        result && 'Look and Clean up are the same for all.',
-        lostSound && options.format !== 'gif' && 'Surround sound becomes stereo.',
+        'The clips differ, so all get this size and frame rate.',
+        isReshaped && `Clips with another shape ${{ fit: 'get black bars', fill: 'lose their edges', stretch: 'are stretched' }[picture]}.`,
+        `${usesAI() ? 'Look and Clean up are' : 'Clean up is'} the same for all.`,
+        toStereo && 'Surround sound becomes stereo.',
     ].filter(Boolean).join(' ');
     // A fixed resolution decides the size, so there is nothing to choose
     const choice = options.resolution === 'source' && result ? larger || first : null;
@@ -524,6 +536,10 @@ function showJoin() {
     $('joinRate').replaceChildren(...rates.map(rate => el('option', { value: rate, textContent: rateText(rate) })));
     $('joinRate').value = fps;
 }
+$('joinMore').addEventListener('click', () => {
+    $('joinMore').setAttribute('aria-expanded', $('joinDetails').hidden);
+    showJoin();
+});
 $('joinSizeBtn').addEventListener('click', () => {
     const before = document.activeElement === $('joinSizeBtn');
     editor.pick({ pickedSize: $('joinSizeBtn').value });
@@ -548,7 +564,7 @@ function exportRequest() {
         encoder: usesCpu() ? 'cpu' : 'gpu',
         deinterlace: options.deinterlace,
         // Without any cut, the export is the one of a file that was never edited
-        ...(editor.edited ? { project: editor.project } : {}),
+        ...(editor.edited || editor.framed ? { project: editor.project } : {}),
         ...(editor.joined ? { files: Object.fromEntries(editor.used.map(({ mediaId, id }) => [mediaId, id])) } : {}),
         ...(upscale
             ? { upscale: true, aiUpscale: true, ...aiRequest() }
@@ -566,12 +582,12 @@ async function startExport() {
     const encoder = usesCpu() ? 'CPU' : 'GPU';
     const job = {
         body, fileId: file.id, sourceSize: editor.joined ? editor.used.reduce((sum, { size }) => sum + size, 0) : file.size,
-        what: [usesAI() ? upscaleName() : 'Convert only', FORMAT_NAMES[options.format], hasVideoOptions() && encoder, editor.edited && `${editor.joined ? `joined from ${editor.used.length} files,` : 'cut to'} ${formatClock(editor.seconds(editor.frames))}`].filter(Boolean).join(', '),
+        what: [usesAI() ? upscaleName() : 'Convert only', FORMAT_NAMES[options.format], hasVideoOptions() && encoder, editor.target && editor.project?.output.ratio !== 'original' && editor.project?.output.ratio, editor.edited && `${editor.joined ? `joined from ${editor.used.length} files,` : 'cut to'} ${formatClock(editor.seconds(editor.frames))}`].filter(Boolean).join(', '),
     };
     try {
         if (usesAI() && !await confirmTime(job)) return;
         await sendExport(job);
-        if (!['editor', 'queue'].includes(page) || (page === 'editor' && !view.queue)) showToast('Added to the queue');
+        if (!['editor', 'queue'].includes(page) || (page === 'editor' && !panels.isVisible('queue'))) showToast('Added to the queue');
     } catch (err) {
         showError(err.message);
     } finally {
@@ -789,12 +805,12 @@ function readStored(key) {
 }
 
 let library = { history: readStored('vf_history'), recent: readStored('vf_recent'), view: readStored('vf_view') };
-if (!window.videoforge) loadView(library.view);
+if (!window.videoforge) panels.load(library.view);
 
 // The desktop app keeps the lists in a file. localStorage is lost when the port changes.
 window.videoforge?.loadLibrary().then((saved) => {
     if (saved) library = saved;
-    loadView(library.view);
+    panels.load(library.view);
     if (page === 'history') showPage('history');
 });
 
@@ -1060,6 +1076,8 @@ function openGuide() {
     const texts = {
         'How do I cut a video?': 'Click a clip in the timeline and drag its ends, or move the playhead and press Split. Delete removes the selected clip and closes the gap. Drag a clip to give it another place. Undo brings everything back, and the original file is never changed.',
         'How do I join videos?': 'Import another video. It waits in Media, which you can turn on and off under View. Press + to add it to the end of the timeline, or drag it to a place. The first clip sets the size and the frame rate. Clips with another shape get black bars, and clips without sound are silent.',
+        'How do I make a tall or square video?': 'Choose a Ratio above the picture, such as 9:16. Picture decides if the video gets black bars, loses its edges or is stretched. The size of the export is shown next to it. The zoom buttons on the right only change your view.',
+        'How do I move the panels?': 'Drag the name of a panel to a side, or onto another panel to make tabs. Drag the edges to resize. The three dots do the same with the keyboard. View has ready layouts, keeps your own one, and Reset layout brings everything back.',
         'Why do DAT and VOB files not open in my editor?': 'Newer editors dropped these old MPEG formats. Export to MP4 and the file opens normally. The preset "Premiere and After Effects" is made for this.',
         'How does AI upscale work?': 'Real-ESRGAN enlarges every frame on your graphics card and adds detail. Press "Preview upscale" to compare one frame before you start a long export.',
         'When should I deinterlace?': 'When moving edges show thin horizontal lines, as on many VHS tapes, VCDs and DVDs.',
@@ -1074,7 +1092,7 @@ const openShortcuts = () => openDialog('Keyboard shortcuts', factList({
     'Ctrl + O': 'Import, also several files', 'Ctrl + E': 'Export',
     ...(window.videoforge ? { 'Ctrl + N': 'New project', 'Ctrl + Shift + O': 'Open project', 'Ctrl + S': 'Save', 'Ctrl + Shift + S': 'Save as' } : { 'Ctrl + N': 'Clear workspace' }), Space: 'Play or pause', 'Left, Right': 'Move one frame', 'Home, End': 'Go to the start or the end',
     S: 'Split at the playhead', Delete: 'Delete the selected clip', 'Ctrl + Left, Ctrl + Right': 'Move the selected clip', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
-    'Left, Right on a trim handle': 'Trim one frame, with Shift 10 frames', Esc: 'Stop a drag, close menus and dialogs',
+    'Left, Right on a trim handle': 'Trim one frame, with Shift 10 frames', H: 'Move the view while zoomed in', 'Ctrl + wheel on the picture': 'Shrink or enlarge the view', 'Arrows on a panel edge': 'Resize it, with Shift in larger steps', Esc: 'Stop a drag, close menus and dialogs',
 }));
 
 $('aboutClose').addEventListener('click', () => $('about').close());
@@ -1124,7 +1142,7 @@ const MENUS = {
         ] : []),
         { label: 'Reset export settings', action: resetSettings },
     ],
-    view: viewMenu,
+    view: () => panels.menu(),
     presets: () => PRESETS.map(preset => ({ label: preset[0], action: () => applyPreset(preset) })),
     help: () => [
         { label: 'Guide', action: openGuide },
@@ -1146,7 +1164,7 @@ async function newWorkspace() {
 }
 
 // ─── Pages ──────────────────────────────────────────────────────────
-// The editor and the queue are always in the page, and CSS shows the parts that belong to $('center').dataset.page
+// The editor is always in the page. panels.js shows the panels that belong to $('center').dataset.page
 const PAGES = { history: historyPage, presets: presetsPage, settings: settingsPage };
 
 const pageHead = (title, ...buttons) => el('div', { className: 'page-head' }, el('h2', { textContent: title }), ...buttons);
@@ -1161,6 +1179,7 @@ function showPage(name) {
     $('page').hidden = !PAGES[name];
     $('page').setAttribute('aria-label', name);
     $('page').replaceChildren(...(PAGES[name]?.() || []));
+    panels.render();
 }
 document.querySelector('.rail').addEventListener('click', (e) => {
     const button = e.target.closest('[data-page]');
@@ -1183,11 +1202,13 @@ document.addEventListener('keydown', (e) => {
 /** Keys of the timeline. None of them act while typing in a box, and buttons keep their own keys. */
 function editorKey(e) {
     const inBox = e.target.closest('input:not([type="checkbox"]):not([type="range"]), select, textarea');
-    if (inBox || e.altKey) return;
+    const undoes = (e.ctrlKey || e.metaKey) && ['z', 'y'].includes(e.key.toLowerCase()) && inBox?.matches('select'); // a list has no undo of its own
+    if ((inBox && !undoes) || e.altKey) return;
     let action;
     if (e.ctrlKey || e.metaKey) action = { z: e.shiftKey ? 'redo' : 'undo', y: 'redo', arrowleft: 'left', arrowright: 'right' }[e.key.toLowerCase()];
     else if (e.key === ' ') action = !e.target.closest('button, summary, input:not([type="range"])') && 'toggle';
     else if (e.key.toLowerCase() === 's') action = 'split';
+    else if (e.key.toLowerCase() === 'h') return viewer.toggleHand();
     else if (e.key === 'Delete') action = 'remove';
     else if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key) && !e.target.closest('input[type="range"]')) action = e.key;
     if (!action || !editor.files.length) return;
@@ -1203,7 +1224,7 @@ function editorKey(e) {
     else if (player.duration && file) player.seek({ Home: 0, End: player.duration }[action] ?? video.currentTime + step / (Number(file.info.video?.fps) || 25));
 }
 
-showView();
+panels.render();
 settingsChanged();
 showRecent();
 checkStatus();

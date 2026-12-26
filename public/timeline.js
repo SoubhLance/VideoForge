@@ -271,7 +271,7 @@ const timeline = {
 
     /** Small pictures for the part of a clip that is in view. Returns what still has to be loaded. */
     placePictures(entry, clip, left, width, [viewStart, viewEnd]) {
-        const size = 50 * pictures.shape(clip.media);
+        const size = Math.max(50, entry.pictures.clientHeight) * pictures.shape(clip.media);
         const tiles = [];
         if (clip.media && !clip.file?.found) return []; // missing, or not counted yet
         if (!editor.project) {

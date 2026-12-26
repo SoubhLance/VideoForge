@@ -9,7 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const { startServer, probe, root, breakEncoder } = require('./helpers');
 const { VCD, DVD, makeClip, makeRestartingDisc, readFrames, readBeeps } = require('./counter-clips');
-const { fitInto } = require('../cut-join');
+const { placeOf } = require('../cut-join');
 const { outputSize } = require('../ai-upscaler');
 const P = require('../public/project');
 
@@ -99,8 +99,17 @@ function check(job, { project, names }, size = project.output) {
     const read = new Map(); // one reading for each place of the picture
     for (const { mediaId, start, length, frameOf } of parts) {
         const { map, shown } = media[names[mediaId]];
-        const { width, height, x, y } = fitInto(size, map.source);
+        const { width, height, x, y } = placeOf({ size, picture: project.output.picture }, map.source);
         const crop = `${width}:${height}:${x}:${y}`;
+        if (project.output.picture === 'fill') { // the edges with a part of the number are gone, so compare with the file itself
+            const { info, source } = media[names[mediaId]];
+            const to = `scale=640:360:flags=area,format=yuv420p,setsar=1,settb=1/25,setpts=N`;
+            const { stderr } = spawnSync('ffmpeg', ['-v', 'info', '-i', job.outputPath, '-i', info.direct ? source : path.join(server.workDir, 'previews', `${map.key}.mp4`), '-lavfi',
+                `[0:v]trim=start_frame=${start}:end_frame=${start + length},${to}[a];[1:v]fps=${info.fps}:start_time=0,trim=start_frame=${frameOf(start)}:end_frame=${frameOf(start) + length},scale=${width}:${height},setsar=1,crop=${size.width}:${size.height}:${-x}:${-y},${to}[b];[a][b]psnr`, '-f', 'null', '-']);
+            const least = Number(/min:([\d.]+)/.exec(stderr)?.[1]);
+            assert.ok(least > 22, `${names[mediaId]} filled: ${least}`); // another frame has about 8
+            continue;
+        }
         if (!read.has(crop)) read.set(crop, readFrames(job.outputPath, null, crop));
         assert.equal(read.get(crop).length, total);
         assert.deepEqual(read.get(crop).slice(start, start + length), Array.from({ length }, (_, i) => shown[frameOf(start + i)]), names[mediaId]);
@@ -217,12 +226,84 @@ test('people see the same shape as before, also with bars', async () => {
     const joined = join(['disc', 0, 10], ['dvd', 0, 10], ['turned', 0, 10]);
     const { output } = joined.project;
     for (const name of ['dvd', 'turned', 'disc']) {
-        const { width, height } = fitInto(output, media[name].map.source);
+        const { width, height } = placeOf({ size: output }, media[name].map.source);
         const own = outputSize(media[name].map.source, 1, 'source').picture;
         assert.ok(Math.abs(width / height - own.width / own.height) < 0.02, name);
     }
     assert.ok(Math.abs(media.dvd.info.displayWidth / media.dvd.info.displayHeight - 16 / 9) < 0.01);
     assert.deepEqual([media.turned.info.displayWidth, media.turned.info.displayHeight], [640, 360]);
+});
+
+// ─── Ratio and picture ──────────────────────────────────────────────
+const shaped = (joined, output) => ({ ...joined, project: P.pickOutput(joined.project, output).project });
+
+/** Export and check against the size and places of project.js. target: see frameSize(). */
+async function checkShaped(joined, target = {}, options = {}) {
+    const size = P.frameSize(joined.project, target);
+    assert.ok([size.width, size.height].every(side => side % 2 === 0), JSON.stringify(size));
+    const job = await exportJoin(joined, { ...(target.resolution ? { resolution: target.resolution } : {}), ...options });
+    check(job, joined, size);
+    return { job, size };
+}
+
+test('every ratio and picture is exported as the page says, for cut, moved, rotated and joined clips', async () => {
+    const cases = [];
+    const sources = [[['disc', 20, 45], ['disc', 60, 75]], [['disc', 60, 80], ['disc', 10, 30]], [['turned', 0, 30]], [['dvd', 10, 40]], [['dvd', 0, 20], ['turned', 5, 25], ['disc', 0, 20]]];
+    for (const ratio of Object.keys(P.RATIOS)) {
+        for (const picture of P.PICTURES) cases.push([sources[cases.length % sources.length], { ratio, picture }]);
+    }
+    for (const [i, resolution] of ['1280x720', '1920x1080', '1280x720', '854x480', '1280x720', '1280x720'].entries()) {
+        cases.push([sources[(i + 2) % 5], { ratio: ['9:16', '1:1', '2.35:1', '16:9', 'original', 'original'][i], picture: ['fill', 'stretch', 'fit', 'fill', 'fill', 'stretch'][i] }, { resolution }]);
+    }
+    const queue = [...cases];
+    await Promise.all(Array.from({ length: 4 }, async () => {
+        for (let next = queue.shift(); next; next = queue.shift()) {
+            const [clips, output, target] = next;
+            const joined = shaped(join(...clips), output);
+            if (P.isJoin(joined.project) || P.isFramed(joined.project, target)) await checkShaped(joined, target);
+        }
+    }));
+});
+
+test('ratio and picture with AI and on the GPU', async () => {
+    const ai = { upscale: true, upscaleMode: '2x', aiModel: 'recommended', look: 'natural' };
+    await checkShaped(shaped(join(['disc', 10, 30]), { ratio: '9:16', picture: 'fill' }), { scale: 2 }, ai);
+    await checkShaped(shaped(join(['turned', 0, 20]), { ratio: '1:1', picture: 'fit' }), { scale: 2 }, ai);
+    await checkShaped(shaped(join(['dvd', 0, 15], ['disc', 0, 15]), { ratio: '2.35:1', picture: 'fill' }), { scale: 2, resolution: '1280x720' }, ai);
+    const { job } = await checkShaped(shaped(join(['disc', 0, 25]), { ratio: '9:16', picture: 'stretch' }), {}, { encoder: 'gpu' });
+    if (status.encoders.includes('NVENC H.264')) assert.equal(job.encoder, 'NVENC H.264');
+    const { outputPath } = await exportJoin(shaped(join(['disc', 0, 25]), { ratio: '9:16', picture: 'fill' }), { format: 'gif' });
+    const [gif] = probe(outputPath).streams;
+    assert.deepEqual([gif.width, gif.height % 2], [480, 0]);
+});
+
+test('a ratio that changes nothing keeps the old way, and sound has none', async () => {
+    const whole = join(['disc']);
+    const before = server.spawned.length;
+    for (const output of [{ picture: 'fill' }, { ratio: 'original', picture: 'stretch' }]) await exportJoin(shaped(whole, output));
+    await exportJoin(shaped(whole, { ratio: '9:16' }), { format: 'mp3' });
+    assert.ok(server.spawned.slice(before).every(({ spawnargs }) => !spawnargs.includes('rawvideo')));
+    const same = join(['turned']);
+    assert.equal(P.isFramed(shaped(same, { ratio: '16:9' }).project), false); // it already is 16:9
+});
+
+test('the picture before and after upscaling has the chosen shape', async () => {
+    const { info, id } = media.turned;
+    for (const picture of P.PICTURES) {
+        const { width, height } = P.frameSize(shaped(join(['turned']), { ratio: '9:16', picture }).project, { scale: 2 });
+        const res = await fetch(`${server.base}/api/compare`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, at: 1, upscaleMode: '2x', aiModel: 'recommended', look: 'natural', joinSize: `${width}x${height}`, picture }) });
+        const { key, error, to } = JSON.parse((await res.text()).trim().split('\n').at(-1));
+        assert.equal(error, undefined);
+        assert.deepEqual(to, { width, height });
+        for (const side of ['before', 'after']) {
+            const name = file(`${picture}-${side}.jpg`);
+            fs.writeFileSync(name, Buffer.from(await (await fetch(`${server.base}/api/compare/${id}/${side}?key=${encodeURIComponent(key)}`)).arrayBuffer()));
+            const [found] = probe(name).streams;
+            assert.ok(Math.abs(found.width / found.height - width / height) < 0.01, `${side}: ${found.width}x${found.height}`);
+            const at = P.place(found, info, picture);
+            if (picture !== 'fill') assert.deepEqual(readFrames(name, null, `${at.width}:${at.height}:${at.x}:${at.y}`), [media.turned.shown[25]], `${picture} ${side}`);
+        }
+    }
 });
 
 test('a join that cannot be made is refused with a clear message', async () => {
@@ -234,6 +315,11 @@ test('a join that cannot be made is refused with a clear message', async () => {
     const lie = structuredClone(hdr.project); // the page is not trusted
     for (const entry of lie.media) entry.hdr = false;
     await assert.rejects(server.convert(media.disc.id, { project: lie, files: hdr.files, newJob: true }), /HDR/);
+
+    await assert.rejects(exportJoin(shaped(join(['hdr']), { ratio: '1:1' })), /cannot change its ratio/);
+    const huge = structuredClone(shaped(join(['turned']), { ratio: '9:16' }).project);
+    Object.assign(huge.media[0], { displayWidth: 16000, displayHeight: 9000 });
+    assert.match(P.exportProblem(huge), /too large\. Choose a Resolution/);
 
     const joined = join(['disc', 0, 10], ['fast', 0, 10]);
     await assert.rejects(server.convert(media.disc.id, { project: joined.project, newJob: true }), /disc was moved or deleted/);

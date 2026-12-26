@@ -81,6 +81,10 @@ function openMenu(anchor, items) {
             menu.append(el('hr'));
             continue;
         }
+        if (item.heading) {
+            menu.append(el('div', { className: 'menu-head', textContent: item.heading }));
+            continue;
+        }
         const button = el('button', { type: 'button', textContent: item.label, disabled: Boolean(item.disabled), role: 'checked' in item ? 'menuitemradio' : 'ticked' in item ? 'menuitemcheckbox' : 'menuitem' });
         if (item.keys) {
             const keys = el('span', { className: 'keys', textContent: item.keys });

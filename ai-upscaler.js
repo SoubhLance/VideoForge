@@ -13,6 +13,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const ffmpeg = require('fluent-ffmpeg');
+const { place } = require('./public/project');
 const control = require('./job-control');
 const paths = require('./paths');
 const { EXE_NAME, findModelDir } = require('./ai-tools');
@@ -573,6 +574,15 @@ function keepPlain(chunk, look) {
 }
 
 /** Mix every AI frame with its own source frame. Both have the same file name, so they always belong together. */
+/** Bars around a picture, or the part of it that is kept. at: see place() in project.js. */
+const placeFilter = ({ size, x, y }) => (x < 0 || y < 0 ? `crop=${size.width}:${size.height}:${-x}:${-y}` : `pad=${size.width}:${size.height}:${x}:${y}`);
+
+/** Filters that make the bars around a picture black again, for example after the light grain. */
+function barFilters({ size, x, y, width, height }, enable = '') {
+    const boxes = [[0, 0, x, size.height], [x + width, 0, size.width - x - width, size.height], [0, 0, size.width, y], [0, y + height, size.width, size.height - y - height]];
+    return boxes.filter(([, , w, h]) => w > 0 && h > 0).map(([left, top, w, h]) => `drawbox=${left}:${top}:${w}:${h}:black:fill${enable}`);
+}
+
 async function mixChunk(job, ffmpegPath, look, chunk, size, session) {
     const { fit, plain } = chunk.segment || {}; // of a join: every clip has its own place in the result
     if (!chunk.plainDir && !fit) return;
@@ -586,7 +596,7 @@ async function mixChunk(job, ffmpegPath, look, chunk, size, session) {
     const mixer = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostdin', ...inputs.flatMap(dir => ['-start_number', first, '-i', `${dir}/%08d.png`]),
         '-filter_complex', [
             inputs.length === 1 ? `[0:v]${resize}` : `[0:v]${resize}[ai];[1:v]${resize}[plain];[ai][plain]mix=inputs=2:weights='${look.ai} ${100 - look.ai}':scale=0.01`,
-            ...(fit ? ['setsar=1', `pad=${size.width}:${size.height}:${fit.x}:${fit.y}`] : []), 'format=rgb24',
+            ...(fit ? ['setsar=1', placeFilter(fit)] : []), 'format=rgb24',
         ].join(','),
         '-fps_mode', 'passthrough', '-c:v', 'png', '-compression_level', '1', '-start_number', first, 'mixed/%08d.png'],
     { cwd: chunk.dir, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -914,9 +924,9 @@ async function estimateTime(target, options) {
 
 // ─── One frame, to compare before and after ─────────────────────────
 /** Save a PNG as a JPEG of the given size. */
-async function toJpeg(job, ffmpegPath, input, output, { width, height }, grain = false) {
+async function toJpeg(job, ffmpegPath, input, output, { width, height }, grain = false, bars = []) {
     const convert = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostdin', '-i', input,
-        '-vf', `scale=${width}:${height}:flags=lanczos+accurate_rnd,${grain ? `format=yuv444p,${GRAIN},` : ''}setsar=1`, '-pix_fmt', 'yuvj444p', '-q:v', '2', output],
+        '-vf', `scale=${width}:${height}:flags=lanczos+accurate_rnd,${grain ? `format=yuv444p,${GRAIN},` : ''}${bars.map(bar => `${bar},`).join('')}setsar=1`, '-pix_fmt', 'yuvj444p', '-q:v', '2', output],
     { stdio: ['ignore', 'ignore', 'pipe'] });
     if (await convert.done !== 0) throw new Error(`Could not save the picture: ${lastLine(convert.output)}`);
     return fs.promises.readFile(output);
@@ -924,7 +934,8 @@ async function toJpeg(job, ffmpegPath, input, output, { width, height }, grain =
 
 /**
  * The frame at options.at, before and after, made like an export makes it.
- * task is cancelled like a job. options: { ai, ffmpegPath, model, look, scale, resolution, deinterlace, denoise, at }
+ * task is cancelled like a job. options: { ai, ffmpegPath, model, look, scale, resolution, deinterlace, denoise, at,
+ * frame: { width, height } of a result with its own shape, picture: see place() in project.js }
  * Returns JPEGs: { before, after, from: { width, height }, to: { width, height } }
  */
 async function upscaleFrame(task, target, options, onProgress = () => {}) {
@@ -947,11 +958,22 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
     try {
         const source = await probeSource(job.inputPath);
         const from = outputSize(source, 1, 'source').picture;
-        const to = outputSize(source, options.scale, options.resolution).picture;
+        const { frame, picture } = options;
+        const to = frame || outputSize(source, options.scale, options.resolution).picture;
+        const placeIn = (size) => ({ source, fit: place(size, { displayWidth: from.width, displayHeight: from.height }, picture) });
         const original = await readFrame(source, {}, 'original');
-        const before = await toJpeg(job, options.ffmpegPath, fileOf(original, 'inDir'), path.join(dir, 'before.jpg'), from);
+        let small = from;
+        if (frame) { // the same part of the picture, at the size it has in the file
+            const factor = from.width / placeIn(frame).fit.width;
+            const even = (n) => Math.max(2, Math.round(n * factor / 2) * 2);
+            small = { width: even(frame.width), height: even(frame.height) };
+            original.segment = { ...placeIn(small), plain: true };
+            await mixChunk(job, options.ffmpegPath, look, original, small, { processes: [] });
+        }
+        const before = await toJpeg(job, options.ffmpegPath, fileOf(original, frame ? 'outDir' : 'inDir'), path.join(dir, 'before.jpg'), small);
 
         const chunk = await readFrame(source, options, 'cleaned');
+        if (frame) chunk.segment = placeIn(frame);
         keepPlain(chunk, look);
         await upscaleChunk(job, options.ai, model, options.scale, chunk, {
             level: 0,
@@ -961,7 +983,7 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
             },
         });
         await mixChunk(job, options.ffmpegPath, look, chunk, to, { processes: [] });
-        const after = await toJpeg(job, options.ffmpegPath, fileOf(chunk, 'outDir'), path.join(dir, 'after.jpg'), to, look.grain);
+        const after = await toJpeg(job, options.ffmpegPath, fileOf(chunk, 'outDir'), path.join(dir, 'after.jpg'), to, look.grain, frame ? barFilters(placeIn(frame).fit) : []);
         return { before, after, from: { width: source.width, height: source.height }, to };
     } finally {
         removeFolder(dir);
@@ -971,5 +993,5 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
 module.exports = {
     checkAIAvailability, findUpscaler, processVideoWithAI, estimateTime, upscaleFrame,
     sourceArgs, clockArgs, skipWrongTimes, hasSteadyClock, clockFix, toNumber, probeSource, probeColours, run, stop, lastLine, lastError, HARMLESS, DamageLog,
-    parseGpus, gpuRank, pickFrameRate, isOnItsSide, describeSource, outputSize, upscalerSettings, measureSpeed, MODELS, LOOKS, limits, TEMP_DIR,
+    parseGpus, gpuRank, pickFrameRate, isOnItsSide, describeSource, outputSize, placeFilter, barFilters, upscalerSettings, measureSpeed, MODELS, LOOKS, limits, TEMP_DIR,
 };

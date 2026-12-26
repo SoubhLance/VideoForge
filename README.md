@@ -38,6 +38,8 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 - **Format Conversion** — MP4, AVI, MKV, MOV, WebM, FLV, 3GP, MPEG, GIF, and audio extraction (MP3, WAV, AAC, FLAC), including legacy DAT (VCD) and VOB (DVD) sources
 - **Cut Before Exporting** — Trim, split, delete and rearrange parts on the timeline, with undo. The export has exactly the frames that the preview shows, and the original file is never changed
 - **Join Videos** — Files wait in Media and go to the timeline with **+** or by dragging. They can have another size, shape, frame rate and sound: the first clip decides, the others fit inside without stretching, and you can choose a larger size or another rate
+- **Any Shape** — Choose a ratio such as 16:9, 1:1, 9:16 or 2.35:1, and if the picture gets black bars, loses its edges or is stretched. The preview shows the export, and undo works
+- **Movable Panels** — Drag Media, Export settings, Timeline and Queue to any side, make tabs, and resize them, by mouse or keyboard. View has the layouts Simple, Editing and Big timeline, and keeps one of your own
 - **AI Upscaling** — Neural super-resolution via Real-ESRGAN (2×, 4×, with three models)
 - **Enhancement Filters** — FFmpeg-powered noise reduction (`hqdn3d`) and edge sharpening (`unsharp`)
 - **Deinterlacing** — YADIF filter for fixing interlacing artifacts on old DAT/VOB/VHS-sourced video
@@ -194,6 +196,9 @@ VideoForge/
 │   ├── editor.js          # The open edit: getting ready, every change and undo
 │   ├── cut-player.js      # Plays only the kept parts, frame by frame
 │   ├── timeline.js        # Timeline panel: clips, trim handles, zoom and pictures
+│   ├── layout.js          # Rules of the panels: places, tabs, sizes and what fits
+│   ├── panels.js          # Panels in the page: dragging, tabs, edges and menus
+│   ├── viewer.js          # Bar above the picture: ratio, picture, zoom and hand
 │   ├── work.js            # Projects in the page: title, questions, missing videos
 │   ├── ui.js              # Menus, dialogs and messages
 │   ├── fonts/             # Hanken Grotesk and its license
@@ -315,6 +320,9 @@ The server only accepts connections from this computer. In the desktop app, ever
 | `Delete` | Delete the selected clip and close the gap |
 | `Ctrl + Left`, `Ctrl + Right` | Move the selected clip |
 | `Delete` in Media | Remove the file from the project. It stays on your disk |
+| `H` | Move the view while zoomed in. This never changes the video |
+| Arrows on a panel edge | Resize the panel, with `Shift` in larger steps |
+| `Left` / `Right` on a tab | Show the next panel of the group |
 | `Ctrl + Z` | Undo |
 | `Ctrl + Y`, `Ctrl + Shift + Z` | Redo |
 | `Left`, `Right` on a trim handle | Trim one frame, with `Shift` 10 frames |

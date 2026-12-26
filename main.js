@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, nativeTheme, Notification, session, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, nativeTheme, Notification, session, shell, screen } = require('electron');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -107,6 +107,7 @@ async function startApp() {
         });
         appUrl = url;
         createWindow(); // stays hidden until the splash is done
+        for (const change of ['display-removed', 'display-metrics-changed']) screen.on(change, () => setTimeout(keepOnScreen, 500)); // Windows moves it first
     } catch (err) {
         console.error(err);
         dialog.showErrorBox('VideoForge could not start', err.message);
@@ -283,6 +284,16 @@ function focusWindow(window) {
     if (window.isMinimized()) window.restore();
     window.show();
     window.focus();
+}
+
+/** A monitor was turned off or got smaller: bring the window back to one that is there. */
+function keepOnScreen() {
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized()) return;
+    const { x, y, width } = mainWindow.getBounds();
+    const canBeMoved = screen.getAllDisplays().some(({ workArea: area }) => x + width > area.x + 100 && x < area.x + area.width - 100 && y >= area.y - 20 && y < area.y + area.height - 40);
+    if (canBeMoved) return; // its title can be reached
+    const { workArea } = screen.getPrimaryDisplay();
+    mainWindow.setBounds({ x: workArea.x, y: workArea.y, width: Math.min(width, workArea.width), height: Math.min(mainWindow.getBounds().height, workArea.height) });
 }
 
 function createWindow() {

@@ -1,5 +1,5 @@
 /**
- * cut-join.js - Exports a timeline with clips from different files.
+ * cut-join.js - Exports a timeline with clips from different files, or one file in another ratio.
  *
  * One FFmpeg after the other reads its clips and gives them the same size, shape, frame rate and
  * colours. They write straight into the input of one encoder: Node only passes the open pipe on, so
@@ -13,7 +13,7 @@ const path = require('path');
 const project = require('./public/project');
 const control = require('./job-control');
 const { discardPart } = require('./storage');
-const { run, stop, lastError, outputSize } = require('./ai-upscaler');
+const { run, stop, lastError, outputSize, placeFilter, barFilters } = require('./ai-upscaler');
 const { sampleAt, secondsAt, parseRate } = require('./frame-map');
 const { saveSound, soundInput } = require('./cut-sound');
 const { encoderOptions } = require('./encoders');
@@ -21,7 +21,7 @@ const { REPORT_EVERY, lengthOf, anyOf, readings, pictureInput, firstFrame, readK
 
 /*
  * join: { parts: see placedParts() in project.js, files: Map of media id → { file: { inputPath, inputExt }, map },
- *         size: { width, height } of the result, fps, sound: { sampleRate, layout, channels } or null }
+ *         size: { width, height } of the result, picture: 'fit', 'fill' or 'stretch', fps, sound: { sampleRate, layout, channels } or null }
  */
 const totalOf = ({ parts }) => parts.reduce((sum, { length }) => sum + length, 0);
 
@@ -41,10 +41,10 @@ function piecesOf(parts) {
 /** Frame n of a piece is first shown at this place, counted from the start of the piece. */
 const placeIn = ({ shift, step }, n) => Math.ceil((shift + n * step[0]) / step[1]);
 
-/** The picture of a file inside the result, with the shape that people see: { width, height, x, y } */
-function fitInto(size, source) {
+/** Where the picture of a file is inside the result, see place() in project.js. */
+function placeOf({ size, picture }, source) {
     const { width, height } = outputSize(source, 1, 'source').picture; // as people see it
-    return project.fitInto(size, { displayWidth: width, displayHeight: height });
+    return project.place(size, { displayWidth: width, displayHeight: height }, picture);
 }
 
 /** Colours of the result: players expect BT.709 for HD and BT.601 for less. */
@@ -58,7 +58,7 @@ function coloursOf({ size: { height }, fps }) {
 
 /** Filters that give the pictures of a piece the rate, size and colours of the result. */
 function evenPictures(join, piece, source, after) {
-    const { width, height, x, y } = fitInto(join.size, source);
+    const at = placeOf(join, source);
     const { num, den } = parseRate(join.fps);
     const [from, to] = piece.step;
     // The fps filter repeats a picture until the next one, and of two at one place it takes the later one
@@ -67,8 +67,8 @@ function evenPictures(join, piece, source, after) {
         `tpad=stop_mode=clone:stop=${Math.ceil(from / to) + 2}`,
     ];
     const size = [
-        `scale=${width}:${height}:flags=bicubic+accurate_rnd:in_color_matrix=${source.matrix}:out_color_matrix=${coloursOf(join).matrix}:out_range=tv`,
-        'format=yuv420p', 'setsar=1', `pad=${join.size.width}:${join.size.height}:${x}:${y}`, ...after,
+        `scale=${at.width}:${at.height}:flags=bicubic+accurate_rnd:in_color_matrix=${source.matrix}:out_color_matrix=${coloursOf(join).matrix}:out_range=tv`,
+        'format=yuv420p', 'setsar=1', placeFilter(at), ...after,
     ];
     // The resize is the slow part, so it never works on repeated pictures
     return [...(from > to ? [...size, ...rate] : [...rate, ...size]), `trim=end_frame=${piece.length}`];
@@ -196,16 +196,16 @@ async function exportJoin(job, join, options) {
 
 /**
  * What processVideoWithAI needs to know about a join. Every reading has a segment, which says how its
- * pictures get into the result: { source, fit: see fitInto(), plain: large enough without AI }.
+ * pictures get into the result: { source, fit: see placeOf(), plain: large enough without AI }.
  */
 async function aiJoin(job, join, options) {
     const { parts, files, size, fps } = join;
     const sound = await joinSound(job, join, options);
     const pieces = piecesOf(parts).map((piece) => {
         const { map: { source } } = files.get(piece.mediaId);
-        const fit = fitInto(size, source);
+        const fit = placeOf(join, source);
         const own = outputSize(source, 1, 'source').picture;
-        return { ...piece, segment: { source, fit, plain: own.width >= fit.width && own.height >= fit.height } };
+        return { ...piece, segment: { source, fit, plain: files.size > 1 && own.width >= fit.width && own.height >= fit.height } };
     });
     const bars = new Map(); // the light grain must not lie on the black bars
     for (const { start, length, segment: { fit } } of pieces) {
@@ -231,12 +231,8 @@ async function aiJoin(job, join, options) {
             const at = secondsAt(parseRate(fps), part.start);
             return keptDamage(files.get(part.mediaId).map, [part]).map(({ from, to }) => ({ from: at + from, to: at + to }));
         }),
-        bars: [...bars.values()].flatMap(({ fit, when }) => {
-            const { x, y, width, height } = fit;
-            const boxes = [[0, 0, x, size.height], [x + width, 0, size.width - x - width, size.height], [0, 0, size.width, y], [0, y + height, size.width, size.height - y - height]];
-            return boxes.filter(([, , w, h]) => w > 0 && h > 0).map(([left, top, w, h]) => `drawbox=${left}:${top}:${w}:${h}:black:fill:enable='${anyOf(when)}'`);
-        }),
+        bars: [...bars.values()].flatMap(({ fit, when }) => barFilters(fit, `:enable='${anyOf(when)}'`)),
     };
 }
 
-module.exports = { piecesOf, fitInto, coloursOf, exportJoin, aiJoin };
+module.exports = { piecesOf, placeOf, coloursOf, exportJoin, aiJoin };

@@ -1,49 +1,17 @@
 /**
- * media.js - The Media panel with every imported file, and the View menu that turns panels on and off.
+ * media.js - The Media panel with every imported file.
  * The files are in editor.js. This only shows them, and calls it for every change.
  */
 
-// ─── View ───────────────────────────────────────────────────────────
-// What the user turned on or off is remembered. open: Media opened by itself, only for now
-const view = { media: undefined, settings: true, queue: true, open: false };
-
-const mediaIsOpen = () => view.media ?? view.open;
-
-function loadView(saved) {
-    for (const name of ['media', 'settings', 'queue']) if (typeof saved?.[name] === 'boolean') view[name] = saved[name];
-    showView();
-}
-
-function showView() {
-    const focused = document.activeElement;
-    $('mediaPanel').hidden = !mediaIsOpen();
-    $('settingsPanel').hidden = !view.settings;
-    $('smallExport').hidden = view.settings;
-    $('center').classList.toggle('no-queue', !view.queue);
-    if (focused && focused !== document.body && !focused.checkVisibility()) document.querySelector('[data-menu="view"]').focus();
-    media.render();
-    timeline.plan();
-}
+// media: true or false after the user opened or closed it. open: it opened by itself, only for now
+const view = { media: undefined, open: false };
 
 /** Media opens by itself for a second file, unless the user closed it before. */
 function openMedia() {
     if (view.media !== undefined || view.open || editor.files.length < 2) return;
     view.open = true;
-    showView();
+    panels.render();
 }
-
-function setView(name, on) {
-    view[name] = on;
-    library.view = { media: view.media, settings: view.settings, queue: view.queue };
-    saveLibrary();
-    showView();
-}
-
-const viewMenu = () => [
-    { label: 'Media', ticked: mediaIsOpen(), action: () => setView('media', !mediaIsOpen()) },
-    { label: 'Export settings', ticked: view.settings, action: () => setView('settings', !view.settings) },
-    { label: 'Queue', ticked: view.queue, action: () => setView('queue', !view.queue) },
-];
 
 // ─── Media ──────────────────────────────────────────────────────────
 const media = {
@@ -54,7 +22,7 @@ const media = {
 
     isSound: ({ kind, info }) => (info ? !info.video : kind === 'sound'), // also of a file that is missing
 
-    /** [text, class, longer text] */
+    /** [text, class, longer text, damaged: also say that parts are damaged] */
     stateOf(file) {
         const isUsed = editor.main === file || (!editor.main && editor.used.includes(file));
         const where = isUsed ? 'In the timeline' : 'Not used yet';
@@ -62,8 +30,9 @@ const media = {
         if (file.state === 'sound' && !isUsed) return ['Sound', '', 'Sound layers are coming in a later version'];
         if (['waiting', 'running'].includes(file.state)) return [file.state === 'waiting' ? 'Waiting to be checked' : `Checking${file.progress === null ? '' : ` ${file.progress}%`}`, '', where];
         if (['error', 'cancelled'].includes(file.state)) return [file.state === 'error' ? 'Cannot be cut' : 'Not checked', '', file.error || where];
-        if (file.found?.damaged.length) return ['Damaged parts', 'bad', `${where}. Damaged at ${formatDamage(file.found.damaged)}`];
-        return [where, isUsed ? 'ok' : '', where];
+        if (!file.found?.damaged.length) return [where, isUsed ? 'ok' : '', where];
+        const more = `${where}. Damaged at ${formatDamage(file.found.damaged)}`;
+        return isUsed ? [where, 'ok', more, true] : ['Damaged parts', 'bad', more];
     },
 
     render() {
@@ -74,15 +43,16 @@ const media = {
         for (const [i, file] of shown.entries()) {
             gone.delete(file.key);
             const card = this.cards.get(file.key) || this.makeCard(file);
-            const [text, className, more] = this.stateOf(file);
+            const [text, className, more, damaged = false] = this.stateOf(file);
             const length = lengthOf(file) ? formatClock(lengthOf(file)) : '';
             card.name.textContent = file.name;
             card.length.textContent = length;
             card.length.hidden = !length;
             card.state.textContent = text;
             card.state.className = `media-state ${className}`;
+            card.damaged.hidden = !damaged;
             card.open.title = `${file.name}\n${more}`;
-            card.open.setAttribute('aria-label', `${file.name}, ${length}, ${text}`);
+            card.open.setAttribute('aria-label', `${file.name}, ${length}, ${text}${damaged ? ', Damaged parts' : ''}`);
             card.add.setAttribute('aria-label', `Add ${file.name} to the timeline`);
             card.node.draggable = file.state === 'ready';
             const picture = file.id && file.info?.video ? `/api/frame/${file.id}/2` : null;
@@ -104,11 +74,11 @@ const media = {
     makeCard(file) {
         const card = {
             picture: el('img', { alt: '', draggable: false }), length: el('span', { className: 'media-length num' }),
-            name: el('b'), state: el('span'), add: el('button', { type: 'button', className: 'media-add', title: 'Add to the end of the timeline' }),
+            name: el('b'), state: el('span'), damaged: el('span', { className: 'media-state bad', textContent: 'Damaged parts' }), add: el('button', { type: 'button', className: 'media-add', title: 'Add to the end of the timeline' }),
         };
         card.wave = $('waveIcon').content.firstElementChild.cloneNode(true);
         card.add.append($('plusIcon').content.firstElementChild.cloneNode(true));
-        card.open = el('button', { type: 'button', className: 'media-open' }, el('span', { className: 'media-picture' }, card.picture, card.wave, card.length), card.name, card.state);
+        card.open = el('button', { type: 'button', className: 'media-open' }, el('span', { className: 'media-picture' }, card.picture, card.wave, card.length), card.name, card.state, card.damaged);
         card.open.setAttribute('aria-haspopup', 'menu');
         card.node = el('div', { className: 'media-card', role: 'listitem' }, card.open, card.add);
         card.picture.addEventListener('error', () => { card.picture.hidden = true; });

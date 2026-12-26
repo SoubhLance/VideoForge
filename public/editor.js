@@ -19,6 +19,7 @@ const editor = {
     session: 0,       // a new number when something else is in the timeline
     nextKey: 1,
     changes: [],      // of the numbering, for onNumbered
+    target: { resolution: 'source', scale: 1 }, // what is exported, see frameSize() in project.js. null: only the sound
     onNumbered: () => {}, // the frames are not the ones that were saved, see renumber()
     onChange: () => {}, // the clips, the files, the selection or a state changed
     onMove: () => {},   // only the playhead moved
@@ -47,6 +48,8 @@ const editor = {
     get empty() { return Boolean(this.project) && this.clips.length === 0; },
     get edited() { return Boolean(this.project) && !this.empty && !VideoForgeProject.isUnedited(this.project); },
     get joined() { return Boolean(this.project) && VideoForgeProject.isJoin(this.project); },
+    /** One file whose ratio, or the way its picture is fitted, changes the export. */
+    get framed() { return Boolean(this.project && this.target) && !this.empty && VideoForgeProject.isFramed(this.project, this.target); },
     /** Nothing was ever changed, apart from another whole video in the timeline. */
     get untouched() {
         const { history } = this;
@@ -284,14 +287,44 @@ const editor = {
         });
     },
 
-    /** What the player needs to know about a file. In a join, every picture has its place in the result. */
-    sourceOf(mediaId) {
+    /** The size of the result, as the player shows it. AI only changes how many pixels it has. */
+    frame(project = this.project) { return VideoForgeProject.frameSize(project, { resolution: this.target?.resolution }); },
+
+    /** Where the pictures of all files are in the result, as text to compare. */
+    placesOf(project) {
+        const frame = this.frame(project);
+        return JSON.stringify(VideoForgeProject.usedMedia(project).map(media => VideoForgeProject.place(frame, media, project.output.picture)));
+    },
+
+    /** Where the picture of a file is in the result, or null if it is all of it. */
+    placeOf(mediaId) {
         const { project } = this;
+        const { ratio, picture } = project.output;
+        const isWhole = !this.joined && picture === 'fit' && ratio === 'original' && (this.target?.resolution ?? 'source') === 'source';
+        return isWhole ? null : VideoForgeProject.place(this.frame(), project.media.find(media => media.id === mediaId), picture);
+    },
+
+    /** Ratio, picture or resolution changed. The playback goes on, only the place of the picture is another one. */
+    refit() {
+        if (!this.ready || !player.edited || this.empty) return;
+        const before = JSON.stringify(this.cut.parts.map(({ source }) => source.fit));
+        for (const { source } of this.cut.parts) source.fit = this.placeOf(source.key);
+        if (before !== JSON.stringify(this.cut.parts.map(({ source }) => source.fit)) && !this.playing && !this.trimming) this.cut.show(this.position);
+    },
+
+    /** What the export settings make of the project. */
+    setTarget(target) {
+        this.target = target;
+        this.refit();
+    },
+
+    /** What the player needs to know about a file. */
+    sourceOf(mediaId) {
         const { id, found } = this.fileOf(mediaId);
         const [num, den = 1] = found.fps.split('/').map(Number);
         return {
             key: mediaId, num, den, frames: found.frames, url: `/api/edit/${id}/video?${found.direct ? 'original' : 'copy'}`,
-            fit: this.joined ? VideoForgeProject.fitInto(project.output, project.media.find(media => media.id === mediaId)) : null,
+            fit: this.placeOf(mediaId),
         };
     },
 
@@ -354,7 +387,7 @@ const editor = {
     // ─── Edits ──────────────────────────────────────────────────────
     /** Take over a new project. position: where the playhead goes, or nothing to leave it. */
     change(history, position = this.position) {
-        const partsOf = project => JSON.stringify([VideoForgeProject.keptParts(project), project.output]);
+        const partsOf = project => JSON.stringify([VideoForgeProject.keptParts(project), { ...project.output, ratio: null, picture: null }]);
         const parts = partsOf(this.project);
         this.history = history;
         if (!VideoForgeProject.find(this.project, this.selected)) this.selected = null;
@@ -368,6 +401,7 @@ const editor = {
             }
             if (this.frames && (moved || !this.playing)) this.cut.show(position);
             if (playing && !this.playing && this.frames) this.cut.play();
+            this.refit();
         }
         this.onChange();
     },
@@ -420,7 +454,7 @@ const editor = {
         }
     },
 
-    /** The size or the rate of a join. See pickOutput(). */
+    /** The size or the rate of a join, the ratio or the picture. See pickOutput(). */
     pick(picked) { if (this.canEdit()) this.apply(VideoForgeProject.pickOutput(this.project, picked)); },
 
     split() {

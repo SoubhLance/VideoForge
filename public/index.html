@@ -21,8 +21,8 @@
             <button type="button" data-menu="presets" aria-haspopup="menu">Presets</button>
             <button type="button" data-menu="help" aria-haspopup="menu">Help</button>
         </nav>
-        <button type="button" class="btn small-export" id="smallExport" hidden>Export</button>
         <button type="button" class="gpu-status" id="gpuStatus" aria-haspopup="dialog"><span class="dot" aria-hidden="true"></span><span id="gpuText">Checking GPU</span></button>
+        <button type="button" class="btn small-export" id="smallExport" hidden>Export</button>
     </header>
 
     <main class="workspace">
@@ -35,9 +35,13 @@
         </nav>
 
         <div class="center" id="center" data-page="editor">
-            <div class="stage">
-            <section class="panel media" id="mediaPanel" aria-label="Media" hidden>
-                <h2>Media</h2>
+            <div class="place panel" data-place="top" hidden>
+                <div class="place-head"></div>
+            </div>
+            <div class="edge" data-edge="top" role="separator" tabindex="0" aria-orientation="horizontal" aria-label="Height of the panels at the top" title="Drag to resize" hidden></div>
+            <div class="place panel" data-place="left" hidden>
+                <div class="place-head"></div>
+            <section class="media" id="mediaPanel" data-panel="media" aria-label="Media" hidden>
                 <div class="media-tools">
                     <div class="scales" id="mediaFilter" role="group" aria-label="Show">
                         <button type="button" data-filter="all" aria-pressed="true">All</button>
@@ -53,6 +57,25 @@
                 <template id="plusIcon"><svg class="icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg></template>
                 <template id="waveIcon"><svg class="icon media-wave" viewBox="0 0 108 72" aria-hidden="true"><path d="M12 32v8M20 26v20M28 18v36M36 28v16M44 12v48M52 22v28M60 30v12M68 16v40M76 24v24M84 29v14M92 20v32"></path></svg></template>
             </section>
+            </div>
+            <div class="edge" data-edge="left" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Width of the panels on the left" title="Drag to resize" hidden></div>
+            <div class="viewer" id="viewer">
+                <div class="viewer-bar" id="viewerBar" role="group" aria-label="Viewer" hidden>
+                    <label>Ratio <select id="ratio">
+                        <option value="original">Original</option><option>16:9</option><option>1:1</option><option>9:16</option><option>2.35:1</option>
+                    </select></label>
+                    <span class="mute num" id="ratioSize" role="status" title="The size of the exported video" hidden></span>
+                    <label>Picture <select id="picture">
+                        <option value="fit">Fit, black bars</option><option value="fill">Fill, cut the edges</option><option value="stretch">Stretch</option>
+                    </select></label>
+                    <div class="tools viewer-zoom" role="group" aria-label="View, not the video">
+                        <button type="button" class="tool" id="viewHand" aria-label="Move the view" aria-pressed="false" disabled><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 12V6.5a1.5 1.5 0 0 1 3 0V11V4.5a1.5 1.5 0 0 1 3 0V11V6a1.5 1.5 0 0 1 3 0v6V9a1.5 1.5 0 0 1 3 0v5a7 7 0 0 1-7 7c-3 0-4.5-1.5-6-4l-2.8-4.6a1.5 1.5 0 0 1 2.5-1.6z"></path></svg></button>
+                        <button type="button" class="tool" id="viewOut" aria-label="Shrink the view" title="Shrink the view" disabled><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"></path></svg></button>
+                        <span class="num" id="viewZoom" role="status">Fit</span>
+                        <button type="button" class="tool" id="viewIn" aria-label="Enlarge the view" title="Enlarge the view" disabled><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg></button>
+                        <button type="button" class="tool" id="viewFit" title="Show the whole picture" disabled><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"></path></svg>Fit</button>
+                    </div>
+                </div>
             <section class="preview" id="preview" aria-label="Preview">
                 <input type="file" id="fileInput" hidden multiple accept=".dat,.mp4,.avi,.mkv,.mov,.flv,.webm,.mpeg,.mpg,.3gp,.vob,.mp3,.wav,.aac,.flac">
 
@@ -78,7 +101,7 @@
 
                 <div class="compare" id="compareView" hidden>
                     <img id="afterImg" alt="The frame after upscaling">
-                    <img id="beforeImg" alt="The same frame before upscaling">
+                    <div class="before"><img id="beforeImg" alt="The same frame before upscaling"></div>
                     <div class="split" aria-hidden="true"><span><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7l-5 5 5 5M15 7l5 5-5 5"></path></svg></span></div>
                     <input type="range" id="splitRange" min="0" max="100" step="0.1" value="50" aria-label="Compare before and after">
                     <div class="tag tag-left"><b>Original</b><span id="beforeSize"></span></div>
@@ -91,10 +114,13 @@
                 </div>
             </section>
             </div>
-
-            <section class="panel timeline" aria-label="Timeline">
-                <div class="timeline-head">
-                    <h2>Timeline</h2>
+            <section class="panel page" id="page" tabindex="-1" hidden></section>
+            <div class="panel queue-page" id="queuePage" hidden><h2>Queue</h2></div>
+            <div class="edge" data-edge="bottom" role="separator" tabindex="0" aria-orientation="horizontal" aria-label="Height of the panels at the bottom" title="Drag to resize" hidden></div>
+            <div class="place panel" data-place="bottom" hidden>
+                <div class="place-head"></div>
+            <section class="timeline" id="timelinePanel" data-panel="timeline" aria-label="Timeline">
+                <div class="panel-extra">
                     <button type="button" class="file-name" id="fileName" aria-haspopup="dialog" title="File info" hidden></button>
                     <div class="mute file-facts" id="fileFacts"></div>
                 </div>
@@ -138,9 +164,11 @@
                     </div>
                 </div>
             </section>
-
-            <section class="panel queue" id="queue" aria-label="Queue" tabindex="-1">
-                <h2>Queue</h2>
+            </div>
+            <div class="edge" data-edge="below" role="separator" tabindex="0" aria-orientation="horizontal" aria-label="Height of the panels at the bottom edge" title="Drag to resize" hidden></div>
+            <div class="place panel" data-place="below" hidden>
+                <div class="place-head"></div>
+            <section class="queue" id="queue" data-panel="queue" aria-label="Queue" tabindex="-1">
                 <div class="queue-list" id="queueList"><div class="queue-empty mute" id="queueEmpty">No exports yet</div></div>
                 <template id="jobTemplate">
                     <div class="job">
@@ -152,17 +180,19 @@
                     </div>
                 </template>
             </section>
-
-            <section class="panel page" id="page" tabindex="-1" hidden></section>
-        </div>
-
-        <aside class="panel settings" id="settingsPanel" aria-label="Export settings">
-            <h2 class="settings-title">Export settings</h2>
+            </div>
+            <div class="edge" data-edge="right" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Width of the panels on the right" title="Drag to resize" hidden></div>
+            <div class="place panel" data-place="right" hidden>
+                <div class="place-head"></div>
+        <section class="settings" id="settingsPanel" data-panel="settings" aria-label="Export settings">
             <div class="settings-scroll">
                 <div class="join-note" id="joinNote" hidden>
-                    <div id="joinText" role="status"></div>
-                    <div class="join-row" id="joinSize"><span id="joinSizeText"></span><button type="button" class="btn" id="joinSizeBtn"></button></div>
-                    <label class="join-row" id="joinRateRow"><span>Frame rate</span><select id="joinRate"></select></label>
+                    <div class="join-head"><span class="num" id="joinLine" role="status"></span><button type="button" id="joinMore" aria-expanded="false" aria-controls="joinDetails">Details</button></div>
+                    <div id="joinDetails" hidden>
+                        <div id="joinText"></div>
+                        <div class="join-row" id="joinSize"><span id="joinSizeText"></span><button type="button" class="btn" id="joinSizeBtn"></button></div>
+                        <label class="join-row" id="joinRateRow"><span>Frame rate</span><select id="joinRate"></select></label>
+                    </div>
                 </div>
                 <div>
                     <h2>Format</h2>
@@ -246,7 +276,11 @@
                 </div>
                 <button type="button" class="export" id="exportBtn" disabled>Export</button>
             </div>
-        </aside>
+        </section>
+            </div>
+            <div id="closedPanels" hidden></div>
+            <div class="drop-areas" id="dropAreas" aria-hidden="true" hidden></div>
+        </div>
     </main>
 
     <dialog class="about" id="about" aria-label="About VideoForge">
@@ -277,10 +311,13 @@
     <script src="player.js"></script>
     <script src="project.js"></script>
     <script src="cut-player.js"></script>
+    <script src="layout.js"></script>
     <script src="editor.js"></script>
     <script src="timeline.js"></script>
     <script src="work.js"></script>
     <script src="media.js"></script>
+    <script src="viewer.js"></script>
+    <script src="panels.js"></script>
     <script src="app.js"></script>
 </body>
 

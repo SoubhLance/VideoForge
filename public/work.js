@@ -21,8 +21,8 @@ const work = (() => {
     const settings = () => Object.fromEntries(Object.keys(DEFAULTS).map(key => [key, options[key]]));
     /** What the user made. Files that nothing uses, and facts about files, are no work. */
     const asText = () => {
-        const { layers, output: { pickedSize, pickedFps } } = project();
-        return JSON.stringify([layers, pickedSize, pickedFps, settings(), $('outputName').value]);
+        const { layers, output: { pickedSize, pickedFps, ratio, picture } } = project();
+        return JSON.stringify([layers, pickedSize, pickedFps, ratio, picture, settings(), $('outputName').value]);
     };
     const title = () => name || file?.name.replace(/\.[^.]+$/, '') || missing?.name || '';
     const hasWork = () => Boolean(project());
@@ -257,7 +257,7 @@ const work = (() => {
         if (editor.saved && !isUnedited(editor.saved)) return 'Your cuts are not ready yet, because the video has to be checked first.';
         if (!editor.project || editor.empty) return '';
         if (editor.joined && !editor.ready) return editor.error ? `${editor.deciding.name} cannot be cut: ${editor.error}` : `${editor.deciding.name} has to be checked first.`;
-        return exportProblem(editor.project) || '';
+        return exportProblem(editor.project, editor.target) || '';
     }
 
     /** The frames are not the ones that were saved. Every clip is still there. */
