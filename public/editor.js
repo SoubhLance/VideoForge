@@ -5,12 +5,14 @@
 const editor = {
     id: null,
     name: '',
-    // none, waiting, running, ready, cancelled, error, or sound for a file without a picture
+    // none, waiting, running, ready, cancelled, error, sound for a file without a picture, or missing
     state: 'none',
     progress: null,
     error: null,
     video: null,      // what the server found: { frames, fps, numbering, direct, damaged, hasSound, ... }
     history: null,
+    initial: null,    // the project before the first edit
+    saved: null,      // a project that was opened, until its video is counted
     selected: null,   // id of a clip
     trimming: null,   // { id, edge } while an end of a clip is moved
     moving: false,    // while a clip is dragged to another place
@@ -19,6 +21,7 @@ const editor = {
     failures: 0,      // of the player, for this file
     round: 0,         // a new number for each try to get a file ready
     stopping: null,   // promise while a cancelled try ends
+    onNumbered: () => {}, // the frames are not the ones that were saved, see renumber()
     onChange: () => {}, // the clips, the selection or the state changed
     onMove: () => {},   // only the playhead moved
 
@@ -30,6 +33,8 @@ const editor = {
     /** Everything was deleted. Undo still works. */
     get empty() { return Boolean(this.project) && this.clips.length === 0; },
     get edited() { return Boolean(this.project) && !this.empty && !VideoForgeProject.isUnedited(this.project); },
+    /** Clips after the end of the video, see renumber(). */
+    get outside() { return this.project ? VideoForgeProject.outsideOf(this.project) : []; },
     get canUndo() { return Boolean(this.history?.past.length); },
     get canRedo() { return Boolean(this.history?.future.length); },
     get position() { return this.cut?.position ?? 0; },
@@ -41,17 +46,26 @@ const editor = {
     get kept() { return this.project ? this.frames / this.video.frames : 1; },
 
     // ─── Get a file ready ───────────────────────────────────────────
-    open(id, name, info) {
+    /** saved: a project with this video */
+    open(id, name, info, saved = null) {
         this.close();
-        Object.assign(this, { id, name, stopping: null });
+        Object.assign(this, { id, name, saved, stopping: null });
         if (info.video) this.prepare();
         else this.setState('sound');
+    },
+
+    /** Show a project whose video is not there. Nothing can be changed until it is found. */
+    openMissing(name, project) {
+        this.close();
+        const { frames, fps, numbering, width, height, hasSound } = project.media[0];
+        Object.assign(this, { name, video: { frames, fps, numbering, width, height, hasSound, damaged: [] }, history: VideoForgeProject.createHistory(project) });
+        this.setState('missing');
     },
 
     close() {
         if (['waiting', 'running'].includes(this.state)) this.cancel().catch(() => {});
         this.leavePlayer();
-        Object.assign(this, { id: null, name: '', video: null, history: null, selected: null, trimming: null, moving: false, finished: false, failures: 0 });
+        Object.assign(this, { id: null, name: '', video: null, history: null, initial: null, saved: null, selected: null, trimming: null, moving: false, finished: false, failures: 0 });
         this.setState('none');
     },
 
@@ -95,14 +109,21 @@ const editor = {
     begin(found) {
         const same = this.video && ['frames', 'fps', 'numbering'].every(key => this.video[key] === found[key]);
         this.video = found;
+        let change = null;
         if (!same) {
             const { frames, numbering, fps, width, height, hasSound } = found;
-            this.history = VideoForgeProject.createHistory(VideoForgeProject.create({ name: this.name, path: '', frames, numbering, fps, width, height, hasSound }));
+            const before = this.saved || (this.project !== this.initial && this.project); // never lose an edit
+            this.initial = VideoForgeProject.create({ name: this.name, path: '', frames, numbering, fps, width, height, hasSound });
+            const fitted = before ? VideoForgeProject.renumber(before, found) : { project: this.initial, change: null };
+            this.history = VideoForgeProject.createHistory(fitted.project);
+            this.saved = null;
+            change = fitted.change;
         }
         this.setState('ready');
         if (player.edited) this.openPlayer(this.position);
         else if (player.playing()) video.addEventListener('pause', () => this.takeOver(), { once: true });
         else this.takeOver();
+        this.onNumbered(change);
     },
 
     // ─── Playback ───────────────────────────────────────────────────
@@ -134,7 +155,7 @@ const editor = {
 
     openPlayer(position) {
         this.cut.open(`/api/edit/${this.id}/video?${this.video.direct ? 'original' : 'copy'}`, this.video.fps);
-        this.cut.setParts(VideoForgeProject.keptParts(this.project));
+        this.cut.setParts(VideoForgeProject.keptParts(this.project), this.video.frames);
         return Promise.resolve(this.cut.show(position)).then(() => this.onMove());
     },
 
@@ -193,7 +214,7 @@ const editor = {
         const moved = position !== this.position;
         if (JSON.stringify(kept) !== parts) {
             if (playing) this.cut.stop();
-            this.cut.setParts(kept);
+            this.cut.setParts(kept, this.video.frames);
             this.finished = false;
         }
         if (this.frames && (moved || !this.playing)) this.cut.show(position);
@@ -218,6 +239,7 @@ const editor = {
             return true;
         }
         if (['waiting', 'running'].includes(this.state)) showToast('The video is still being checked. You can cut it in a moment.');
+        else if (this.state === 'missing') showToast('The video is missing. Locate it first.');
         else if (this.state === 'sound') showToast('Sound files cannot be cut yet.');
         return false;
     },
@@ -302,7 +324,7 @@ const editor = {
         this.trimming = null;
         this.history = keep ? VideoForgeProject.commit(this.history) : VideoForgeProject.cancelDrag(this.history);
         const { item } = VideoForgeProject.find(this.project, id);
-        this.cut.setParts(VideoForgeProject.keptParts(this.project));
+        this.cut.setParts(VideoForgeProject.keptParts(this.project), this.video.frames);
         this.finished = false;
         const start = this.startOf(item);
         this.cut.show(!keep ? position : edge === 'in' ? start : start + item.outFrame - item.inFrame - 1);

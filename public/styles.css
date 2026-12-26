@@ -243,6 +243,9 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
 .clip-label .num { margin-left: 3px; font-weight: 450; color: #cfd5da; }
 .clip.narrow .clip-label { display: none; }
 .clip.selected::after { content: ''; position: absolute; inset: 0; border: 2px solid var(--accent); border-radius: 7px; }
+.clip.broken { background: #2a1a1a; box-shadow: inset 0 0 0 2px var(--bad); }
+.clip.broken .clip-pictures { background: none; }
+.clip.broken.selected { box-shadow: none; }
 .clip:focus-visible { outline-color: #fff; }
 .clip.leaving { opacity: .35; }
 .clip.ghost { top: 26px; z-index: 2; opacity: .85; pointer-events: none; }
@@ -413,6 +416,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .6); }
 .table th, .table td { padding: 7px 10px 7px 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 .table td:first-child { overflow-wrap: anywhere; font-weight: 600; }
 .dialog-body .rows { margin: 12px 0; }
+.dialog-body .small { overflow-wrap: anywhere; }
 .rows { display: flex; flex-direction: column; gap: 6px; }
 .rows .choice { width: 100%; }
 .row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }

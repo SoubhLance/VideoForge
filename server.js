@@ -1,3 +1,4 @@
+const processes = require('./processes'); // first, see there
 const express = require('express');
 const multer = require('multer');
 const path = require('path');
@@ -17,6 +18,7 @@ const previewCopy = require('./preview-copy');
 const cutExport = require('./cut-export');
 const projects = require('./public/project');
 const about = require('./about');
+const unfinished = require('./unfinished');
 
 // Prevent server crashes from unhandled errors
 process.on('uncaughtException', (err) => {
@@ -990,12 +992,14 @@ async function runJob(job, partPath, encode) {
     job.status = 'converting';
     job.stage = 'Starting';
     job.startedAt = Date.now();
+    unfinished.begin(partPath);
     try {
         await encode();
         control.throwIfCancelled(job);
     } catch (error) {
         const err = job.stalled || error;
         storage.discardPart(partPath);
+        unfinished.end(partPath);
         if (job.cancelRequested) return markCancelled(job);
         console.error('[Convert] Job failed:', err.message);
         const lastLines = (err.output || '').trim().split(/\r?\n/).slice(-6);
@@ -1007,8 +1011,10 @@ async function runJob(job, partPath, encode) {
         const others = [...jobs.values()].filter(other => other !== job);
         job.outputPath = storage.commitOutput(partPath, job.outputPath, job.outputBaseName, others);
         job.outputFileName = path.basename(job.outputPath);
+        unfinished.end(partPath);
     } catch (err) {
         // The encode itself worked, so keep the file and say where it is
+        unfinished.end(partPath, true);
         console.error('[Output] Could not rename export:', err.message);
         return endJob(job, 'error', 'Error', `The export finished but could not be renamed. It is saved as ${partPath}`);
     }
@@ -1412,6 +1418,9 @@ function cleanupOldFiles() {
 // ─── Start server ───────────────────────────────────────────────────
 async function start(port = PORT, { token = null } = {}) {
     WORK_DIRS.forEach(d => fs.mkdirSync(d, { recursive: true }));
+    processes.allow();
+    await processes.stopLeftovers(); // before their files are looked at
+    unfinished.load();
     const saved = settings.load().outputDir;
     if (saved && fs.existsSync(saved)) customOutputDir = saved; // not if the drive is gone
     const server = await listen(port, token);
@@ -1477,7 +1486,9 @@ async function shutdown() {
     shuttingDown = true;
     const stopped = [...activeJobs().map(cancelJob), ...[...jobs.values()].map(cancelEdit)];
     control.cancelAll(); // previews
-    await Promise.all(stopped);
+    // Also what no job knows about, such as an FFprobe. A job that waits for it can end then.
+    const [left] = await Promise.all([processes.stopAll(), ...stopped]);
+    if (left.length) console.error(`[Quit] Still running: ${left.join(', ')}`);
     if (httpServer) {
         httpServer.close();
         httpServer.closeAllConnections();
@@ -1488,5 +1499,5 @@ if (require.main === module) {
     start().catch(() => process.exit(1));
 }
 
-module.exports = { app, start, shutdown, importFile, activeJobs, jobs, cleanupOldFiles };
+module.exports = { app, start, shutdown, importFile, activeJobs, jobs, cleanupOldFiles, unfinished, ALLOWED_EXTS };
 

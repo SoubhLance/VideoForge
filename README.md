@@ -49,6 +49,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 - **One-click Presets** — Web (720p), High Quality (1080p), 4K Master, GIF, Archive, and Audio-only
 - **Notifications** — Windows tells you when an export ends while you use another program
 - **Works Offline** — FFmpeg, the AI models, the font and all images are part of the installed app
+- **Projects** — Save cuts and export settings in a `.vforge` file. Unsaved work is offered again after a crash (desktop app)
 - **Keyboard Shortcuts** — Import, export, playback and every edit, see [Keyboard Shortcuts](#keyboard-shortcuts)
 - **Metadata Probe** — FFprobe integration for codec, resolution, FPS, and bitrate inspection
 
@@ -169,6 +170,11 @@ VideoForge/
 ├── storage.js             # Safe cleanup and export naming
 ├── settings.js            # The saved export folder and default encoder
 ├── recent.js              # Recent files of the desktop app
+├── project-file.js        # Reads, checks and writes .vforge files
+├── project-session.js     # The open project of the desktop app: save, open, recover
+├── autosave.js            # Copies of unsaved work for after a crash
+├── unfinished.js          # Remembers .part files until their export has ended
+├── processes.js           # Knows every running FFmpeg, FFprobe and AI process
 ├── about.js               # Licenses and system info for the About popup
 ├── job-control.js         # Tracks and stops running processes
 ├── encoders.js            # NVENC test and encoder choice
@@ -187,6 +193,7 @@ VideoForge/
 │   ├── editor.js          # The open edit: getting ready, every change and undo
 │   ├── cut-player.js      # Plays only the kept parts, frame by frame
 │   ├── timeline.js        # Timeline panel: clips, trim handles, zoom and pictures
+│   ├── work.js            # Projects in the page: title, questions, missing videos
 │   ├── ui.js              # Menus, dialogs and messages
 │   ├── fonts/             # Hanken Grotesk and its license
 │   └── splash/            # Startup screen of the desktop app
@@ -297,7 +304,9 @@ The server only accepts connections from this computer. In the desktop app, ever
 |---|---|
 | `Ctrl + O` | Import media file |
 | `Ctrl + E` | Start export/conversion |
-| `Ctrl + N` | Clear workspace |
+| `Ctrl + N` | New project, or clear the workspace in a browser |
+| `Ctrl + Shift + O` | Open a project (desktop app) |
+| `Ctrl + S`, `Ctrl + Shift + S` | Save, save as (desktop app) |
 | `Space` | Play or pause |
 | `Left`, `Right` | Move one frame |
 | `Home`, `End` | Go to the start or the end |

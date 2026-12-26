@@ -102,10 +102,11 @@ const VideoForgeProject = (() => {
     function trim(project, itemId, edge, frame) {
         const { problem, layer, item, media } = editable(project, itemId);
         if (problem) return refuse(project, problem);
+        if (item.inFrame >= media.frames) return refuse(project, 'This clip lies after the end of the video. Delete it.');
         if (!Number.isFinite(frame) || !['in', 'out'].includes(edge)) return refuse(project, 'This is not a place in the clip.');
         const wanted = Math.round(frame);
         const changed = edge === 'in'
-            ? { ...item, inFrame: Math.max(0, Math.min(item.outFrame - 1, wanted)) }
+            ? { ...item, inFrame: Math.max(0, Math.min(item.outFrame - 1, media.frames - 1, wanted)) }
             : { ...item, outFrame: Math.min(media.frames, Math.max(item.inFrame + 1, wanted)) };
         if (changed.inFrame === item.inFrame && changed.outFrame === item.outFrame) return refuse(project, null);
         return { project: replaceLayer(project, layer, { ...layer, items: layer.items.map(other => (other === item ? changed : other)) }), problem: null };
@@ -139,6 +140,38 @@ const VideoForgeProject = (() => {
         const items = layer.items.filter(other => other !== item);
         items.splice(place, 0, item);
         return { project: replaceLayer(project, layer, { ...layer, items }), problem: null };
+    }
+
+    // ─── Another numbering ──────────────────────────────────────────
+    /** Clips that end after the last frame of their video. Only possible after renumber(). */
+    const outsideOf = (project) => mainLayer(project).items.filter(item => item.outFrame > mediaOf(project, item).frames);
+
+    /**
+     * Fit a project to a video that was counted again: { project, change }. found: { frames, fps, numbering, ... }.
+     * change is null if nothing is different, or says what: { before, after: { frames, fps }, outside: clips }.
+     * Every clip stays. Its frames keep their numbers, or their times if the frame rate is another
+     * one. What went up to the end of the video still does. A clip after the new end stays as it is.
+     */
+    function renumber(project, found) {
+        const media = project.media[0];
+        const keys = ['frames', 'numbering', 'fps', 'width', 'height', 'hasSound'];
+        if (keys.every(key => media[key] === found[key])) return { project, change: null };
+        const [old, now] = [parseFps(media.fps), parseFps(found.fps)];
+        const [up, down] = [old.den * now.num, old.num * now.den];
+        const place = (frame) => (up === down ? frame : Math.round(frame * up / down));
+        const fit = (item) => {
+            if (item.mediaId !== media.id) return item;
+            const inFrame = place(item.inFrame);
+            const toEnd = item.outFrame === media.frames && inFrame < found.frames;
+            return { ...item, inFrame, outFrame: toEnd ? found.frames : Math.max(inFrame + 1, place(item.outFrame)) };
+        };
+        const { width, height, fps } = found;
+        const next = {
+            ...project, output: { width, height, fps },
+            media: [{ ...media, ...Object.fromEntries(keys.map(key => [key, found[key]])), duration: toMicroseconds(found.frames, fps) }, ...project.media.slice(1)],
+        };
+        const result = { ...next, layers: project.layers.map(layer => withTimes(next, { ...layer, items: layer.items.map(fit) })) };
+        return { project: result, change: { before: { frames: media.frames, fps: media.fps }, after: { frames: found.frames, fps }, outside: outsideOf(result).length } };
     }
 
     // ─── Undo and redo ──────────────────────────────────────────────
@@ -199,6 +232,7 @@ const VideoForgeProject = (() => {
         const other = project.layers.find(layer => layer !== main && layer.items.length);
         if (other) return `This version cannot export the layer ${other.name}.`;
         if (main.hidden || main.muted) return 'This version cannot export a hidden or muted video layer.';
+        if (outsideOf(project).length) return 'A clip lies after the end of its video. Trim or delete it first.';
         if (!main.items.length) return 'The timeline is empty, so there is nothing to export.';
         if (new Set(main.items.map(item => item.mediaId)).size > 1) return 'This version cannot join different videos.';
         const extra = main.items.flatMap(item => Object.keys(item)).find(key => !ITEM_KEYS.includes(key));
@@ -216,8 +250,8 @@ const VideoForgeProject = (() => {
     const isFps = (value) => typeof value === 'string' && /^\d{1,9}(\/\d{1,9})?$/.test(value) && parseFps(value).num > 0 && parseFps(value).den > 0;
     const isUnique = (list) => new Set(list.map(({ id }) => id)).size === list.length;
 
-    /** Why this is not a valid project, or null. Its times are not trusted: see normalize(). */
-    function validate(project) {
+    /** Why this is not a valid project, or null. Its times are not trusted: see normalize(). allowOutside: see outsideOf(). */
+    function validate(project, { allowOutside = false } = {}) {
         if (!isObject(project)) return 'This is not a project.';
         if (Number.isInteger(project.version) && project.version > VERSION) return 'This project was made with a newer VideoForge.';
         if (project.version !== VERSION) return 'The version of this project is not valid.';
@@ -244,7 +278,7 @@ const VideoForgeProject = (() => {
             const source = mediaOf(project, item);
             if (!source) return 'A clip in the project has no video.';
             const { inFrame, outFrame } = item;
-            if (!Number.isInteger(inFrame) || !isCount(outFrame) || inFrame < 0 || outFrame <= inFrame || outFrame > source.frames) return 'A clip in the project is outside its video.';
+            if (!Number.isInteger(inFrame) || !isCount(outFrame) || inFrame < 0 || outFrame <= inFrame || (outFrame > source.frames && !allowOutside)) return 'A clip in the project is outside its video.';
         }
         return null;
     }
@@ -256,7 +290,7 @@ const VideoForgeProject = (() => {
 
     return {
         VERSION, LAYER_TYPES, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, totalFrames, duration, find, frameAt,
-        create, trim, split, remove, move, createHistory, drag, commit, cancelDrag, undo, redo,
+        create, trim, split, remove, move, createHistory, drag, commit, cancelDrag, undo, redo, renumber, outsideOf,
         keptParts, isUnedited, exportProblem, validate, normalize,
     };
 })();

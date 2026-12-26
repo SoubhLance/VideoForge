@@ -5,6 +5,8 @@ const path = require('path');
 const paths = require('./paths');
 const { TOKEN_HEADER } = require('./security');
 const { createRecent } = require('./recent');
+const processes = require('./processes');
+const { createProjects } = require('./project-session');
 
 // Who we are, before anything uses it. The ID must be the appId in package.json, because
 // Windows matches the window, the shortcuts and the notifications by it.
@@ -43,6 +45,35 @@ const libraryFile = path.join(app.getPath('userData'), 'library.json');
 const recent = createRecent(path.join(app.getPath('userData'), 'recent.json'));
 
 let serverModule = null;
+const PROJECT_TYPE = [{ name: 'VideoForge project', extensions: ['vforge'] }];
+const VIDEO_TYPES = () => [{ name: 'Videos', extensions: serverModule.ALLOWED_EXTS.map(ext => ext.slice(1)) }];
+const chooseFile = async (title, filters, defaultPath) => {
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, { title, filters, defaultPath, properties: ['openFile'] });
+    return canceled ? null : filePaths[0];
+};
+const projects = createProjects({
+    // Not in work, because that folder is cleaned
+    dir: path.join(app.getPath('userData'), 'autosave'),
+    server: () => serverModule,
+    recent,
+    dialogs: {
+        open: () => chooseFile('Open project', PROJECT_TYPE),
+        locate: name => chooseFile(`Locate ${name}`, VIDEO_TYPES()),
+        save: async (defaultPath) => {
+            const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, { title: 'Save project', defaultPath, filters: PROJECT_TYPE });
+            return canceled ? null : filePath;
+        },
+    },
+    askNetwork: async (place) => {
+        const { response } = await dialog.showMessageBox(mainWindow, {
+            type: 'question', buttons: ['Connect', 'Do not connect'], defaultId: 1, cancelId: 1, title: 'VideoForge',
+            message: `This project uses a video on another computer: ${place}`,
+            detail: 'Windows may send your user name to that computer. Connect only if you know it.',
+        });
+        return response === 0;
+    },
+    onProblem: text => mainWindow?.webContents.send('autosave-problem', text),
+});
 let appUrl = null;       // set when the server is ready
 let splashDone = false;  // the splash played to the end or was skipped
 let splashWindow = null;
@@ -170,7 +201,27 @@ function registerIpc() {
     handle('import-file', importFile);
     handle('list-recent', () => recent.list());
     handle('open-recent', (key) => importFile(recent.pathOf(key)));
+    handle('open-recent-project', (key) => projects.read(recent.pathOf(key)));
     handle('clear-recent', () => recent.clear());
+
+    // Projects. The page gets a ticket for a file that was read, and no paths, see project-session.js
+    handle('choose-project', projects.openDialog);
+    handle('read-project', projects.read);
+    handle('load-project', projects.load);
+    handle('save-project', projects.save);
+    handle('close-project', projects.close);
+    handle('locate-video', projects.locate);
+    handle('project-changed', projects.update);
+    handle('autosave-now', projects.flush);
+    // The page started. If it did before, its unsaved work is now like the work of a crash.
+    handle('what-is-left', async () => {
+        projects.leave();
+        return { ...projects.listRecovery(), parts: await serverModule.unfinished.list() };
+    });
+    handle('recover', projects.recover);
+    handle('discard-recovery', projects.discardRecovery);
+    handle('remove-parts', (ids) => serverModule.unfinished.remove(ids));
+    handle('keep-parts', (ids) => serverModule.unfinished.keep(ids));
 
     // The page names an export by its id, never by a path
     const exportPath = (id) => {
@@ -282,16 +333,34 @@ function createWindow() {
         quitApp();
     });
 
+    // Windows shuts down or logs off, and gives us only a moment. The work is offered at the next start.
+    mainWindow.on('query-session-end', () => projects.flush());
+    mainWindow.on('session-end', () => {
+        projects.flush();
+        readyToQuit = true;
+        processes.killAll();
+    });
+
+    // The page crashed. The new one offers the unsaved work.
+    mainWindow.webContents.on('render-process-gone', (event, { reason }) => {
+        if (reason === 'clean-exit' || quitting) return;
+        console.error(`The page stopped: ${reason}`);
+        projects.flush();
+        mainWindow.reload();
+    });
+
     mainWindow.on('closed', () => {
         mainWindow = null;
     });
 }
 
-/** Ask in the app itself. Resolves to true or false, or to null if the page does not react. */
+/**
+ * Ask in the app itself, about unsaved work and running exports. The page does not ask if there
+ * is nothing to lose. Resolves to true or false, or to null if the page does not react.
+ */
 function askInPage(count) {
     if (!mainWindow?.isVisible()) return null;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
+    projects.flush();
     const page = mainWindow.webContents;
     return new Promise((resolve) => {
         const end = (answer) => {
@@ -303,7 +372,10 @@ function askInPage(count) {
         };
         const gone = () => end(null);
         const timer = setTimeout(gone, 2000);
-        page.ipc.once('quit-shown', () => clearTimeout(timer));
+        page.ipc.once('quit-shown', (event, asks) => {
+            clearTimeout(timer);
+            if (asks) focusWindow(mainWindow);
+        });
         page.ipc.once('quit-answer', (event, answer) => end(answer === true));
         page.on('render-process-gone', gone);
         page.send('quit-question', count);
@@ -330,16 +402,16 @@ async function quitApp() {
     quitting = true;
 
     const count = serverModule ? serverModule.activeJobs().length : 0;
-    if (count > 0) {
-        const quit = await askInPage(count) ?? await askInSystemDialog(count);
-        if (!quit) {
-            quitting = false;
-            return;
-        }
+    // If the page does not react, its unsaved work is in the autosave and is offered at the next start
+    const quit = await askInPage(count) ?? (count === 0 || await askInSystemDialog(count));
+    if (!quit) {
+        quitting = false;
+        return;
     }
 
     // Do not hang forever if a process refuses to stop
     if (serverModule) await Promise.race([serverModule.shutdown(), new Promise(resolve => setTimeout(resolve, 10000))]);
+    processes.killAll();
     readyToQuit = true;
     app.quit();
 }

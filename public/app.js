@@ -26,8 +26,6 @@ async function checkStatus() {
     } catch (err) {
         ai = { checking: false, available: false, models: {}, warning: 'Could not check the GPU.' };
     }
-    if (!ai.checking && !ai.available) options.scale = 'off';
-    if (ai.available && !ai.models[options.model]) options.model = Object.keys(MODEL_NAMES).find(name => ai.models[name]);
     showStatus();
     settingsChanged();
 }
@@ -96,26 +94,32 @@ const importFile = (chosen) => openFile(chosen.name, () => sendToServer(chosen))
 
 /** getFile makes the server ready for the file and returns { id, originalName, size, ext }. */
 async function openFile(title, getFile) {
+    if (!await work.leave()) return;
     const turn = ++importing; // a newer import wins
     showPage('editor');
     clearWorkspace();
     $('emptyView').hidden = true;
     showPreviewMessage(`Opening ${title}`);
     try {
-        const { id, originalName, size, ext } = await getFile();
-        const info = await getJson(`/api/probe/${id}`);
+        const imported = await getFile();
+        const info = await getJson(`/api/probe/${imported.id}`);
         if (turn !== importing) return;
-        file = { id, name: originalName, size, ext, info };
+        showImported(imported, info);
         if (!window.videoforge) saveToRecent(file);
-        player.open(id, info);
-        showFile();
-        editor.open(id, originalName, info);
-        settingsChanged();
     } catch (err) {
         if (turn !== importing) return;
         clearWorkspace();
         showError(err.message);
     }
+}
+
+/** saved: the edit of a project with this file */
+function showImported({ id, originalName, size, ext }, info, saved = null) {
+    file = { id, name: originalName, size, ext, info };
+    player.open(id, info);
+    showFile();
+    editor.open(id, originalName, info, saved);
+    settingsChanged();
 }
 
 function showFile() {
@@ -129,6 +133,7 @@ function showFile() {
 
 function clearWorkspace() {
     file = null;
+    work.reset();
     editor.close();
     player.close();
     compare.clear();
@@ -149,7 +154,10 @@ window.addEventListener('dragleave', (e) => { if (!e.relatedTarget) $('preview')
 window.addEventListener('drop', (e) => {
     e.preventDefault();
     $('preview').classList.remove('dragging');
-    if (e.dataTransfer.files[0]) importFile(e.dataTransfer.files[0]);
+    const [dropped] = e.dataTransfer.files;
+    if (!dropped || document.querySelector('dialog[open]')) return; // a question comes first
+    if (work.isProject(dropped.name)) work.open(() => window.videoforge.readProject(dropped));
+    else importFile(dropped);
 });
 
 $('fileName').addEventListener('click', () => {
@@ -185,6 +193,8 @@ const isAudio = () => AUDIO_FORMATS.includes(options.format);
 /** Audio files have no picture, and GIFs are always 480 pixels wide. */
 const hasVideoOptions = () => !isAudio() && options.format !== 'gif' && file?.info.video !== null;
 const usesCpu = () => CPU_FORMATS.includes(options.format) || options.encoder === 'cpu' || ai.encoders?.length === 0;
+/** The chosen model, or another one if its files are not here. The choice stays, because it is saved. */
+const modelInUse = () => (ai.available && !ai.models[options.model] ? Object.keys(MODEL_NAMES).find(name => ai.models[name]) : options.model);
 const usesAI = () => options.scale !== 'off' && ai.available && hasVideoOptions();
 
 function pressOne(group, attribute, value) {
@@ -203,14 +213,14 @@ function settingsChanged() {
     $('aiGroup').disabled = !videoOn;
     pressOne('scales', 'scale', upscale || !videoOn ? options.scale : 'off');
     for (const button of $('scales').querySelectorAll('button')) button.disabled = button.dataset.scale !== 'off' && !ai.available;
-    pressOne('models', 'model', options.model);
+    pressOne('models', 'model', modelInUse());
     $('models').classList.toggle('off', !upscale);
     for (const button of $('models').children) {
         const missing = ai.available && !ai.models[button.dataset.model];
         button.disabled = !ai.available || missing;
         button.title = missing ? 'The files of this model are not installed.' : '';
     }
-    $('lookRow').hidden = !upscale || options.model === 'animation';
+    $('lookRow').hidden = !upscale || modelInUse() === 'animation';
     pressOne('looks', 'look', options.look);
     const note = aiNote();
     $('aiNote').textContent = note;
@@ -238,6 +248,7 @@ function settingsChanged() {
     compare.update(Boolean(file) && upscale);
     showTimes();
     planEstimates();
+    work.changed();
 }
 
 function aiNote() {
@@ -280,11 +291,11 @@ for (const name of ['resolution', 'quality']) $(name).addEventListener('change',
 $('moreOptions').addEventListener('toggle', () => { if ($('moreOptions').open) $('moreOptions').scrollIntoView({ block: 'end' }); });
 
 /** Animation is always sharp. */
-const chosenLook = () => (options.model === 'animation' ? 'sharp' : options.look);
+const chosenLook = () => (modelInUse() === 'animation' ? 'sharp' : options.look);
 const aiRequest = () => ({
-    upscaleMode: options.scale, aiModel: options.model, look: chosenLook(), deinterlace: options.deinterlace, denoise: options.noise, resolution: options.resolution,
+    upscaleMode: options.scale, aiModel: modelInUse(), look: chosenLook(), deinterlace: options.deinterlace, denoise: options.noise, resolution: options.resolution,
 });
-const upscaleName = () => `${MODEL_NAMES[options.model]} ${options.scale.replace('x', '×')}${options.model === 'animation' ? '' : ` ${LOOK_NAMES[options.look]}`}`;
+const upscaleName = () => `${MODEL_NAMES[modelInUse()]} ${options.scale.replace('x', '×')}${modelInUse() === 'animation' ? '' : ` ${LOOK_NAMES[options.look]}`}`;
 
 $('compareBtn').addEventListener('click', () => {
     if (compare.running) {
@@ -315,7 +326,7 @@ function planEstimates() {
     const { signal } = estimating = new AbortController();
     estimateTimer = setTimeout(async () => {
         const models = Object.keys(MODEL_NAMES).filter(name => ai.models[name]).map(name => [name]);
-        for (const [model, scale] of [[options.model], ...(hasMoreRoom() ? [[options.model, '4x']] : []), ...models]) {
+        for (const [model, scale] of [[modelInUse()], ...(hasMoreRoom() ? [[modelInUse(), '4x']] : []), ...models]) {
             if (estimates.has(estimateKey(model, scale))) continue;
             try {
                 if (await estimate(model, signal, scale) === null) return; // an AI export is running, see endExport
@@ -362,7 +373,7 @@ function showTimes() {
     const show = Boolean(file) && usesAI();
     $('scaleHint').hidden = !hasMoreRoom();
     if (hasMoreRoom()) {
-        const seconds = secondsFor(options.model, '4x');
+        const seconds = secondsFor(modelInUse(), '4x');
         $('scaleHint').textContent = `4× gives more detail here, ${seconds === undefined ? 'estimating' : seconds < 60 ? 'under 1 min' : `about ${formatEstimate(seconds)}`}`;
     }
     for (const button of $('models').children) {
@@ -372,18 +383,20 @@ function showTimes() {
         time.classList.toggle('waiting', seconds === undefined);
     }
     if (starting) return;
-    const seconds = show ? secondsFor(options.model) : undefined;
+    const seconds = show ? secondsFor(modelInUse()) : undefined;
     const length = file && editor.project && !editor.empty ? ` ${formatClock(editor.seconds(editor.frames))}` : '';
     $('exportBtn').textContent = `Export${length}${seconds === undefined ? '' : `, ${seconds < 60 ? '' : 'about '}${formatEstimate(seconds)}`}`;
-    $('exportBtn').disabled = !file || editor.empty;
+    $('exportBtn').disabled = !file || editor.empty || Boolean(work.problem());
+    $('exportBtn').title = work.problem();
 }
 
 /** The length changed, or the frames were counted. The settings are the same. */
 function projectChanged() {
-    const { edited } = editor;
-    $('cutNote').hidden = !edited;
-    if (edited) $('cutNote').textContent = cutText();
+    const note = work.problem() || (editor.edited ? cutText() : '');
+    $('cutNote').hidden = !note;
+    $('cutNote').textContent = $('cutNote').title = note;
     showTimes();
+    work.changed();
 }
 
 function cutText() {
@@ -419,6 +432,7 @@ function exportRequest() {
 
 async function startExport() {
     if (!file || starting || editor.empty) return;
+    if (work.problem()) return showError(work.problem());
     if (editor.trimming) editor.endTrim();
     starting = true;
     $('exportBtn').disabled = true;
@@ -450,15 +464,15 @@ async function sendExport(job) {
 async function confirmTime(job) {
     $('exportBtn').textContent = 'Estimating the time';
     // Do not start again if the chosen model is being measured right now
-    if (measuring?.key === estimateKey(options.model)) await measuring.result.catch(() => {});
+    if (measuring?.key === estimateKey(modelInUse())) await measuring.result.catch(() => {});
     stopEstimates();
-    const seconds = await estimate(options.model, AbortSignal.timeout(120000));
+    const seconds = await estimate(modelInUse(), AbortSignal.timeout(120000));
     if (seconds === null) {
         return ask('Add to the queue', 'Another AI export is running, so the time cannot be measured now. Add this one to the queue anyway?', 'Add to queue');
     }
     if (seconds <= LONG_EXPORT_SECONDS) return true;
     const model = await askLongExport(seconds);
-    if (model && model !== options.model) {
+    if (model && model !== modelInUse()) {
         setOption('model', model);
         job.body.aiModel = model;
         job.what = [upscaleName(), ...job.what.split(', ').slice(1)].join(', ');
@@ -468,7 +482,7 @@ async function confirmTime(job) {
 
 /** Show the time of the chosen model and of the next faster one. Resolves to a model, or to null. */
 function askLongExport(seconds) {
-    const chosen = options.model;
+    const chosen = modelInUse();
     const faster = { best: 'recommended', recommended: 'animation' }[chosen];
     let model = chosen;
     return new Promise((resolve) => {
@@ -685,7 +699,7 @@ async function recentFiles() {
     }
     return (await window.videoforge.listRecent()).map(({ key, name, size }) => ({
         name, size,
-        open: () => openFile(name, async () => {
+        open: work.isProject(name) ? () => work.open(() => window.videoforge.readRecentProject(key)) : () => openFile(name, async () => {
             const opened = await window.videoforge.openRecent(key);
             if (opened.error) throw new Error(opened.error);
             return opened;
@@ -695,7 +709,7 @@ async function recentFiles() {
 
 function recentButtons(files, onOpen = () => {}) {
     return files.map(({ name, size, open }) => {
-        const button = el('button', { type: 'button', className: 'recent-file', title: name }, el('span', { textContent: name }), el('small', { className: 'num', textContent: formatBytes(size) }));
+        const button = el('button', { type: 'button', className: 'recent-file', title: name }, el('span', { textContent: name }), el('small', { className: 'num', textContent: work.isProject(name) ? 'Project' : formatBytes(size) }));
         button.addEventListener('click', () => { onOpen(); open(); });
         return button;
     });
@@ -732,10 +746,10 @@ function historyPage() {
     return [pageHead('History', clear), table(['Name', 'Format', 'Size', 'Time taken', 'Finished', ''], lines, 'No exports yet')];
 }
 
-async function openRecent() {
-    const files = await recentFiles();
-    const dialog = openDialog('Recent files', files.length ? el('div', {}, ...recentButtons(files, () => dialog.close())) : el('p', { textContent: 'No files yet' }), {
-        buttons: files.length ? [{ label: 'Clear list', action: async () => {
+async function openRecent(projects = false) {
+    const files = (await recentFiles()).filter(({ name }) => work.isProject(name) === projects);
+    const dialog = openDialog(projects ? 'Recent projects' : 'Recent files', files.length ? el('div', {}, ...recentButtons(files, () => dialog.close())) : el('p', { textContent: projects ? 'No projects yet' : 'No files yet' }), {
+        buttons: files.length && !projects ? [{ label: 'Clear list', action: async () => {
             library.recent = [];
             saveLibrary();
             await window.videoforge?.clearRecent();
@@ -916,13 +930,15 @@ function openGuide() {
         'How does AI upscale work?': 'Real-ESRGAN enlarges every frame on your graphics card and adds detail. Press "Preview upscale" to compare one frame before you start a long export.',
         'When should I deinterlace?': 'When moving edges show thin horizontal lines, as on many VHS tapes, VCDs and DVDs.',
         'How do I save only the sound?': 'Choose MP3, or WAV, AAC or FLAC under More.',
+        ...(window.videoforge ? { 'How do I save my work?': 'Press Ctrl + S. The project file holds your cuts and the export settings, but not the video, so keep both. If you move them, move them together. Unsaved work is also copied for you, and offered again after a crash.' } : {}),
         'What about damaged discs?': 'The export goes on. Where nothing can be read, the last good picture stays, so picture and sound still fit together. After an AI export, the damaged times are shown in the queue and on the timeline.',
     };
     openDialog('Guide', el('div', {}, ...Object.entries(texts).flatMap(([title, text]) => [el('h3', { textContent: title }), el('p', { textContent: text })])), { width: 560 });
 }
 
 const openShortcuts = () => openDialog('Keyboard shortcuts', factList({
-    'Ctrl + O': 'Import', 'Ctrl + E': 'Export', 'Ctrl + N': 'Clear workspace', Space: 'Play or pause', 'Left, Right': 'Move one frame', 'Home, End': 'Go to the start or the end',
+    'Ctrl + O': 'Import', 'Ctrl + E': 'Export',
+    ...(window.videoforge ? { 'Ctrl + N': 'New project', 'Ctrl + Shift + O': 'Open project', 'Ctrl + S': 'Save', 'Ctrl + Shift + S': 'Save as' } : { 'Ctrl + N': 'Clear workspace' }), Space: 'Play or pause', 'Left, Right': 'Move one frame', 'Home, End': 'Go to the start or the end',
     S: 'Split at the playhead', Delete: 'Delete the selected clip', 'Ctrl + Left, Ctrl + Right': 'Move the selected clip', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
     'Left, Right on a trim handle': 'Trim one frame, with Shift 10 frames', Esc: 'Stop a drag, close menus and dialogs',
 }));
@@ -947,11 +963,20 @@ $('systemInfoBtn').addEventListener('click', async () => {
 // ─── Menus, rail and keyboard ───────────────────────────────────────
 const MENUS = {
     file: () => [
+        ...(window.videoforge ? [ // a browser cannot tell where a file is, so it has no projects
+            { label: 'New project', action: newWorkspace },
+            { label: 'Open project', action: work.choose },
+            { label: 'Recent projects', action: () => openRecent(true) },
+            null,
+            { label: 'Save', action: () => work.save(), disabled: !work.canSave() },
+            { label: 'Save as', action: () => work.save({ as: true }), disabled: !work.canSave() },
+            null,
+        ] : []),
         { label: 'Import', action: chooseFile },
-        { label: 'Recent files', action: openRecent },
+        { label: 'Recent files', action: () => openRecent() },
         null,
         { label: 'Clear cache', action: clearCache },
-        { label: 'Clear workspace', action: newWorkspace },
+        ...(window.videoforge ? [] : [{ label: 'Clear workspace', action: newWorkspace }]),
     ],
     edit: () => [
         ...(editor.ready ? [
@@ -977,7 +1002,8 @@ for (const button of document.querySelectorAll('[data-menu]')) {
     button.addEventListener('click', () => openMenu(button, MENUS[button.dataset.menu]()));
 }
 
-function newWorkspace() {
+async function newWorkspace() {
+    if (!await work.leave()) return;
     importing++; // forget an import that is still opening
     showPage('editor');
     clearWorkspace();
@@ -1008,7 +1034,11 @@ document.querySelector('.rail').addEventListener('click', (e) => {
 
 document.addEventListener('keydown', (e) => {
     if (document.querySelector('dialog[open]')) return;
-    const action = (e.ctrlKey || e.metaKey) && { o: chooseFile, e: startExport, n: newWorkspace }[e.key.toLowerCase()];
+    const key = `${e.shiftKey ? 'shift ' : ''}${e.key.toLowerCase()}`;
+    const action = (e.ctrlKey || e.metaKey) && !e.altKey && {
+        o: chooseFile, e: startExport, n: newWorkspace,
+        ...(window.videoforge && { 'shift o': work.choose, s: () => work.save(), 'shift s': () => work.save({ as: true }) }),
+    }[key];
     if (action) {
         e.preventDefault();
         action();
@@ -1041,3 +1071,4 @@ function editorKey(e) {
 settingsChanged();
 showRecent();
 checkStatus();
+work.start();

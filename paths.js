@@ -6,6 +6,7 @@
  *   temp/     AI frames and the sound of cuts. App-owned, may be cleaned.
  *   previews/ small copies for editing. App-owned, the oldest are deleted.
  *   settings.json  the user's choices, such as the export folder.
+ *   running.json, exports.json  what a crash would leave behind. Only in the desktop app.
  *
  * main.js calls configure() before loading the server. In browser mode
  * (npm start) the defaults below keep everything in the project folder.
@@ -20,6 +21,8 @@ const paths = {
     tempDir: path.join(BASE_DIR, 'temp'),
     previewDir: path.join(BASE_DIR, 'previews'),
     settingsFile: path.join(BASE_DIR, 'settings.json'),
+    processFile: null, // see processes.js
+    partsFile: null,   // see unfinished.js
     /** Folders that may hold FFmpeg and Real-ESRGAN, best first. */
     toolDirs() {
         return [
@@ -41,6 +44,8 @@ const paths = {
         paths.tempDir = path.join(workDir, 'temp');
         paths.previewDir = path.join(workDir, 'previews');
         paths.settingsFile = path.join(workDir, 'settings.json');
+        paths.processFile = path.join(workDir, 'running.json');
+        paths.partsFile = path.join(workDir, 'exports.json');
     },
 };
 

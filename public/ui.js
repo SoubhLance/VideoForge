@@ -144,19 +144,15 @@ function ask(title, text, yes) {
     });
 }
 
-/** Asked by the desktop app when it is closed during an export. Resolves to true to quit. */
-function askToQuit(count) {
-    const text = count === 1
-        ? 'An export is still running. If you quit now, it is cancelled and its unfinished file is deleted.'
-        : `${count} exports are still running or waiting. If you quit now, they are cancelled and their unfinished files are deleted.`;
+/** Like ask(), for more answers. choices: { label, value, main }. Resolves to null if it is closed. */
+function choose(title, body, choices) {
     return new Promise((resolve) => {
-        openDialog('Quit VideoForge?', el('p', { textContent: text }), {
-            buttons: [{ label: 'Quit and cancel', action: () => resolve(true) }, { label: 'Keep working', main: true }],
-            onClose: () => resolve(false),
+        openDialog(title, typeof body === 'string' ? el('p', { textContent: body }) : body, {
+            buttons: choices.map(({ label, value, main }) => ({ label, main, action: () => resolve(value) })),
+            onClose: () => resolve(null),
         });
     });
 }
-window.videoforge?.onQuitQuestion(askToQuit);
 
 // ─── Messages ───────────────────────────────────────────────────────
 let toastTimer = null;

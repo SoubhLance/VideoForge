@@ -105,6 +105,52 @@ function removeLeftovers(dirs) {
     return count;
 }
 
+// ─── Write without risk ─────────────────────────────────────────────
+/** Write a new file next to another one, complete and on the disk. Returns its path. */
+function writeTemp(file, text) {
+    const temp = `${file}.${ownerTag()}.tmp`;
+    try {
+        const handle = fs.openSync(temp, 'wx');
+        try {
+            const data = Buffer.from(text);
+            for (let at = 0; at < data.length;) at += fs.writeSync(handle, data, at);
+            fs.fsyncSync(handle);
+        } finally {
+            fs.closeSync(handle);
+        }
+        return temp;
+    } catch (e) {
+        fs.rmSync(temp, { force: true });
+        throw e;
+    }
+}
+
+/** Replace a file in one step. If anything goes wrong, the old one is still there. */
+function writeSafely(file, text) {
+    const temp = writeTemp(file, text);
+    for (let tries = 5; ; tries--) {
+        try {
+            return fs.renameSync(temp, file);
+        } catch (e) {
+            // A virus scanner can hold the old file for a moment
+            if (tries > 1 && ['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) {
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+                continue;
+            }
+            fs.rmSync(temp, { force: true });
+            throw e;
+        }
+    }
+}
+
+/** Why a file could not be written, in words for the user. */
+function plainError({ code, message }) {
+    if (code === 'ENOSPC') return 'The disk is full.';
+    if (['EACCES', 'EPERM', 'EROFS', 'EBUSY'].includes(code)) return 'Windows does not allow writing there. The folder or the file may be read-only.';
+    if (['ENOENT', 'ENODEV', 'ENXIO'].includes(code)) return 'The folder is not there any more.';
+    return message;
+}
+
 const freeSpace = (dir) => {
     const { bavail, bsize } = fs.statfsSync(dir);
     return bavail * bsize;
@@ -172,5 +218,5 @@ function discardPart(partPath) {
 
 module.exports = {
     isRunningOrQueued, isInside, cleanWorkDirs, cleanableSize,
-    pickOutputPath, partPathFor, commitOutput, discardPart, ownerTag, removeLeftovers, freeSpace, gigabytes,
+    pickOutputPath, partPathFor, commitOutput, discardPart, ownerTag, isRunning, removeLeftovers, writeTemp, writeSafely, plainError, freeSpace, gigabytes,
 };

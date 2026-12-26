@@ -152,7 +152,7 @@ test('cancelling frees the queue slot, and a queued job can be cancelled', async
 const toolFile = (name) => path.join(server.toolsDir, name);
 
 test('cancel during AI upscaling stops it, removes the frames and frees the slot', async () => {
-    const id = await server.upload(shortClip);
+    const id = await server.upload(server.makeClip({ seconds: 6 })); // long enough to see a speed
     const waiting = await server.upload(shortClip);
     const options = { upscale: true, aiUpscale: true, upscaleMode: '2x' };
     await server.convert(id, { ...options, outputName: 'ai' });
@@ -177,7 +177,7 @@ test('cancel during AI upscaling stops it, removes the frames and frees the slot
     await server.convert(id, { ...options, outputName: 'ai' });
     const again = await server.waitFor(id, ['done', 'error']);
     assert.equal(again.status, 'done', again.error);
-    assert.ok(Math.abs(probe(again.outputPath).format.duration - 2) < 0.2);
+    assert.ok(Math.abs(probe(again.outputPath).format.duration - 6) < 0.2);
     assert.deepEqual(tempFiles(), []);
 });
 

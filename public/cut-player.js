@@ -55,9 +55,10 @@ class CutPlayer {
         this.events.onProblem();
     }
 
-    /** What to play: [{ in, out }] in frames of the source. */
-    setParts(parts) {
+    /** What to play: [{ in, out }] in frames of the source. frames: how many it has. What lies after them cannot be played. */
+    setParts(parts, frames = Infinity) {
         let start = 0;
+        this.frames = frames;
         this.parts = parts.map((part) => {
             const placed = { ...part, start };
             start += part.out - part.in;
@@ -74,8 +75,11 @@ class CutPlayer {
     /** The frame of the source at a place of the timeline. */
     sourceFrame(position = this.position) {
         const part = this.parts[this.partAt(position)];
-        return part ? part.in + position - part.start : null;
+        return part ? Math.min(this.frames - 1, part.in + position - part.start) : null;
     }
+
+    /** The first part from here on that has any picture. */
+    nextPart(index) { return this.parts.findIndex((part, i) => i >= index && part.in < this.frames); }
 
     /** Stop everything that runs. The picture stays. */
     stop() {
@@ -180,9 +184,15 @@ class CutPlayer {
         this.events.onPlaying(true);
         await this.sound.resume();
         if (turn !== this.turn) return;
-        const index = this.partAt(this.position);
+        const here = this.partAt(this.position);
+        const index = this.nextPart(here);
+        if (index < 0) {
+            this.stop();
+            this.events.onEnd();
+            return;
+        }
         const slot = this.slots[0];
-        const right = await this.cue(slot, this.parts[index], this.sourceFrame());
+        const right = await this.cue(slot, this.parts[index], index === here ? this.sourceFrame() : this.parts[index].in);
         if (turn !== this.turn) return;
         if (right) this.run(slot, index);
         else this.fail();
@@ -192,9 +202,10 @@ class CutPlayer {
     run(slot, index) {
         const { turn } = this;
         const { part, video, gain, from } = slot;
-        const next = this.parts[index + 1];
+        const following = this.nextPart(index + 1);
+        const next = this.parts[following];
         const other = this.slots.find(one => one !== slot);
-        const end = this.seconds(part.out);
+        const end = this.seconds(Math.min(part.out, this.frames));
         let timer = null;
         let last = from; // the newest frame on the canvas
         let left = false;
@@ -227,7 +238,7 @@ class CutPlayer {
             }
             const right = await other.ready;
             if (turn !== this.turn) return;
-            if (right) this.run(other, index + 1);
+            if (right) this.run(other, following);
             else this.fail();
         };
         const leaveOnTime = () => {

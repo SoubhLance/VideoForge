@@ -125,7 +125,13 @@ const timeline = {
         for (const id of ['zoomOutBtn', 'zoomFitBtn', 'zoomInBtn']) $(id).disabled = !this.total;
 
         const working = state === 'waiting' || state === 'running';
-        const text = {
+        const text = (editor.saved && {
+            waiting: 'Waiting to check the video. Your cuts are shown after that.',
+            running: 'Checking the video. Your cuts are shown after that.',
+            cancelled: 'Your cuts can only be shown after the video is checked. Press Try again.',
+            error: `Your cuts cannot be shown: ${error}`,
+        }[state]) || {
+            missing: 'The video is missing. Your cuts are safe, but nothing can be exported.',
             waiting: 'Waiting to check the video for cutting. You can play and export it now.',
             running: 'Checking the video for cutting. You can play and export it now.',
             cancelled: 'Cutting is off for this video. You can still play and export it.',
@@ -167,7 +173,7 @@ const timeline = {
         const head = $('playhead');
         head.hidden = !total;
         head.style.transform = `translateX(${time * this.scale}px)`;
-        if (player.edited) {
+        if (player.edited || editor.state === 'missing') {
             $('timeNow').textContent = formatClock(time);
             $('timeTotal').textContent = `of ${formatClock(total)}`;
         }
@@ -197,7 +203,12 @@ const timeline = {
                 node.setAttribute('aria-pressed', isSelected);
                 node.setAttribute('aria-label', `Clip ${i + 1} of ${list.length}, ${length}`);
             }
-            entry.name.textContent = editor.name;
+            const outside = Boolean(clip.item && clip.item.outFrame > editor.video.frames);
+            const missing = editor.state === 'missing';
+            node.classList.toggle('broken', missing || outside);
+            const note = missing ? 'Missing: ' : outside ? 'After the end: ' : '';
+            if (note) node.setAttribute('aria-label', `${note}clip ${i + 1} of ${list.length}, ${length}`);
+            entry.name.textContent = note + editor.name;
             entry.length.textContent = length;
             node.title = editor.project && list.length > 1 ? 'Drag to move. Ctrl+Left and Ctrl+Right also move the selected clip.' : '';
             // The name stays in view when the start of the clip is not
@@ -252,6 +263,7 @@ const timeline = {
     placePictures(entry, clip, left, width, [viewStart, viewEnd]) {
         const size = 50 * pictures.shape();
         const tiles = [];
+        if (editor.state === 'missing') return [];
         if (!editor.project) {
             for (let i = 0; i < 12; i++) tiles.push({ url: `/api/frame/${player.id}/${i}`, x: i * width / 12, width: width / 12 });
         } else {
@@ -261,7 +273,7 @@ const timeline = {
             const { inFrame, outFrame } = clip.item;
             const x = (frame) => (frame - inFrame) / this.fps * this.scale;
             const first = Math.floor((inFrame + Math.max(0, (viewStart - left) / this.scale * this.fps)) / step) * step;
-            for (let frame = first; frame < outFrame && left + x(frame) < viewEnd; frame += step) {
+            for (let frame = first; frame < Math.min(outFrame, editor.video.frames) && left + x(frame) < viewEnd; frame += step) {
                 const start = Math.max(frame, inFrame); // never a picture from in front of the clip
                 const nearest = step / this.fps > 8 ? '?nearest=1' : '';
                 tiles.push({ url: `/api/edit/${editor.id}/picture/${start}${nearest}`, x: x(start), width: tile - x(start) + x(frame) });
@@ -404,7 +416,7 @@ const timeline = {
 
     /** Move the playhead with the pointer. The picture follows as fast as it can be found. */
     dragPlayhead(e) {
-        if (!this.total) return;
+        if (!this.total || editor.state === 'missing') return;
         const direct = editor.ready; // the original is searched only when the pointer is let go
         const wasPlaying = editor.playing;
         let time = 0;
