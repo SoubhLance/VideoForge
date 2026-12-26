@@ -237,11 +237,11 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
 .clip-pictures { position: absolute; top: 0; left: 0; right: 0; height: 50px; overflow: hidden; background: var(--raised); }
 .clip-pictures img { position: absolute; top: 0; left: 0; height: 50px; object-fit: cover; border-right: 1px solid rgba(0, 0, 0, .5); }
 .clip-pictures img:not([src]) { visibility: hidden; }
-.clip-label { position: absolute; top: 5px; left: 16px; right: 16px; overflow: hidden; white-space: nowrap; font-size: 12px; font-weight: 600; color: #fff; pointer-events: none; }
-.clip-label span { display: inline-block; vertical-align: top; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.clip-label { position: absolute; top: 5px; left: 16px; right: 16px; display: flex; gap: 6px; overflow: hidden; white-space: nowrap; font-size: 12px; font-weight: 600; color: #fff; pointer-events: none; }
+.clip-label span { min-width: 0; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 .clip-label { width: fit-content; max-width: calc(100% - 32px); padding: 2px 7px; border-radius: 5px; background: rgba(6, 10, 13, .82); }
-.clip-label .num { margin-left: 3px; font-weight: 450; color: #cfd5da; }
-.clip.narrow .clip-label { display: none; }
+.clip-label .num { flex: none; font-weight: 450; color: #cfd5da; }
+.clip.short .num, .clip.narrow .clip-label { display: none; }
 .clip.selected::after { content: ''; position: absolute; inset: 0; border: 2px solid var(--accent); border-radius: 7px; }
 .clip.broken { background: #2a1a1a; box-shadow: inset 0 0 0 2px var(--bad); }
 .clip.broken .clip-pictures { background: none; }
@@ -383,6 +383,8 @@ fieldset:disabled .models.off { opacity: 1; }
 }
 .popup [role^="menuitem"] { display: block; width: 100%; height: 34px; padding: 0 10px; border-radius: 7px; text-align: left; white-space: nowrap; }
 .popup [role^="menuitem"]:hover, .popup [role^="menuitem"]:focus-visible { background: var(--selected); color: var(--on-selected); outline: 0; }
+.popup .keys { float: right; margin-left: 28px; color: var(--mute); font-weight: 400; }
+.popup :is(button:hover, button:focus-visible) .keys { color: inherit; }
 .popup hr { margin: 6px 4px; border: 0; border-top: 1px solid var(--line); }
 .popup.info { padding: 12px 14px; }
 .popup.info .btn { margin-top: 10px; }

@@ -290,6 +290,9 @@ const work = (() => {
                 [{ label: 'Discard', value: 'discard' }, { label: 'Recover', value: 'recover', main: true }]);
             if (!answer) return;
             if (answer === 'recover') return await leave() && showWhenLoaded(desktop.recover(chosen.session));
+            const sure = await choose('Discard this work?', `The unsaved changes in ${chosen.name} cannot be brought back after this.`,
+                [{ label: 'Discard', value: true }, { label: 'Go back', value: false, main: true }]);
+            if (!sure) continue;
             await desktop.discardRecovery(chosen.session);
             copies = copies.filter(copy => copy !== chosen);
         }

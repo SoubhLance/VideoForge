@@ -73,7 +73,7 @@ function openPopup(anchor, node) {
     popup = { node, anchor };
 }
 
-/** items: { label, action, checked, disabled } or null for a line */
+/** items: { label, action, keys: shortcut such as Ctrl+S, checked, disabled } or null for a line */
 function openMenu(anchor, items) {
     const menu = el('div', { role: 'menu' });
     for (const item of items) {
@@ -82,6 +82,12 @@ function openMenu(anchor, items) {
             continue;
         }
         const button = el('button', { type: 'button', textContent: item.label, disabled: Boolean(item.disabled), role: 'checked' in item ? 'menuitemradio' : 'menuitem' });
+        if (item.keys) {
+            const keys = el('span', { className: 'keys', textContent: item.keys });
+            keys.setAttribute('aria-hidden', 'true'); // the next line says it to a screen reader
+            button.setAttribute('aria-keyshortcuts', item.keys.replace('Ctrl', 'Control').replace(/(Left|Right)$/, 'Arrow$1'));
+            button.append(keys);
+        }
         if ('checked' in item) button.setAttribute('aria-checked', item.checked);
         button.addEventListener('click', () => { closePopup(true); item.action(); });
         menu.append(button);

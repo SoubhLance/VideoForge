@@ -118,10 +118,15 @@ test('the app has the name and ID of the installer, and no GPU name is written i
 
 test('the installer includes every file the app loads', () => {
     const { files } = require('../package.json').build;
-    for (const name of ['main.js', 'server.js']) {
+    // Also what these files load themselves
+    const loaded = new Set(['main.js', 'preload.js']);
+    for (const name of loaded) {
+        assert.ok(files.includes(name) || name.startsWith('public/'), name);
         const source = fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
-        for (const [, file] of source.matchAll(/require\('\.\/([\w-]+)'\)/g)) assert.ok(files.includes(`${file}.js`), file);
+        for (const [, file] of source.matchAll(/require\('\.\/([\w/-]+)'\)/g)) loaded.add(`${file}.js`);
     }
+    assert.ok(loaded.size > 20);
+    assert.ok(files.includes('public/**/*'));
     assert.ok(files.includes('LICENSE'));
     // Only named files of tools/, and no tests, docs, samples or pictures for this repo
     const { extraResources } = require('../package.json').build;

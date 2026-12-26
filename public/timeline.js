@@ -197,7 +197,8 @@ const timeline = {
             node.style.width = `${width}px`;
             const isSelected = clip.id === editor.selected;
             node.classList.toggle('selected', isSelected);
-            node.classList.toggle('narrow', width < 90);
+            node.classList.toggle('short', width < 130); // only the name fits
+            node.classList.toggle('narrow', width < 80);
             const length = formatClock(clip.length);
             if (editor.project) {
                 node.setAttribute('aria-pressed', isSelected);
@@ -235,7 +236,7 @@ const timeline = {
         const entry = {
             pictures: el('div', { className: 'clip-pictures' }), damage: el('div'), label: el('div', { className: 'clip-label' }), name: el('span'), length: el('span', { className: 'num' }), images: new Map(),
         };
-        entry.label.append(entry.name, ' ', entry.length);
+        entry.label.append(entry.name, entry.length);
         entry.node = el('div', { className: 'clip' }, entry.pictures, entry.damage, entry.label);
         entry.node.dataset.clip = id;
         if (id !== 'file') {
