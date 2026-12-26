@@ -39,7 +39,7 @@ const viewer = {
         }
         const isFit = this.zoom === null || !state;
         $('preview').style.setProperty('--view', isFit ? 'none' : `translate(${this.x}px, ${this.y}px) scale(${state.zoom / state.fit})`);
-        $('viewZoom').textContent = isFit ? 'Fit' : `${Math.round(state.zoom * 100)}%`;
+        $('viewZoom').textContent = state ? `${Math.round(state.zoom * 100)}%` : '';
         $('viewOut').disabled = !state || state.zoom <= this.LEVELS[0] * 1.01;
         $('viewIn').disabled = !state || state.zoom >= this.LEVELS.at(-1) * 0.99;
         $('viewFit').disabled = isFit;
