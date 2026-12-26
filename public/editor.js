@@ -15,6 +15,7 @@ const editor = {
     trimming: null,   // { id, edge } while an end of a clip is moved
     moving: false,    // while a clip is dragged to another place
     changing: null,   // { byKeys } while a layer clip is dragged or one of its settings follows the pointer
+    cropping: null,   // the cropper, while it is open. Nothing else can be edited then.
     cut: null,        // CutPlayer, made for the first file that needs it
     finished: false,  // played to the end, so the next play starts from the beginning
     session: 0,       // a new number when something else is in the timeline
@@ -331,22 +332,22 @@ const editor = {
     /** Where the pictures of all files are in the result, as text to compare. */
     placesOf(project) {
         const frame = this.frame(project);
-        return JSON.stringify(VideoForgeProject.usedMedia(project).map(media => VideoForgeProject.place(frame, media, project.output.picture)));
+        return JSON.stringify(VideoForgeProject.shapes(project).map(shape => VideoForgeProject.place(frame, shape, project.output.picture)));
     },
 
-    /** Where the picture of a file is in the result, or null if it is all of it. */
-    placeOf(mediaId) {
+    /** Where the picture of a clip is in the result, or null if it is all of it. */
+    placeOf(mediaId, item) {
         const { project } = this;
         const { ratio, picture } = project.output;
-        const isWhole = !this.joined && picture === 'fit' && ratio === 'original' && (this.target?.resolution ?? 'source') === 'source';
-        return isWhole ? null : VideoForgeProject.place(this.frame(), project.media.find(media => media.id === mediaId), picture);
+        const isWhole = !this.joined && !VideoForgeProject.isCropped(project) && picture === 'fit' && ratio === 'original' && (this.target?.resolution ?? 'source') === 'source';
+        return isWhole ? null : VideoForgeProject.place(this.frame(), VideoForgeProject.seen(project.media.find(media => media.id === mediaId), item), picture);
     },
 
     /** Ratio, picture or resolution changed. The playback goes on, only the place of the picture is another one. */
     refit() {
         if (!this.ready || !player.edited || this.empty) return;
         const before = JSON.stringify(this.cut.parts.map(({ source }) => source.fit));
-        for (const { source } of this.cut.parts) source.fit = this.placeOf(source.key);
+        for (const { source } of this.cut.parts) source.fit = this.placeOf(source.key, source.item);
         if (before !== JSON.stringify(this.cut.parts.map(({ source }) => source.fit)) && !this.playing && !this.trimming) this.cut.show(this.position);
     },
 
@@ -356,18 +357,27 @@ const editor = {
         this.refit();
     },
 
-    /** What the player needs to know about a file. */
-    sourceOf(mediaId, fit = this.placeOf(mediaId)) {
+    /** What the player needs to know about a file, and what a clip shows of it. */
+    sourceOf(mediaId, clip = {}, fit = this.placeOf(mediaId, clip)) {
         const { id, found } = this.fileOf(mediaId);
+        const item = VideoForgeProject.viewOf(clip);
         const [num, den = 1] = found.fps.split('/').map(Number);
         return {
             key: mediaId, num, den, frames: found.frames, url: `/api/edit/${id}/video?${found.direct ? 'original' : 'copy'}`,
-            fit,
+            fit, item, view: this.viewOf(mediaId, item),
         };
     },
 
+    /** What is seen of a file, as the player needs it: see cut-player.js. */
+    viewOf(mediaId, item) {
+        if (!VideoForgeProject.isCut(item)) return null;
+        const { width, height } = this.project.media.find(({ id }) => id === mediaId);
+        const crop = item.crop || { x: 0, y: 0, width, height };
+        return { part: { x: crop.x / width, y: crop.y / height, width: crop.width / width, height: crop.height / height }, turn: item.turn || 0 };
+    },
+
     setParts() {
-        this.cut.setParts(VideoForgeProject.placedParts(this.project).map(part => ({ ...part, source: this.sourceOf(part.mediaId) })));
+        this.cut.setParts(VideoForgeProject.placedParts(this.project).map(part => ({ ...part, source: this.sourceOf(part.mediaId, part) })));
         this.setLayers();
     },
 
@@ -378,7 +388,7 @@ const editor = {
         const main = VideoForgeProject.mainLayer(project);
         const isThere = mediaId => this.fileOf(mediaId)?.state === 'ready';
         const clips = VideoForgeProject.shownLayers(project).filter(({ item }) => isThere(item.mediaId)).map(({ layer, item, media, start, length, frameOf, placeOf }) => {
-            const source = this.sourceOf(item.mediaId, null);
+            const source = this.sourceOf(item.mediaId, item, null);
             return { id: item.id, url: source.url, source, start, length, frameOf, placeOf, media, item, behind: project.layers.indexOf(layer) > project.layers.indexOf(main) };
         });
         const sounds = VideoForgeProject.heardSounds(project);
@@ -453,6 +463,7 @@ const editor = {
     },
 
     leavePlayer() {
+        this.cropping?.close();
         if (!player.edited) return;
         player.edited = null;
         this.cut.close();
@@ -471,6 +482,7 @@ const editor = {
 
     toggle() {
         if (!this.ready || this.empty) return;
+        if (this.cropping) return void this.canEdit(); // says why
         if (this.playing) return this.cut.stop();
         if (this.finished || this.position === this.frames - 1) this.cut.position = 0;
         this.finished = false;
@@ -497,7 +509,7 @@ const editor = {
     /** The picture at the playhead: { file, seconds }. The middle of the frame. */
     shown() {
         const { source, frame } = this.cut.sourceAt();
-        return { file: this.fileOf(source.key), seconds: (frame + 0.5) * source.den / source.num };
+        return { file: this.fileOf(source.key), item: source.item, seconds: (frame + 0.5) * source.den / source.num };
     },
     sourceTime() { return this.empty ? 0 : this.shown().seconds; },
 
@@ -531,7 +543,7 @@ const editor = {
 
     /** The layers as text to compare. onlyPlaces: not how they look, which the player can change while it plays. */
     layersText(onlyPlaces = false, project = this.project) {
-        const places = ({ id, mediaId, inFrame, outFrame, start }) => ({ id, mediaId, inFrame, outFrame, start });
+        const places = ({ id, mediaId, inFrame, outFrame, start, crop, turn }) => ({ id, mediaId, inFrame, outFrame, start, crop, turn });
         return JSON.stringify(project.layers.map(({ id, main, hidden, muted, items }) => [id, hidden, muted, main ? [] : onlyPlaces ? items.map(places) : items]));
     },
 
@@ -549,6 +561,10 @@ const editor = {
     canEdit() {
         if (this.changing?.byKeys) this.endChange();
         if (this.trimming || this.moving || this.changing) return false; // a drag comes first
+        if (this.cropping) {
+            showToast('Press Done first, or Escape to leave the crop.');
+            return false;
+        }
         if (this.ready) {
             this.takeOver();
             return true;
@@ -561,7 +577,7 @@ const editor = {
     },
 
     select(id) {
-        if (this.selected === id) return;
+        if (this.selected === id || this.cropping) return;
         this.selected = id;
         this.onChange();
     },
@@ -758,7 +774,7 @@ const editor = {
         const { project } = VideoForgeProject.trim(this.project, id, edge, frame);
         this.history = VideoForgeProject.drag(this.history, project);
         const { item, layer, media } = VideoForgeProject.find(project, id);
-        if (layer.main || media.kind === 'video') this.cut.look(this.sourceOf(item.mediaId), edge === 'in' ? item.inFrame : item.outFrame - 1);
+        if (layer.main || media.kind === 'video') this.cut.look(this.sourceOf(item.mediaId, item), edge === 'in' ? item.inFrame : item.outFrame - 1);
         this.onChange();
     },
 

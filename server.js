@@ -13,10 +13,11 @@ const settings = require('./settings');
 const control = require('./job-control');
 const { createGuard } = require('./security');
 const { LABELS, findWorkingEncoders, chooseEncoders, encoderOptions } = require('./encoders');
-const { TIMELINE_FRAMES, directPlayType, sendPreview, timelineFrame, editPicture, soundWave } = require('./preview');
+const { TIMELINE_FRAMES, directPlayType, sendPreview, timelineFrame, editPicture, soundWave, previewSize } = require('./preview');
 const previewCopy = require('./preview-copy');
 const cutExport = require('./cut-export');
 const cutJoin = require('./cut-join');
+const cropping = require('./crop');
 const layerExport = require('./layer-export');
 const layerSound = require('./layer-sound');
 const { prepareSound } = require('./sound-copy');
@@ -474,7 +475,15 @@ app.get('/api/edit/:id/video', (req, res) => {
 // stop when the page does not want them any more.
 const editFile = (job) => (job.edit.map.direct ? job.inputPath : previewCopy.copyPath(PREVIEW_DIR, job.edit.map));
 
-/** A small picture of a frame. ?nearest=1: the key frame before it is good enough. */
+/** { crop, turn } from a request, or null if it is not valid for this file. */
+function readView(map, crop, turn) {
+    const { width, height } = map.source;
+    const view = projects.viewOf({ crop: crop && projects.fitCrop({ width, height }, crop), turn });
+    const isRight = (!crop || ['x', 'y', 'width', 'height'].every(key => Number.isInteger(crop[key]) && crop[key] >= 0)) && [0, 90, 180, 270].includes(turn);
+    return isRight ? view : null;
+}
+
+/** A small picture of a frame. ?nearest=1: the key frame before it is good enough. ?crop=x,y,width,height&turn=90: as a clip shows it. */
 app.get('/api/edit/:id/picture/:frame', async (req, res) => {
     const job = getOrCreateJob(req.params.id);
     const map = job?.edit?.map;
@@ -484,12 +493,38 @@ app.get('/api/edit/:id/picture/:frame', async (req, res) => {
         const source = await sourceOf(job);
         if (res.closed) return;
         const seconds = (frame - 0.4) * map.source.den / map.source.num; // FFmpeg shows the first picture after a time
-        const picture = await editPicture(editFile(job), source, seconds, req.query.nearest === '1', ffmpegBinary, kill => res.on('close', kill));
+        const [x, y, width, height] = String(req.query.crop || '').split(',').map(Number);
+        const view = readView(map, req.query.crop ? { x, y, width, height } : null, Number(req.query.turn || 0));
+        if (!view) return res.status(400).json({ error: 'Invalid crop' });
+        const seen = projects.seen(factsOf(job.edit), view);
+        const look = projects.isCut(view) ? { shape: seen.displayWidth / seen.displayHeight, filters: cropping.shareFilters(map.source, view) } : source;
+        const picture = await editPicture(editFile(job), look, seconds, req.query.nearest === '1', ffmpegBinary, kill => res.on('close', kill));
         if (!picture) return res.status(404).json({ error: 'No picture here' });
         res.set('Cache-Control', 'private, max-age=3600');
         res.type('jpeg').send(picture);
     } catch (err) {
         res.status(500).json({ error: 'Could not read the file' });
+    }
+});
+
+/** Look for black borders in a part of a file: { crop }, null if there are none. It stops if the page does not want it any more. */
+app.post('/api/edit/:id/borders', async (req, res) => {
+    const job = getOrCreateJob(req.params.id);
+    const map = job?.edit?.map;
+    const { in: from, out } = req.body || {};
+    if (!map) return res.status(404).json({ error: 'File not found' });
+    if (![from, out].every(Number.isInteger) || from < 0 || out <= from || out > map.frames) return res.status(400).json({ error: 'Invalid part' });
+    const running = new Set();
+    res.on('close', () => { for (const proc of running) proc.kill(); });
+    try {
+        const { width, height, num, den } = map.source;
+        const [across, down] = previewSize(map.source).split(':').map(Number);
+        const crop = await cropping.findBorders({
+            ffmpegPath: ffmpegBinary, file: editFile(job), size: map.direct ? null : { width: across, height: down }, source: { width, height }, num, den, in: from, out,
+        }, proc => (res.closed ? proc.kill() : running.add(proc)));
+        if (!res.closed) res.json({ crop });
+    } catch (err) {
+        if (!res.closed) res.status(500).json({ error: err.message });
     }
 });
 
@@ -742,7 +777,7 @@ function layerFrames(layers, job, scale) {
     const { project } = layers;
     const size = projects.frameSize(project, { scale });
     const pixels = job.edit?.map ? job.edit.map.source.width * job.edit.map.source.height : 0;
-    return Math.round(projects.smallLayers(project, size).reduce((sum, { media, frames }) => sum + frames * (pixels ? media.width * media.height / pixels : 1), 0));
+    return Math.round(projects.smallLayers(project, size).reduce((sum, { media, frames, share }) => sum + frames * share * (pixels ? media.width * media.height / pixels : 1), 0));
 }
 
 /** Run a short AI task when the GPU is free. It stops if the page closes the request. */
@@ -768,7 +803,7 @@ let comparison = null; // the last result: { id, key, before, after, from, to }
 
 // The reply is one JSON object per line: { state: 'waiting' }, { progress }, then { key, from, to } or { error }
 app.post('/api/compare', async (req, res) => {
-    const { id, at, upscaleMode, aiModel, look = 'sharp', deinterlace, denoise, joinSize = null, picture = 'fit' } = req.body;
+    const { id, at, upscaleMode, aiModel, look = 'sharp', deinterlace, denoise, joinSize = null, picture = 'fit', crop = null, turn = 0 } = req.body;
     const job = getOrCreateJob(id);
     if (!job) return res.status(404).json({ error: 'File not found' });
     if (!Number.isFinite(at) || at < 0) return res.status(400).json({ error: 'Invalid time' });
@@ -776,20 +811,22 @@ app.post('/api/compare', async (req, res) => {
     const isSize = joinSize === null || (/^\d{2,5}x\d{2,5}$/.test(joinSize) && joinSize.split('x').every(side => side <= 16384));
     const resolution = joinSize || req.body.resolution || 'source';
     if (!isSize || !projects.PICTURES.includes(picture) || (!joinSize && !VALID_RESOLUTIONS.includes(resolution))) return res.status(400).json({ error: `Invalid resolution '${resolution}'` });
+    const view = !crop && !turn ? {} : job.edit?.map && joinSize && readView(job.edit.map, crop, turn);
+    if (!view) return res.status(400).json({ error: 'Invalid crop' });
     const problem = aiProblem(upscaleMode, aiModel, look);
     if (problem) return res.status(problem.status).json({ error: problem.error });
 
     const send = (line) => { if (!res.closed) res.write(`${JSON.stringify(line)}\n`); };
     const [width, height] = (joinSize || '').split('x').map(Number);
     const frame = joinSize ? { width, height } : null;
-    const key = [at.toFixed(3), upscaleMode, aiModel, look, resolution, picture, Boolean(deinterlace), Boolean(denoise)].join('_');
+    const key = [at.toFixed(3), upscaleMode, aiModel, look, resolution, picture, Boolean(deinterlace), Boolean(denoise), JSON.stringify(view)].join('_');
     res.type('application/x-ndjson');
     try {
         if (comparison?.id !== id || comparison.key !== key) {
             const pictures = await onGpu(res, task => {
                 send({ progress: 0 });
                 return aiUpscaler.upscaleFrame(task, job, {
-                    ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, look, scale: AI_SCALES[upscaleMode], resolution, deinterlace, denoise, at, frame, picture
+                    ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, look, scale: AI_SCALES[upscaleMode], resolution, deinterlace, denoise, at, frame, picture, view
                 }, progress => send({ progress }));
             }, () => send({ state: 'waiting' }));
             comparison = { id, key, ...pictures };

@@ -152,11 +152,11 @@ async function sendPreview(job, source, from, ffmpegPath, res) {
 const NEAREST_KEY = ['-skip_frame', 'nokey', '-noaccurate_seek']; // much faster, but the picture can be from seconds earlier
 
 /** One small JPEG, or null where nothing can be read. onStart gets a function that stops it. */
-function smallPicture(ffmpegPath, seekArgs, input, { shape }, onStart) {
+function smallPicture(ffmpegPath, seekArgs, input, { shape, filters = [] }, onStart) {
     const { proc, kill } = runInBackground(ffmpegPath, [
         '-threads', '1', ...seekArgs, ...input,
         // passthrough: the nearest key frame can be seconds earlier, and FFmpeg would drop it as too old
-        '-map', '0:V:0', '-frames:v', '1', '-fps_mode', 'passthrough', '-vf', `scale=${Math.round(54 * shape) * 2}:108,setsar=1`,
+        '-map', '0:V:0', '-frames:v', '1', '-fps_mode', 'passthrough', '-vf', [...filters, `scale=${Math.max(2, Math.round(54 * shape) * 2)}:108`, 'setsar=1'].join(','),
         '-c:v', 'mjpeg', '-q:v', '4', '-f', 'image2pipe', 'pipe:1']);
     onStart(kill);
     return new Promise((resolve) => {
@@ -173,7 +173,7 @@ function timelineFrame(job, source, index, ffmpegPath, onStart) {
     return smallPicture(ffmpegPath, [...NEAREST_KEY, '-ss', at.toFixed(3)], sourceArgs(job), source, onStart);
 }
 
-/** A numbered frame of the file that the player shows while editing. nearest: the key frame before it is good enough. */
+/** A numbered frame of the file that the player shows while editing. source: { shape, filters: before the resize }. nearest: the key frame before it is good enough. */
 function editPicture(file, source, seconds, nearest, ffmpegPath, onStart) {
     return smallPicture(ffmpegPath, [...(nearest ? NEAREST_KEY : []), '-ss', Math.max(0, seconds).toFixed(6)], ['-i', file], source, onStart);
 }

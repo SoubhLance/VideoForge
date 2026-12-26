@@ -316,7 +316,9 @@ test('a join that cannot be made is refused with a clear message', async () => {
     for (const entry of lie.media) entry.hdr = false;
     await assert.rejects(server.convert(media.disc.id, { project: lie, files: hdr.files, newJob: true }), /HDR/);
 
-    await assert.rejects(exportJoin(shaped(join(['hdr']), { ratio: '1:1' })), /cannot change its ratio/);
+    await assert.rejects(exportJoin(shaped(join(['hdr']), { ratio: '1:1' })), /cannot crop it or change its ratio/);
+    const alone = join(['hdr']);
+    await assert.rejects(exportJoin({ ...alone, project: P.setCrop(alone.project, P.mainLayer(alone.project).items[0].id, { crop: { x: 0, y: 0, width: 200, height: 200 }, turn: 0 }).project }), /cannot crop it/);
     const huge = structuredClone(shaped(join(['turned']), { ratio: '9:16' }).project);
     Object.assign(huge.media[0], { displayWidth: 16000, displayHeight: 9000 });
     assert.match(P.exportProblem(huge), /too large\. Choose a Resolution/);

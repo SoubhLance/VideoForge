@@ -15,13 +15,15 @@
  *          The main layer is the video itself: its clips lie end to end, and it decides the length.
  * Item:    { id, mediaId, inFrame, outFrame, start, in, out }. In the other layers start is the truth, and
  *          they also have the settings of LOOKS. What lies after the end of the main layer stays, but is not exported.
+ *          A video can have crop: { x, y, width, height } in pixels of the file, before it is turned, and turn: 90, 180 or 270
+ *          degrees to the right. Without them, all of the picture is seen. seen() is the only place that knows its new shape.
  *
  * Clips from different files are a join. Its timeline counts frames of the output, and a clip with
  * another frame rate repeats or leaves out pictures. placeClips() is the only place that decides which,
  * for every layer. placeLayer() is the only place that decides where a layer is in the picture.
  */
 const VideoForgeProject = (() => {
-    const VERSION = 4; // 1: one video, without the facts from displayWidth on. 2: without ratio and picture. 3: only the main layer
+    const VERSION = 5; // 1: one video, without the facts from displayWidth on. 2: without ratio and picture. 3: only the main layer. 4: without crop and turn
     const RATIOS = { original: null, '16:9': 16 / 9, '1:1': 1, '9:16': 9 / 16, '2.35:1': 2.35 };
     const PICTURES = ['fit', 'fill', 'stretch'];
     const MAX_SIDE = 16384; // what the encoders can do
@@ -32,6 +34,9 @@ const VideoForgeProject = (() => {
         video: { x: [-200, 200, 66], y: [-200, 200, 6], w: [1, 400, 28], angle: [-180, 180, 0], round: [0, 100, 0], opacity: [0, 100, 100], volume: [0, 100, 0] },
         sound: { volume: [0, 100, 100], fadeIn: [0, 3600, 0], fadeOut: [0, 3600, 0] },
     };
+    const TURNS = [90, 180, 270];
+    const LEAST_CROP = 32; // pixels that stay at least, on every side
+    const CROP_ROOM = 16;  // pixels around a crop that the AI sees too, so it does not invent an edge
     const MAX_ITEMS = 10000;
     const MAX_FRAMES = 1e8; // more than 9 days at 120 fps
 
@@ -64,6 +69,57 @@ const VideoForgeProject = (() => {
         }
         return null;
     }
+
+    // ─── Crop and turn ──────────────────────────────────────────────
+    const isCut = ({ crop, turn }) => Boolean(crop || turn);
+    /** Only crop and turn, and only if there are any. For comparing, and for the parts of a clip. */
+    const viewOf = ({ crop, turn }) => ({ ...(crop && { crop }), ...(turn && { turn }) });
+    const sameView = (a, b) => JSON.stringify(viewOf(a)) === JSON.stringify(viewOf(b));
+    const wholeOf = ({ width, height }) => ({ x: 0, y: 0, width, height });
+
+    /** A file as a clip of it is seen: displayWidth and displayHeight are those of the cropped and turned picture. */
+    function seen(media, { crop, turn } = {}) {
+        if (!crop && !turn) return media;
+        const cut = crop || wholeOf(media);
+        const side = (size, part, all) => (part === all ? size : even(size * part / all));
+        const size = [side(media.displayWidth, cut.width, media.width), side(media.displayHeight, cut.height, media.height)];
+        if (turn === 90 || turn === 270) size.reverse();
+        return { ...media, displayWidth: size[0], displayHeight: size[1] };
+    }
+
+    /** A part of a picture, after the picture was turned. size: of the picture before that. */
+    function turnRect({ x, y, width, height }, size, turn) {
+        if (turn === 90) return { x: size.height - y - height, y: x, width: height, height: width };
+        if (turn === 180) return { x: size.width - x - width, y: size.height - y - height, width, height };
+        if (turn === 270) return { x: y, y: size.width - x - width, width: height, height: width };
+        return { x, y, width, height };
+    }
+
+    /** Move a crop into what is possible: even numbers, inside the picture, not too small. null: all of the picture. */
+    function fitCrop(media, crop) {
+        if (!crop) return null;
+        const along = (from, length, all) => {
+            const least = Math.min(all, LEAST_CROP);
+            const start = Math.max(0, Math.min(all - least, from));
+            const end = Math.min(all, Math.max(start + least, from + length));
+            const first = 2 * Math.round(start / 2); // the colours have half the size
+            return [first, all - end < 1 ? all : Math.min(all, Math.max(first + least, 2 * Math.round(end / 2)))];
+        };
+        const [left, right] = along(crop.x, crop.width, media.width);
+        const [top, bottom] = along(crop.y, crop.height, media.height);
+        const found = { x: left, y: top, width: right - left, height: bottom - top };
+        return found.width === media.width && found.height === media.height ? null : found;
+    }
+
+    /** The part of the picture that is read for the AI: the crop with some room around it. */
+    function roomyCrop({ width, height }, crop) {
+        if (!crop) return wholeOf({ width, height });
+        const [x, y] = [Math.max(0, crop.x - CROP_ROOM), Math.max(0, crop.y - CROP_ROOM)];
+        return { x, y, width: Math.min(width, crop.x + crop.width + CROP_ROOM) - x, height: Math.min(height, crop.y + crop.height + CROP_ROOM) - y };
+    }
+
+    /** How much of a picture the AI works on, 0 to 1. */
+    const shareOf = (media, { crop }) => { const { width, height } = roomyCrop(media, crop); return width * height / (media.width * media.height); };
 
     // ─── Places of the clips ────────────────────────────────────────
     const divisor = (a, b) => (b ? divisor(b, a % b) : a);
@@ -194,7 +250,9 @@ const VideoForgeProject = (() => {
      * Where a clip on top is in a picture of this size, in pixels: { width, height, x, y: before it is turned around
      * its middle, angle: in degrees, radius, opacity: 0 to 1 }. The player and the export both ask this.
      */
-    function placeLayer(size, { displayWidth, displayHeight }, { x, y, w, angle, round, opacity }) {
+    function placeLayer(size, media, item) {
+        const { displayWidth, displayHeight } = seen(media, item);
+        const { x, y, w, angle, round, opacity } = item;
         const width = Math.max(2, Math.round(size.width * w / 100));
         const height = Math.max(2, Math.round(width * displayHeight / displayWidth));
         return {
@@ -203,18 +261,30 @@ const VideoForgeProject = (() => {
         };
     }
 
-    /** Clips on top that the AI has to enlarge, because they have fewer pixels than they are shown with: [{ media, frames }]. size: of the export. */
+    /** Clips on top that the AI has to enlarge, because they have fewer pixels than they are shown with: [{ media, frames, share: see shareOf() }]. size: of the export. */
     const smallLayers = (project, size) => shownLayers(project).filter(({ media, item }) => {
         const { width, height } = placeLayer(size, media, item);
-        return media.displayWidth < width || media.displayHeight < height;
-    }).map(({ media, item }) => ({ media, frames: lengthOf(item) }));
+        const { displayWidth, displayHeight } = seen(media, item);
+        return displayWidth < width || displayHeight < height;
+    }).map(({ media, item }) => ({ media, frames: lengthOf(item), share: shareOf(media, item) }));
 
     // ─── Size, frame rate and sound of the export ───────────────────
     /** The files in the main layer, in the order of their first clip. */
     const usedMedia = (project) => [...new Set(mainLayer(project).items.map(({ mediaId }) => mediaId))].map(id => project.media.find(media => media.id === id));
     /** The files in all layers. Those of the main layer come first. */
     const allUsed = (project) => [...new Set([mainLayer(project), ...project.layers].flatMap(({ items }) => items.map(({ mediaId }) => mediaId)))].map(id => project.media.find(media => media.id === id)).filter(Boolean);
+    /** The clips of the main layer as they are seen, each shape of a file once: see seen(). */
+    function shapes(project) {
+        const found = new Map();
+        for (const item of mainLayer(project).items) {
+            const key = `${item.mediaId} ${JSON.stringify(viewOf(item))}`;
+            if (!found.has(key)) found.set(key, seen(mediaOf(project, item), item));
+        }
+        return [...found.values()];
+    }
     const isJoin = (project) => usedMedia(project).length > 1;
+    /** Is any clip of the main layer cropped or turned? */
+    const isCropped = (project) => mainLayer(project).items.some(isCut);
     const sizeText = ({ displayWidth, displayHeight }) => `${displayWidth}x${displayHeight}`;
 
     /**
@@ -227,7 +297,8 @@ const VideoForgeProject = (() => {
         if (!used.length) return output;
         const [first] = used;
         if (used.length === 1) return { ...output, width: first.width, height: first.height, fps: first.fps };
-        const { displayWidth: width, displayHeight: height } = used.find(media => sizeText(media) === output.pickedSize) || first;
+        const all = shapes(project);
+        const { displayWidth: width, displayHeight: height } = all.find(media => sizeText(media) === output.pickedSize) || all[0];
         return { ...output, width, height, fps: used.some(({ fps }) => fps === output.pickedFps) ? output.pickedFps : first.fps };
     }
 
@@ -251,7 +322,8 @@ const VideoForgeProject = (() => {
     function baseSize(project) {
         const used = usedMedia(project);
         if (used.length !== 1) return { width: project.output.width, height: project.output.height };
-        return { width: used[0].displayWidth, height: used[0].displayHeight };
+        const [first] = shapes(project);
+        return { width: first.displayWidth, height: first.displayHeight };
     }
 
     /**
@@ -274,11 +346,13 @@ const VideoForgeProject = (() => {
         return keepsWidth ? { width: even(width), height: even(width / ratio) } : { width: even(height * ratio), height: even(height) };
     }
 
-    /** Do ratio and picture change anything for a single file? If not, it is exported like before there were any. */
+    /** Do ratio, picture, crop or turn change anything for a single file? If not, it is exported like before there were any. */
     function isFramed(project, target = {}) {
         const { ratio, picture } = project.output;
         const used = usedMedia(project);
-        if (used.length !== 1 || (ratio === 'original' && picture === 'fit')) return false;
+        if (used.length !== 1) return false;
+        if (isCropped(project)) return true;
+        if (ratio === 'original' && picture === 'fit') return false;
         const [size, usual] = [frameSize(project, target), frameSize({ ...project, output: { ...project.output, ratio: 'original' } }, target)];
         return JSON.stringify(place(size, used[0], picture)) !== JSON.stringify(place(usual, used[0]));
     }
@@ -297,13 +371,14 @@ const VideoForgeProject = (() => {
         const used = usedMedia(project);
         if (used.length < 2) return null;
         const { width, height, pickedSize } = project.output;
-        const sizes = [...new Set(used.map(sizeText))];
+        const all = shapes(project);
+        const sizes = [...new Set(all.map(sizeText))];
         const rates = [...new Set(used.map(({ fps }) => fps))];
         const sound = soundFor(project);
         const lostSound = Boolean(sound) && used.some(({ hasSound, channels }) => hasSound && channels > sound.channels);
         if (sizes.length === 1 && rates.length === 1 && !lostSound) return null;
         const area = (media) => media.displayWidth * media.displayHeight;
-        const largest = used.reduce((best, media) => (area(media) > area(best) ? media : best));
+        const largest = all.reduce((best, media) => (area(media) > area(best) ? media : best));
         return {
             sizes, rates, lostSound,
             larger: area(largest) > width * height ? sizeText(largest) : null,
@@ -354,9 +429,9 @@ const VideoForgeProject = (() => {
 
     /** A project of an older version, with what it did not know yet. */
     function upgrade(project) {
-        if (![1, 2, 3].includes(project.version)) return project;
+        if (![1, 2, 3, 4].includes(project.version)) return project;
         const picked = project.version === 1 ? { pickedSize: '', pickedFps: '' } : {};
-        const shape = project.version === 3 ? {} : { ratio: 'original', picture: 'fit' };
+        const shape = project.version >= 3 ? {} : { ratio: 'original', picture: 'fit' };
         const media = project.media.map(one => (project.version === 1 || one.kind === 'sound' ? asMedia(one, one.id) : one));
         return { ...project, version: VERSION, output: { ...project.output, ...picked, ...shape }, media };
     }
@@ -503,6 +578,34 @@ const VideoForgeProject = (() => {
         return { project: replaceLayer(project, layer, { ...layer, items: layer.items.map(other => (other === item ? changed : other)) }), problem: null };
     }
 
+    /**
+     * Crop and turn a clip: { crop, turn }, see the top. frame: the size of the result, see frameSize(). What is still
+     * seen of a clip on top stays where it is, and as large as it was.
+     */
+    function setCrop(project, itemId, { crop = null, turn = 0 }, frame = frameSize(project)) {
+        const { problem, layer, item, media } = editable(project, itemId);
+        if (problem) return refuse(project, problem);
+        if (media?.kind !== 'video' || ![0, ...TURNS].includes(turn) || (crop && !['x', 'y', 'width', 'height'].every(key => Number.isFinite(crop[key])))) return refuse(project, 'This clip cannot be cropped like this.');
+        const view = viewOf({ crop: fitCrop(media, crop), turn });
+        if (sameView(view, item)) return refuse(project, null);
+        const { crop: oldCrop, turn: oldTurn, ...rest } = item;
+        const changed = { ...rest, ...view };
+        if (!layer.main) {
+            const middleOf = (one) => { // from the middle of the whole picture, as it lies in the frame
+                const cut = one.crop || wholeOf(media);
+                const [dx, dy] = [((cut.x + cut.width / 2) / media.width - 0.5) * media.displayWidth, ((cut.y + cut.height / 2) / media.height - 0.5) * media.displayHeight];
+                const angle = ((one.turn || 0) + item.angle) * Math.PI / 180;
+                return { x: dx * Math.cos(angle) - dy * Math.sin(angle), y: dx * Math.sin(angle) + dy * Math.cos(angle) };
+            };
+            const [old, now, from, to] = [seen(media, item), seen(media, changed), middleOf(item), middleOf(changed)];
+            const scale = frame.width * item.w / 100 / old.displayWidth;
+            const middle = { x: frame.width * item.x / 100 + (old.displayWidth / 2 + to.x - from.x) * scale, y: frame.height * item.y / 100 + (old.displayHeight / 2 + to.y - from.y) * scale };
+            const looks = { w: now.displayWidth * scale / frame.width * 100, x: (middle.x - now.displayWidth * scale / 2) / frame.width * 100, y: (middle.y - now.displayHeight * scale / 2) / frame.height * 100 };
+            for (const [key, value] of Object.entries(looks)) changed[key] = Math.round(Math.max(LOOKS.video[key][0], Math.min(LOOKS.video[key][1], value)) * 100) / 100;
+        }
+        return { project: replaceLayer(project, layer, { ...layer, items: layer.items.map(other => (other === item ? changed : other)) }), problem: null };
+    }
+
     /** Hide, mute or lock: { hidden, muted, locked }. A locked layer can only be unlocked. */
     function setLayer(project, layerId, changes) {
         const layer = project.layers.find(({ id }) => id === layerId);
@@ -575,11 +678,14 @@ const VideoForgeProject = (() => {
         const [old, now] = [parseFps(media.fps), parseFps(found.fps)];
         const [up, down] = [old.den * now.num, old.num * now.den];
         const place = (frame) => (up === down ? frame : Math.round(frame * up / down));
+        const [across, along] = [counted.width / media.width, counted.height / media.height];
+        const cropFor = ({ x, y, width, height }) => fitCrop(counted, { x: x * across, y: y * along, width: width * across, height: height * along }) || undefined;
         const fit = (item) => {
             if (item.mediaId !== mediaId) return item;
             const inFrame = place(item.inFrame);
             const toEnd = item.outFrame === media.frames && inFrame < found.frames;
-            return { ...item, inFrame, outFrame: toEnd ? found.frames : Math.max(inFrame + 1, place(item.outFrame)) };
+            const shaped = item.crop && (counted.width !== media.width || counted.height !== media.height) ? { crop: cropFor(item.crop) } : {};
+            return { ...item, ...shaped, inFrame, outFrame: toEnd ? found.frames : Math.max(inFrame + 1, place(item.outFrame)) };
         };
         const result = settle({ ...withMedia, layers: project.layers.map(layer => ({ ...layer, items: layer.items.map(fit) })) });
         const outside = outsideOf(result).filter(item => item.mediaId === mediaId).length;
@@ -628,16 +734,17 @@ const VideoForgeProject = (() => {
 
     // ─── Export ─────────────────────────────────────────────────────
     /**
-     * What the export keeps: [{ mediaId, in, out }] in frames of the source. Parts that touch
+     * What the export keeps: [{ mediaId, in, out }] in frames of the source, with crop and turn if there are any. Parts that touch
      * there, like after a split with nothing removed, are one part. So a split alone never
      * changes the picture, not even with filters that look at neighbouring frames.
      */
     function keptParts(project) {
         const parts = [];
-        for (const { mediaId, inFrame, outFrame } of mainLayer(project).items) {
+        for (const item of mainLayer(project).items) {
+            const { mediaId, inFrame, outFrame } = item;
             const last = parts.at(-1);
-            if (last && last.mediaId === mediaId && last.out === inFrame) last.out = outFrame;
-            else parts.push({ mediaId, in: inFrame, out: outFrame });
+            if (last && last.mediaId === mediaId && last.out === inFrame && sameView(last, item)) last.out = outFrame;
+            else parts.push({ mediaId, in: inFrame, out: outFrame, ...viewOf(item) });
         }
         return parts;
     }
@@ -655,10 +762,10 @@ const VideoForgeProject = (() => {
     /** Nothing that would be missed: one whole video, as after an import. Files that wait in Media do not count. */
     function isUntouched(project) {
         const { ratio, picture } = project.output;
-        return isPlain(project) && mainLayer(project).items.length === 1 && isUnedited(project) && ratio === 'original' && picture === 'fit';
+        return isPlain(project) && mainLayer(project).items.length === 1 && isUnedited(project) && !isCropped(project) && ratio === 'original' && picture === 'fit';
     }
 
-    /** One whole video. It is exported without any cutting. Its ratio can be another one, see isFramed(). */
+    /** One whole video. It is exported without any cutting. Its ratio can be another one, and it can be cropped, see isFramed(). */
     function isUnedited(project) {
         const parts = keptParts(project);
         return !isLayered(project) && parts.length === 1 && parts[0].in === 0 && parts[0].out === project.media.find(({ id }) => id === parts[0].mediaId).frames;
@@ -673,7 +780,7 @@ const VideoForgeProject = (() => {
         if (other) return `This version cannot export the layer ${other.name}.`;
         if (outsideOf(project).length) return 'A clip lies after the end of its video. Trim or delete it first.';
         if (!main.items.length) return 'The timeline is empty, so there is nothing to export.';
-        const extra = project.layers.flatMap(layer => layer.items.flatMap(item => Object.keys(item).filter(key => !ITEM_KEYS.includes(key) && (layer.main || !LOOKS[layer.type][key])))).at(0);
+        const extra = project.layers.flatMap(layer => layer.items.flatMap(item => Object.keys(item).filter(key => !ITEM_KEYS.includes(key) && !(layer.type === 'video' && ['crop', 'turn'].includes(key)) && (layer.main || !LOOKS[layer.type][key])))).at(0);
         if (extra) return `This version cannot export the clip setting ${extra}.`;
         const wanted = outputFor(project);
         if (['width', 'height', 'fps'].some(key => project.output[key] !== wanted[key])) return 'This version cannot change the size or frame rate of a project.';
@@ -690,7 +797,7 @@ const VideoForgeProject = (() => {
         const { width, height } = frameSize(project, target || {});
         if (target && Math.max(width, height) > MAX_SIDE) return `The result would be ${width} × ${height}, which is too large. Choose a Resolution under More options.`;
         const hdr = usedMedia(project).find(media => media.hdr);
-        if (hdr && !isJoin(project)) return `${hdr.name} is an HDR video. This version cannot change its ratio or picture. Choose Original and Fit.`;
+        if (hdr && !isJoin(project)) return `${hdr.name} is an HDR video. This version cannot crop it or change its ratio or picture. ${isCropped(project) ? 'Reset the crop' : 'Choose Original and Fit'}.`;
         if (hdr) return `${hdr.name} is an HDR video. This version cannot join HDR with other videos. Export it on its own.`;
         const short = placedParts(project).find(({ length }) => !length);
         if (short) return `A clip of ${project.media.find(({ id }) => id === short.mediaId).name} is too short for the frame rate of the export. Make it longer or delete it.`;
@@ -703,6 +810,14 @@ const VideoForgeProject = (() => {
     const isText = (value) => typeof value === 'string' && value.length > 0 && value.length < 5000;
     const isFps = (value) => typeof value === 'string' && /^\d{1,9}(\/\d{1,9})?$/.test(value) && parseFps(value).num > 0 && parseFps(value).den > 0;
     const isUnique = (list) => new Set(list.map(({ id }) => id)).size === list.length;
+
+    function isView(media, { crop, turn }) {
+        if (media.kind !== 'video' || (turn !== undefined && !TURNS.includes(turn))) return false;
+        if (crop === undefined) return true;
+        if (!isObject(crop) || Object.keys(crop).sort().join() !== 'height,width,x,y' || !Object.values(crop).every(Number.isInteger)) return false;
+        const { x, y, width, height } = crop;
+        return x >= 0 && y >= 0 && width >= Math.min(media.width, LEAST_CROP) && height >= Math.min(media.height, LEAST_CROP) && x + width <= media.width && y + height <= media.height;
+    }
 
     /** Why this is not a valid project, or null. Its times are not trusted: see normalize(). allowOutside: see outsideOf(). */
     function validate(project, { allowOutside = false } = {}) {
@@ -740,7 +855,8 @@ const VideoForgeProject = (() => {
             if (!source || source.kind !== layer.type) return 'A clip in the project has no video.';
             if (!layer.main && (!Number.isInteger(item.start) || item.start < 0 || item.start > 1e13)) return 'A clip in the project has no place in the timeline.';
             if (!layer.main && Object.entries(LOOKS[layer.type]).some(([key, [least, most]]) => !Number.isFinite(item[key]) || item[key] < least || item[key] > most)) return 'A setting of a clip in the project is not valid.';
-            const { inFrame, outFrame } = item;
+            const { inFrame, outFrame, crop, turn } = item;
+            if ((crop !== undefined || turn !== undefined) && !isView(source, item)) return 'The crop of a clip in the project is not valid.';
             if (!Number.isInteger(inFrame) || !isCount(outFrame) || inFrame < 0 || outFrame <= inFrame || (outFrame > source.frames && !allowOutside)) return 'A clip in the project is outside its video.';
         }
         return null;
@@ -751,7 +867,7 @@ const VideoForgeProject = (() => {
 
     return {
         VERSION, RATIOS, PICTURES, LAYER_TYPES, LOOKS, SOUND_FPS, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, placedLayers, endOf, pastEnd, shownLayers, heardSounds, isLayered, isPlain,
-        placeLayer, smallLayers, allUsed, moveTo, addLayer, setLook, setLayer, moveLayer, whyKeepMedia, totalFrames, duration, find, frameAt, layout, placeOfItem,
+        seen, isCut, viewOf, sameView, turnRect, fitCrop, roomyCrop, shareOf, setCrop, shapes, isCropped, placeLayer, smallLayers, allUsed, moveTo, addLayer, setLook, setLayer, moveLayer, whyKeepMedia, totalFrames, duration, find, frameAt, layout, placeOfItem,
         create, upgrade, trim, split, remove, move, insert, showOnly, removeMedia, pickOutput,
         createHistory, everywhere, addMedia, drag, commit, cancelDrag, undo, redo, renumber, outsideOf,
         usedMedia, isJoin, place, baseSize, frameSize, isFramed, soundFor, differences, keptParts, placedParts, isUnedited, isUntouched, exportProblem, validate, normalize,

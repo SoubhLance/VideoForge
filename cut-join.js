@@ -17,6 +17,7 @@ const { run, stop, lastError, outputSize, placeFilter, barFilters } = require('.
 const { sampleAt, secondsAt, parseRate } = require('./frame-map');
 const { saveSound, soundInput } = require('./cut-sound');
 const { encoderOptions } = require('./encoders');
+const { viewFilters } = require('./crop');
 const { REPORT_EVERY, lengthOf, anyOf, readings, pictureInput, firstFrame, readKept, expectedFrames, keptDamage, layerReaders } = require('./cut-export');
 
 /*
@@ -25,15 +26,16 @@ const { REPORT_EVERY, lengthOf, anyOf, readings, pictureInput, firstFrame, readK
  */
 const totalOf = ({ parts }) => parts.reduce((sum, { length }) => sum + length, 0);
 
-/** Parts of one file that follow each other and go forward in it share one reading. Their times run on without a gap. */
+/** Parts of one file that follow each other, go forward in it and look the same share one reading. Their times run on without a gap. */
 function piecesOf(parts) {
     const pieces = [];
-    for (const { mediaId, in: from, out, start, length, shift, step } of parts) {
+    for (const part of parts) {
+        const { mediaId, in: from, out, start, length, shift, step } = part;
         const last = pieces.at(-1);
-        if (last && last.mediaId === mediaId && from >= last.clips.at(-1).out) {
+        if (last && last.mediaId === mediaId && from >= last.clips.at(-1).out && project.sameView(last.view, part)) {
             last.clips.push({ in: from, out });
             last.length += length;
-        } else pieces.push({ mediaId, clips: [{ in: from, out }], start, length, shift, step });
+        } else pieces.push({ mediaId, clips: [{ in: from, out }], start, length, shift, step, view: project.viewOf(part) });
     }
     return pieces;
 }
@@ -41,11 +43,14 @@ function piecesOf(parts) {
 /** Frame n of a piece is first shown at this place, counted from the start of the piece. */
 const placeIn = ({ shift, step }, n) => Math.ceil((shift + n * step[0]) / step[1]);
 
-/** Where the picture of a file is inside the result, see place() in project.js. */
-function placeOf({ size, picture }, source) {
-    const { width, height } = outputSize(source, 1, 'source').picture; // as people see it
-    return project.place(size, { displayWidth: width, displayHeight: height }, picture);
+/** Width and height of a file as people see it, cropped and turned: { displayWidth, displayHeight }. */
+function seenSize(source, view) {
+    const { width, height } = outputSize(source, 1, 'source').picture;
+    return project.seen({ width: source.width, height: source.height, displayWidth: width, displayHeight: height }, view);
 }
+
+/** Where the picture of a clip is inside the result, see place() in project.js. */
+const placeOf = ({ size, picture }, source, view) => project.place(size, seenSize(source, view), picture);
 
 /** Colours of the result: players expect BT.709 for HD and BT.601 for less. */
 function coloursOf({ size: { height }, fps }) {
@@ -58,7 +63,7 @@ function coloursOf({ size: { height }, fps }) {
 
 /** Filters that give the pictures of a piece the rate, size and colours of the result. */
 function evenPictures(join, piece, source, after) {
-    const at = placeOf(join, source);
+    const at = placeOf(join, source, piece.view);
     const { num, den } = parseRate(join.fps);
     const [from, to] = piece.step;
     // The fps filter repeats a picture until the next one, and of two at one place it takes the later one
@@ -67,6 +72,7 @@ function evenPictures(join, piece, source, after) {
         `tpad=stop_mode=clone:stop=${Math.ceil(from / to) + 2}`,
     ];
     const size = [
+        ...viewFilters(piece.view),
         `scale=${at.width}:${at.height}:flags=bicubic+accurate_rnd:in_color_matrix=${source.matrix}:out_color_matrix=${coloursOf(join).matrix}:out_range=tv`,
         'format=yuv420p', 'setsar=1', placeFilter(at), ...after,
     ];
@@ -128,7 +134,7 @@ async function readInto(writer, job, join, pieces, layers, { ffmpegPath, dir, fi
 }
 
 /** Where the main video is seen in the result, for layer-export.js. */
-const boxesOf = (join) => piecesOf(join.parts).map(({ mediaId, start, length }) => ({ start, length, box: placeOf(join, join.files.get(mediaId).map.source) }));
+const boxesOf = (join) => piecesOf(join.parts).map(({ mediaId, start, length, view }) => ({ start, length, box: placeOf(join, join.files.get(mediaId).map.source, view) }));
 
 /** An export without AI. The options are those of exportCut(). filters.last: for the finished picture. join.isHidden: only the layers are seen. */
 async function exportJoin(job, join, options) {
@@ -211,7 +217,7 @@ async function exportJoin(job, join, options) {
 
 /**
  * What processVideoWithAI needs to know about a join. Every reading has a segment, which says how its
- * pictures get into the result: { source, fit: see placeOf(), plain: large enough without AI }.
+ * pictures get into the result: { source, view: crop and turn, fit: see placeOf(), plain: large enough without AI }.
  */
 async function aiJoin(job, join, options) {
     const { parts, files, size, fps } = join;
@@ -219,9 +225,9 @@ async function aiJoin(job, join, options) {
     const sound = await (mixed ? mixed.make() : joinSound(job, join, options));
     const pieces = piecesOf(parts).map((piece) => {
         const { map: { source } } = files.get(piece.mediaId);
-        const fit = placeOf(join, source);
-        const own = outputSize(source, 1, 'source').picture;
-        return { ...piece, segment: { source, fit, plain: files.size > 1 && own.width >= fit.width && own.height >= fit.height } };
+        const fit = placeOf(join, source, piece.view);
+        const own = seenSize(source, piece.view);
+        return { ...piece, segment: { source, view: piece.view, fit, plain: files.size > 1 && own.displayWidth >= fit.width && own.displayHeight >= fit.height } };
     });
     const bars = new Map(); // the light grain must not lie on the black bars
     for (const { start, length, segment: { fit } } of pieces) {
@@ -237,7 +243,7 @@ async function aiJoin(job, join, options) {
                 const place = placeIn(piece, n);
                 return (n++ === last ? piece.length : placeIn(piece, n)) - place; // 0: left out, before the AI works on it
             };
-            for await (const reading of readKept(job, map, piece.clips, { ...options, file, dir: path.join(options.dir, `piece${i}`) }, onStart)) yield { ...reading, segment: piece.segment, repeat };
+            for await (const reading of readKept(job, map, piece.clips, { ...options, file, view: piece.view, dir: path.join(options.dir, `piece${i}`) }, onStart)) yield { ...reading, segment: piece.segment, repeat };
         }
     }
     return {
@@ -251,4 +257,4 @@ async function aiJoin(job, join, options) {
     };
 }
 
-module.exports = { piecesOf, placeOf, coloursOf, exportJoin, aiJoin };
+module.exports = { piecesOf, placeOf, seenSize, coloursOf, exportJoin, aiJoin };

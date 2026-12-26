@@ -18,6 +18,7 @@ const { discardPart } = require('./storage');
 const { run, stop, lastError, probeColours } = require('./ai-upscaler');
 const { inputArgs, grid, readBoth, sampleAt, secondsAt, parseRate } = require('./frame-map');
 const { saveSound, soundInput } = require('./cut-sound');
+const { roomFilters } = require('./crop');
 const { encoderOptions } = require('./encoders');
 
 const SEEK_BEFORE = 5; // seconds in front of the first clip, enough for every picture to be complete
@@ -365,15 +366,15 @@ async function exportCut(job, map, clips, options) {
     }
 }
 
-/** The kept pictures as PNG, from one FFmpeg after the other. See inTurn(). file: if it is not the one of the job. */
-function readKept(job, map, clips, { ffmpegPath, dir, deinterlace, denoise, file }, onStart) {
+/** The kept pictures as PNG, from one FFmpeg after the other. See inTurn(). file: if it is not the one of the job. view: crop and turn, see roomFilters(). */
+function readKept(job, map, clips, { ffmpegPath, dir, deinterlace, denoise, file, view }, onStart) {
     const perClip = [deinterlace && 'yadif=0:-1:0', denoise && 'hqdn3d=2:1.5:3:3'].filter(Boolean);
-    const after = [`scale=in_color_matrix=${map.source.matrix}:flags=lanczos+accurate_rnd+full_chroma_int`, 'format=rgb24'];
+    const after = [...roomFilters(map.source, view), `scale=in_color_matrix=${map.source.matrix}:flags=lanczos+accurate_rnd+full_chroma_int`, 'format=rgb24'];
     return inTurn(job, map, clips, { ffmpegPath, dir, file, filters: { perClip, after } }, ['-c:v', 'png', '-compression_level', '1', '-f', 'image2pipe'], onStart);
 }
 
 /** The pictures of a clip on top as PNG, for the AI. piece: see piecesOf() in layer-export.js */
-const layerReaders = (job, options) => (piece, onStart) => readKept(job, piece.map, piece.parts.map(({ in: from, out }) => ({ in: from, out })), { ...options, file: piece.file, dir: piece.dir }, onStart);
+const layerReaders = (job, options) => (piece, onStart) => readKept(job, piece.map, piece.parts.map(({ in: from, out }) => ({ in: from, out })), { ...options, file: piece.file, view: piece.view, dir: piece.dir }, onStart);
 
 /** What processVideoWithAI needs to know about an edited video. */
 async function aiCut(job, map, clips, options) {

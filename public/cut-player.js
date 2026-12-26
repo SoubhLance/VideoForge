@@ -7,7 +7,8 @@
  * clock of the sound device, a moment before the cut.
  *
  * Parts can come from different files. A source is { key, url, num, den, frames, fit }: its rate, its
- * number of frames, and its place in the picture of a join, or null if it is the only file.
+ * number of frames, and its place in the picture of a join, or null if it is the only file. view: what is seen of it,
+ * { part: { x, y, width, height } as shares of the picture, turn }, or null for all of it.
  *
  * Other layers are drawn together with each picture, see layer-player.js. If they have a sound of their
  * own, sound-player.js plays everything that is heard. Then the players here are silent and follow its clock.
@@ -127,8 +128,21 @@ class CutPlayer {
         return { picture, frame: Math.round(picture.timestamp * num / den / 1e6) };
     }
 
+    /** Draw what is seen of a picture into a box. */
+    static paint(pen, picture, view, x, y, width, height) {
+        if (!view) return pen.drawImage(picture, x, y, width, height);
+        const { part, turn } = view;
+        const [wide, high] = [picture.displayWidth ?? picture.width, picture.displayHeight ?? picture.height];
+        const [w, h] = turn % 180 ? [height, width] : [width, height];
+        pen.save();
+        pen.translate(x + width / 2, y + height / 2);
+        pen.rotate(turn * Math.PI / 180);
+        pen.drawImage(picture, part.x * wide, part.y * high, part.width * wide, part.height * high, -w / 2, -h / 2, w, h);
+        pen.restore();
+    }
+
     /** place: of the timeline, to draw the layers too. Returns false if one of them is not ready, then nothing changes. */
-    draw(picture, { fit }, place = null) {
+    draw(picture, { fit, view }, place = null) {
         const layers = place === null ? [] : this.layers.pictures(place);
         if (!layers) return false;
         const { displayWidth, displayHeight } = picture;
@@ -137,7 +151,7 @@ class CutPlayer {
         const hidden = this.hidden && place !== null;
         if (fit || hidden) this.picture.clearRect(0, 0, size.width, size.height); // black, because the canvas has no alpha
         this.layers.draw(this.picture, layers, true);
-        if (!hidden) this.picture.drawImage(picture, x, y, width, height);
+        if (!hidden) CutPlayer.paint(this.picture, picture, view, x, y, width, height);
         this.layers.draw(this.picture, layers, false);
         return true;
     }

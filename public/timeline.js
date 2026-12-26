@@ -9,6 +9,7 @@
  */
 const MOVE_DISTANCE = 6; // pixels until a press on a clip is a drag. A hand that shakes stays below.
 const MOVE_EDGE = 32;    // pixels from the side of the view where a dragged clip scrolls it
+const SNAP_DISTANCE = 8; // pixels from which a dragged clip jumps to an edge or the playhead
 const TIMELINE_SIDE = 8; // room beside the first and the last frame for the handle of the playhead. Also in styles.css.
 
 const timeline = {
@@ -17,6 +18,7 @@ const timeline = {
     fitFor: 0,      // seconds that fill the view then. An edit does not change the scale.
     drag: null,     // { move(clientX), end(keep) } while the pointer is down
     pointer: 0,     // last clientX of the drag
+    free: false,    // Alt is held, so nothing snaps
     clickedAt: null, // clientX of the last click on a clip, until the pointer leaves that place
     planned: false,
     room: 0,        // width of everything in pixels, or 0 if it fits
@@ -146,9 +148,17 @@ const timeline = {
         this.showLayerButton();
         $('undoBtn').disabled = !canUndo;
         $('redoBtn').disabled = !canRedo;
-        $('splitBtn').disabled = empty;
-        $('deleteBtn').disabled = !selected;
-        $('deleteBtn').title = selected ? 'Delete the clip (Delete)' : 'Click a clip first';
+        // A locked layer says why. Without a selected clip, Split belongs to the main video.
+        const layer = editor.project && (editor.chosen?.layer || VideoForgeProject.mainLayer(editor.project));
+        const locked = layer?.locked ? `The layer ${layer.name} is locked. Unlock it first.` : '';
+        $('splitBtn').disabled = empty || Boolean(locked);
+        $('splitBtn').title = locked || 'Split at the playhead (S)';
+        $('deleteBtn').disabled = !selected || Boolean(locked);
+        $('deleteBtn').title = !selected ? 'Click a clip first' : locked || 'Delete the clip (Delete)';
+        const noCrop = ready && !editor.cropping ? cropper.problem() : '';
+        $('cropBtn').disabled = Boolean(noCrop);
+        $('cropBtn').title = noCrop || 'Crop or turn the clip (C)';
+        $('cropBtn').setAttribute('aria-pressed', Boolean(editor.cropping));
         for (const id of ['zoomOutBtn', 'zoomFitBtn', 'zoomInBtn']) $(id).disabled = !this.total;
 
         const working = state === 'waiting' || state === 'running';
@@ -309,7 +319,7 @@ const timeline = {
 
     /** Small pictures for the part of a clip that is in view. Returns what still has to be loaded. */
     placePictures(entry, clip, left, width, [viewStart, viewEnd]) {
-        const size = Math.max(50, entry.pictures.clientHeight) * pictures.shape(clip.media);
+        const size = Math.max(50, entry.pictures.clientHeight) * pictures.shape(clip.media && VideoForgeProject.seen(clip.media, clip.item));
         const tiles = [];
         if (clip.media && (!clip.file?.found || clip.media.kind === 'sound')) return []; // missing, or not counted yet
         if (!editor.project) {
@@ -324,8 +334,9 @@ const timeline = {
             const first = Math.floor((inFrame + Math.max(0, (viewStart - left) / this.scale * rate)) / step) * step;
             for (let frame = first; frame < Math.min(outFrame, clip.media.frames) && left + x(frame) < viewEnd; frame += step) {
                 const start = Math.max(frame, inFrame); // never a picture from in front of the clip
-                const nearest = step / rate > 8 ? '?nearest=1' : '';
-                tiles.push({ url: `/api/edit/${clip.file.id}/picture/${start}${nearest}`, x: x(start), width: tile - x(start) + x(frame) });
+                const { crop, turn } = clip.item;
+                const asked = [step / rate > 8 && 'nearest=1', crop && `crop=${[crop.x, crop.y, crop.width, crop.height]}`, turn && `turn=${turn}`].filter(Boolean).join('&');
+                tiles.push({ url: `/api/edit/${clip.file.id}/picture/${start}${asked && `?${asked}`}`, x: x(start), width: tile - x(start) + x(frame) });
             }
         }
         const missing = [];
@@ -470,10 +481,11 @@ const timeline = {
             head.classList.toggle('chosen', isChosen);
             for (const [key, button] of Object.entries(buttons)) {
                 const [on, off, icons] = this.LAYER_BUTTONS[key];
-                button.setAttribute('aria-pressed', layer[key]);
-                button.title = layer[key] ? off : on;
-                button.setAttribute('aria-label', `${layer[key] ? off : on} ${layer.name}`);
-                const path = icons[Number(layer[key])];
+                const isSilent = key === 'muted' && this.isSilent(layer);
+                button.setAttribute('aria-pressed', layer[key] || isSilent);
+                button.title = isSilent ? 'Muted, because the volume is 0. Raise it in Properties.' : layer[key] ? off : on;
+                button.setAttribute('aria-label', isSilent ? `${layer.name}: ${button.title}` : `${layer[key] ? off : on} ${layer.name}`);
+                const path = icons[Number(layer[key] || isSilent)];
                 if (button.dataset.path !== path) {
                     button.dataset.path = path;
                     button.querySelector('path').setAttribute('d', path);
@@ -501,6 +513,9 @@ const timeline = {
         $('tracks').style.setProperty('--others', `${others}px`);
     },
 
+    /** Not muted, but nothing is heard: the volume of all its clips is 0. */
+    isSilent: ({ main, muted, items }) => !main && !muted && items.every(({ volume }) => volume === 0),
+
     /** [to switch it on, to switch it off, [icon off, icon on]] */
     LAYER_BUTTONS: {
         hidden: ['Hide', 'Show', ['M2 12s4-6.5 10-6.5S22 12 22 12s-4 6.5-10 6.5S2 12 2 12zM12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6z', 'M4 5l16 14M9.5 6a10 10 0 0 1 2.5-.4C18 5.6 22 12 22 12a17 17 0 0 1-3 3.6M6 8a17 17 0 0 0-4 4s4 6.4 10 6.4a10 10 0 0 0 3.6-.7']],
@@ -523,7 +538,10 @@ const timeline = {
             node.dataset.path = '-';
             node.addEventListener('click', () => {
                 const now = editor.project?.layers.find(({ id }) => id === layer.id);
-                if (now) editor.setLayer(layer.id, { [key]: !now[key] });
+                if (now && key === 'muted' && this.isSilent(now)) {
+                    this.selectLayer(layer.id);
+                    showToast('The volume is 0. Raise it in Properties to hear this layer.');
+                } else if (now) editor.setLayer(layer.id, { [key]: !now[key] });
             });
             return node;
         };
@@ -623,11 +641,35 @@ const timeline = {
         document.addEventListener('keydown', escape, true);
     },
 
+    // ─── Snapping ───────────────────────────────────────────────────
+    /** Where something that is dragged can snap to, in seconds: the playhead, and both ends of all clips but these. */
+    snapTimes(without) {
+        const clips = [...this.list(), ...[...this.layerLists().values()].flat()].filter(({ id }) => !without.includes(id));
+        return [0, this.time, ...clips.flatMap(({ start, length }) => [start, start + length])];
+    },
+
+    /** How far to move so that one of the edges is on one of the times: { by, at }, or null. Alt turns it off. */
+    snap(edges, times) {
+        if (this.free) return null;
+        const all = edges.flatMap(edge => times.map(at => ({ by: at - edge, at })));
+        const best = all.reduce((nearest, one) => (Math.abs(one.by) < Math.abs(nearest.by) ? one : nearest));
+        return Math.abs(best.by) * this.scale <= SNAP_DISTANCE ? best : null;
+    },
+
+    /** A line where it snapped, if an edge of the clip really is there. */
+    showSnap(at, id) {
+        const clip = at === null ? null : this.clipOf(id);
+        const isThere = Boolean(clip) && [clip.start, clip.start + clip.length].some(edge => Math.abs(edge - at) < 0.75 / this.fps);
+        $('snapLine').hidden = !isThere;
+        if (isThere) $('snapLine').style.transform = `translateX(${at * this.scale}px)`;
+    },
+
     /** Move a clip of a layer in time. The clip itself follows the pointer. A click puts the playhead there. */
     dragLayerClip(e, id) {
         const { clientX: startX, clientY: startY } = e;
-        const from = this.timeAtFree(startX);
-        const { start, layer } = VideoForgeProject.placedLayers(editor.project).find(({ item }) => item.id === id);
+        const dragged = this.dragFrom(startX);
+        const { start, length, layer } = VideoForgeProject.placedLayers(editor.project).find(({ item }) => item.id === id);
+        const times = this.snapTimes([id]);
         let isMoving = false;
         this.startDrag(e, {
             edge: () => (isMoving ? MOVE_EDGE : 0),
@@ -642,7 +684,10 @@ const timeline = {
                     isMoving = true;
                     $('tlView').classList.add('moving');
                 }
-                editor.tryChange(project => VideoForgeProject.moveTo(project, id, start + Math.round((this.timeAtFree(clientX) - from) * this.fps)), { isPlace: true });
+                const wanted = editor.seconds(start) + dragged(clientX);
+                const snapped = this.snap([wanted, wanted + editor.seconds(length)], times);
+                editor.tryChange(project => VideoForgeProject.moveTo(project, id, Math.round((wanted + (snapped?.by ?? 0)) * this.fps)), { isPlace: true });
+                this.showSnap(snapped?.at ?? null, id);
             },
             end: (keep) => {
                 $('tlView').classList.remove('moving');
@@ -702,6 +747,7 @@ const timeline = {
     endDrag(keep = true) {
         const { drag } = this;
         this.drag = null;
+        $('snapLine').hidden = true;
         drag?.end(keep);
         this.plan();
     },
@@ -819,16 +865,32 @@ const timeline = {
 
     dragHandle(e, edge) {
         const id = editor.selected;
+        const clip = this.clipOf(id);
+        // What comes after a clip of the main video moves with its end
+        const later = clip.layer ? [id] : editor.clips.slice(editor.clips.findIndex(item => item.id === id)).map(item => item.id);
+        const times = this.snapTimes(later); // now, because the playhead is at the dragged end after this
         if (!editor.startTrim(id, edge)) return;
         const { item } = VideoForgeProject.find(editor.project, id);
-        const { rate } = this.clipOf(id);
+        const { rate } = clip;
         const first = edge === 'in' ? item.inFrame : item.outFrame;
-        const from = this.timeAtFree(e.clientX);
+        const dragged = this.dragFrom(e.clientX);
+        const start = edge === 'in' ? clip.start : clip.start + clip.length;
         this.startDrag(e, {
             trim: { id, edge, first },
-            move: clientX => editor.moveTrim(first + Math.round((this.timeAtFree(clientX) - from) * rate)),
+            move: (clientX) => {
+                const wanted = start + dragged(clientX);
+                const snapped = this.snap([wanted], times);
+                editor.moveTrim(first + Math.round((wanted + (snapped?.by ?? 0) - start) * rate));
+                this.showSnap(snapped?.at ?? null, id);
+            },
             end: keep => editor.endTrim(keep),
         });
+    },
+
+    /** How far a drag went, in seconds. The scale can change a little on the way, when a scroll bar appears. */
+    dragFrom(startX) {
+        const { scrollLeft } = $('tlView');
+        return clientX => (clientX - startX + $('tlView').scrollLeft - scrollLeft) / this.scale;
     },
 
     /** Like timeAt, but also outside of the timeline. */
@@ -911,6 +973,7 @@ $('tlView').addEventListener('pointermove', (e) => {
         return;
     }
     timeline.pointer = e.clientX;
+    timeline.free = e.altKey;
     timeline.drag.move(e.clientX, e.clientY);
 });
 $('tlView').addEventListener('pointerup', () => timeline.endDrag());
@@ -980,12 +1043,14 @@ for (const [id, action] of Object.entries({
 editor.onChange = () => {
     timeline.changed();
     properties.render();
+    cropper.render();
     projectChanged();
 };
 editor.onMove = () => {
     timeline.follow();
     timeline.renderPlayhead();
     properties.renderBox();
+    cropper.follow();
 };
 timeline.showTools();
 player.onTime = () => {

@@ -12,8 +12,9 @@ const properties = {
     },
 
     /** Height of a clip in percent of the frame, when it is w percent wide. */
-    heightOf(media, w) {
+    heightOf(whole, w, item = editor.chosen.item) {
         const frame = editor.frame();
+        const media = VideoForgeProject.seen(whole, item);
         return w * media.displayHeight / media.displayWidth * frame.width / frame.height;
     },
 
@@ -88,7 +89,7 @@ const properties = {
     renderBox() {
         const { placed } = this;
         const { view } = this;
-        const isSeen = placed && view && editor.ready && player.edited && placed.layer.type === 'video' && !placed.layer.hidden && editor.position >= placed.start && editor.position < placed.start + placed.length;
+        const isSeen = placed && view && !editor.cropping && editor.ready && player.edited && placed.layer.type === 'video' && !placed.layer.hidden && editor.position >= placed.start && editor.position < placed.start + placed.length;
         const box = $('layerBox');
         if (!isSeen && box.contains(document.activeElement)) $('playhead').focus();
         box.hidden = !isSeen;
@@ -120,13 +121,66 @@ const properties = {
         return { x: x * cos - y * sin, y: x * sin + y * cos };
     },
 
+    /** The nearest of three lines (both sides and the middle) for one of the places, or null: { by, at } in pixels. */
+    nearestLine(places, size, reach) {
+        const all = places.flatMap(place => [0, size / 2, size].map(at => ({ by: at - place, at })));
+        const best = all.reduce((nearest, one) => (Math.abs(one.by) < Math.abs(nearest.by) ? one : nearest));
+        return Math.abs(best.by) <= reach ? best : null;
+    },
+
+    /** Snap a dragged clip to the middle and the sides of the frame. Returns the looks, and shows the guide lines. */
+    snapped({ item, media }, corner, looks) {
+        const { picture, zoom } = this.view;
+        const reach = 7 / zoom;
+        const boxOf = (now) => { // as large as it is after it was turned
+            const { x, y, width, height, angle } = VideoForgeProject.placeLayer(picture, media, { ...item, ...now });
+            const [cos, sin] = [Math.abs(Math.cos(angle * Math.PI / 180)), Math.abs(Math.sin(angle * Math.PI / 180))];
+            const [wide, high] = [width * cos + height * sin, width * sin + height * cos];
+            return { left: x + width / 2 - wide / 2, top: y + height / 2 - high / 2, wide, high };
+        };
+        if (!corner) {
+            const { left, top, wide, high } = boxOf(looks);
+            const x = this.nearestLine([left, left + wide / 2, left + wide], picture.width, reach);
+            const y = this.nearestLine([top, top + high / 2, top + high], picture.height, reach);
+            this.showGuides(x?.at ?? null, y?.at ?? null);
+            return { x: looks.x + (x?.by ?? 0) / picture.width * 100, y: looks.y + (y?.by ?? 0) / picture.height * 100 };
+        }
+        if (item.angle) return looks; // its corners do not move along the sides of the frame
+        const { left, top, wide, high } = boxOf(looks);
+        const [sx, sy] = corner;
+        const x = this.nearestLine([sx > 0 ? left + wide : left], picture.width, reach);
+        const y = this.nearestLine([sy > 0 ? top + high : top], picture.height, reach);
+        const useX = x && (!y || Math.abs(x.by) <= Math.abs(y.by * wide / high));
+        if (!x && !y) this.showGuides(null, null);
+        if (!x && !y) return looks;
+        this.showGuides(useX ? x.at : null, useX ? null : y.at);
+        // The other corner stays, so the clip is as wide as it is from there to the line
+        const before = boxOf({});
+        const wider = Math.max(picture.width * 0.02, useX ? wide + sx * x.by : (high + sy * y.by) * wide / high);
+        const higher = wider * high / wide;
+        return {
+            w: wider / picture.width * 100,
+            x: (sx > 0 ? before.left : before.left + before.wide - wider) / picture.width * 100, y: (sy > 0 ? before.top : before.top + before.high - higher) / picture.height * 100,
+        };
+    },
+
+    /** x, y: in pixels of the picture, or null. */
+    showGuides(x, y) {
+        const { view } = this;
+        $('guideX').hidden = x === null || !view;
+        $('guideY').hidden = y === null || !view;
+        if (x !== null && view) $('guideX').style.transform = `translateX(${Math.max(0, Math.min($('preview').clientWidth - 1, view.left + x * view.zoom))}px)`;
+        if (y !== null && view) $('guideY').style.transform = `translateY(${Math.max(0, Math.min($('preview').clientHeight - 1, view.top + y * view.zoom))}px)`;
+    },
+
     /** Move (no corner) or resize the clip. dx, dy: in pixels of the picture. The opposite corner stays. */
     dragged({ item, media }, corner, dx, dy) {
         const { picture } = this.view;
         if (!corner) return { x: item.x + dx / picture.width * 100, y: item.y + dy / picture.height * 100 };
         const [sx, sy] = corner;
         const width = picture.width * item.w / 100;
-        const height = width * media.displayHeight / media.displayWidth;
+        const seen = VideoForgeProject.seen(media, item);
+        const height = width * seen.displayHeight / seen.displayWidth;
         const inside = this.turned(dx, dy, -item.angle);
         const wider = Math.max(picture.width * 0.02, Math.min(picture.width * 4, width + (sx * inside.x + sy * inside.y * width / height) / 2));
         const higher = wider * height / width;
@@ -144,17 +198,20 @@ const properties = {
         const target = $('preview');
         target.setPointerCapture(e.pointerId);
         let isMoving = false;
-        const move = ({ clientX, clientY }) => {
+        const move = ({ clientX, clientY, altKey }) => {
             const [dx, dy] = [clientX - e.clientX, clientY - e.clientY];
             if (!isMoving && Math.hypot(dx, dy) < 4) return;
             if (!isMoving && !editor.startChange()) return end(false);
             isMoving = true;
-            const looks = this.dragged(found, corner, dx / view.zoom, dy / view.zoom);
+            let looks = this.dragged(found, corner, dx / view.zoom, dy / view.zoom);
+            if (altKey) this.showGuides(null, null);
+            else looks = this.snapped(found, corner, looks);
             editor.tryChange(project => VideoForgeProject.setLook(project, found.item.id, looks));
         };
         const end = (keep) => {
             for (const [name, action] of actions) target.removeEventListener(name, action);
             document.removeEventListener('keydown', escape, true);
+            this.showGuides(null, null);
             if (isMoving) editor.endChange(keep);
         };
         const escape = (key) => { if (key.key === 'Escape') { key.stopPropagation(); end(false); } };
@@ -263,7 +320,7 @@ for (const id of ['propAlign', 'propPlaces']) $(id).addEventListener('click', (e
 
 // ─── In the picture ─────────────────────────────────────────────────
 $('preview').addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 || $('preview').classList.contains('hand') || e.target.closest('button:not(.box-corner), a, input') || !properties.view) return;
+    if (e.button !== 0 || editor.cropping || $('preview').classList.contains('hand') || e.target.closest('button:not(.box-corner), a, input') || !properties.view) return;
     const corner = e.target.closest('.box-corner');
     if (corner) return properties.startDrag(e, corner.dataset.corner.split(' ').map(Number));
     // The selected clip comes first, also when another one covers it

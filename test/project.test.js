@@ -190,7 +190,7 @@ test('what this version cannot render is refused, never left out', () => {
     assert.equal(P.exportProblem(withLayer({ hidden: true }), null), null); // only the sound is exported
     assert.equal(P.exportProblem(withLayer({ muted: true })), null);
     assert.match(P.exportProblem(withLayer({ muted: true }), null), /muted/);
-    assert.match(P.exportProblem(withLayer({ items: [{ ...layer.items[0], crop: {} }] })), /crop/);
+    assert.match(P.exportProblem(withLayer({ items: [{ ...layer.items[0], glow: {} }] })), /glow/);
     assert.match(P.exportProblem({ ...project, layers: [{ ...layer, id: 't', type: 'text', main: false, name: 'Title', items: [{ id: 'x' }] }, layer] }), /Title/);
     assert.match(P.exportProblem({ ...project, output: { ...project.output, width: 100 } }), /size/);
     assert.equal(P.exportProblem(joined({ fps: '30/1' })), null);
@@ -202,7 +202,7 @@ test('a project from outside is checked, and its times are calculated again', ()
     const good = P.create(media());
     const change = (edit) => { const copy = structuredClone(good); edit(copy); return P.validate(copy); };
     for (const bad of [null, 5, 'x', [], {}]) assert.ok(P.validate(bad));
-    assert.match(change((p) => { p.version = 5; }), /newer/);
+    assert.match(change((p) => { p.version = P.VERSION + 1; }), /newer/);
     const wrong = [
         p => { delete p.version; }, p => { p.nextId = -1; }, p => { p.output = null; }, p => { p.output.fps = '25;rm'; }, p => { p.output.fps = '25/0'; },
         p => { p.media = []; }, p => { p.media[0].frames = 1.5; }, p => { p.media[0].numbering = ''; }, p => { p.media.push(p.media[0]); },
@@ -439,12 +439,68 @@ test('a clip on top has the same place in every size, and old projects still ope
     for (const key of ['x', 'y', 'width', 'height', 'radius']) assert.ok(Math.abs(large[key] / 4 - small[key]) <= 0.51, key);
     assert.deepEqual([large.angle, large.opacity, large.radius], [20, 0.4, large.height / 4]);
     const now = P.create(media());
-    for (const version of [1, 2, 3]) {
+    for (const version of [1, 2, 3, 4]) {
         const old = structuredClone(now);
         old.version = version;
         if (version < 3) { delete old.output.ratio; delete old.output.picture; }
         const opened = P.upgrade(old);
         assertValid(opened);
         assert.deepEqual([P.normalize(opened).layers, P.isLayered(opened)], [now.layers, false]);
+    }
+});
+
+test('a crop is kept inside the picture, and decides the size of the export only for the first clip', () => {
+    const source = media({ width: 352, height: 288, displayWidth: 384, displayHeight: 288 });
+    const project = P.create(source);
+    const crop = { x: 15, y: 9, width: 300, height: 250 };
+    const { project: cropped, problem } = P.setCrop(project, 'i3', { crop, turn: 0 });
+    assert.equal(problem, null);
+    assertValid(cropped);
+    const [item] = items(cropped);
+    assert.ok(Object.values(item.crop).every(value => value % 2 === 0));
+    assert.deepEqual(P.fitCrop(source, { x: -5, y: 280, width: 900, height: 3 }), { x: 0, y: 256, width: 352, height: 32 });
+    assert.equal(P.fitCrop(source, { x: 0, y: 0, width: 352, height: 288 }), null);
+    const { displayWidth, displayHeight } = P.seen(source, item);
+    assert.deepEqual([P.frameSize(cropped), P.isFramed(cropped), P.isUntouched(cropped), P.isUnedited(cropped)], [{ width: displayWidth, height: displayHeight }, true, false, true]);
+    // Turned: width and height change places, and the crop still belongs to the picture as it is in the file
+    const turned = P.setCrop(cropped, 'i3', { crop: item.crop, turn: 90 }).project;
+    assert.deepEqual(P.frameSize(turned), { width: displayHeight, height: displayWidth });
+    for (const turn of [0, 90, 180, 270]) {
+        const size = turn % 180 ? { width: 288, height: 352 } : { width: 352, height: 288 };
+        assert.deepEqual(P.turnRect(P.turnRect(item.crop, source, turn), size, (360 - turn) % 360), item.crop);
+    }
+    // A split keeps it, and only the first clip decides the size
+    const two = P.split(cropped, 'i3', 20).project;
+    assert.deepEqual([P.keptParts(two).length, items(two)[1].crop], [1, item.crop]);
+    const second = P.setCrop(two, items(two)[1].id, { crop: null, turn: 0 }).project;
+    assert.deepEqual([P.keptParts(second).length, P.frameSize(second)], [2, P.frameSize(cropped)]);
+    // Nothing at all brings the project back that was there before
+    assert.deepEqual(P.setCrop(cropped, 'i3', { crop: null, turn: 0 }).project, project);
+    assert.equal(P.setCrop(project, 'i3', { crop: null, turn: 0 }).project, project);
+    const locked = P.setLayer(project, 'l2', { locked: true }).project;
+    assert.match(P.setCrop(locked, 'i3', { crop, turn: 0 }).problem, /is locked/);
+    for (const bad of [{ crop: { x: 0, y: 0, width: 400, height: 50 } }, { crop: {} }, { turn: 45 }, { crop: null }, { crop: { ...crop, more: 1 } }]) {
+        const broken = structuredClone(project);
+        Object.assign(items(broken)[0], bad);
+        assert.match(P.validate(broken), /crop/, JSON.stringify(bad));
+    }
+});
+
+test('what is left of a cropped layer stays where it was', () => {
+    let { history, id } = P.addMedia(P.createHistory(P.create(media({ width: 640, height: 480 }))), { ...media({ name: 'top' }), width: 640, height: 360, displayWidth: 640, displayHeight: 360 });
+    let project = P.addLayer(history.present, id, 0).project;
+    const [{ item: { id: top } }] = P.placedLayers(project);
+    const frame = { width: 6400, height: 4800 }; // so rounding cannot hide anything
+    for (const angle of [0, 30]) {
+        project = P.setLook(project, top, { x: 20, y: 30, w: 50, angle }).project;
+        const middle = (one) => { const { x, y, width, height } = P.placeLayer(frame, one.media, one.item); return [x + width / 2, y + height / 2, width, height]; };
+        const before = middle(P.placedLayers(project)[0]);
+        // The right half: its middle is a quarter of the width to the right, along the angle
+        const [cx, cy, width, height] = middle(P.placedLayers(P.setCrop(project, top, { crop: { x: 320, y: 0, width: 320, height: 360 }, turn: 0 }, frame).project)[0]);
+        const turn = angle * Math.PI / 180;
+        const wanted = [before[0] + before[2] / 4 * Math.cos(turn), before[1] + before[2] / 4 * Math.sin(turn), before[2] / 2, before[3]];
+        for (const [i, value] of [cx, cy, width, height].entries()) assert.ok(Math.abs(value - wanted[i]) < 2, `${angle}: ${value} ${wanted[i]}`);
+        const turned = middle(P.placedLayers(P.setCrop(project, top, { crop: null, turn: 90 }, frame).project)[0]);
+        for (const [i, value] of turned.entries()) assert.ok(Math.abs(value - [before[0], before[1], before[3], before[2]][i]) < 2);
     }
 });

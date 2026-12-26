@@ -14,8 +14,10 @@ const path = require('path');
 const project = require('./public/project');
 const control = require('./job-control');
 const { freeSpace, gigabytes } = require('./storage');
-const { run, stop, lastError, outputSize } = require('./ai-upscaler');
+const { run, stop, lastError } = require('./ai-upscaler');
+const { viewFilters } = require('./crop');
 const { pictureInput } = require('./cut-export');
+const { seenSize } = require('./cut-join');
 
 const limits = { live: 8, reserveBytes: 2e9 }; // clips that are read at the same time. Changed by the tests
 const OPEN_BEFORE = 50; // frames before its first picture, so a program has time to start
@@ -170,10 +172,10 @@ function piecesOf({ project: edit, files }, frame, mainBoxes, isMainHidden) {
         const media = clip.media;
         const box = project.placeLayer(shown, media, clip.item);
         const part = { start: clip.start, end, in: clip.frameOf(clip.start), out: clip.frameOf(end - 1) + 1, frameOf: clip.frameOf };
-        const key = JSON.stringify([media.id, box]);
+        const key = JSON.stringify([media.id, box, project.viewOf(clip.item)]);
         const last = pieces.at(-1);
         if (last && layer === clip.layer && last.key === key && part.in >= last.parts.at(-1).out) last.parts.push(part);
-        else pieces.push({ key, box, order, isBehind, parts: [part], ...files.get(media.id) });
+        else pieces.push({ key, box, view: project.viewOf(clip.item), order, isBehind, parts: [part], ...files.get(media.id) });
         layer = clip.layer;
     }
     return pieces.map(piece => ({ ...piece, start: piece.parts[0].start, end: piece.parts.at(-1).end, frames: piece.parts.reduce((sum, part) => sum + part.out - part.in, 0) }))
@@ -211,8 +213,8 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
     let ready = null;
 
     for (const [i, piece] of pieces.entries()) {
-        const own = outputSize(piece.map.source, 1, 'source').picture;
-        piece.isSmall = Boolean(enlarge) && (own.width < piece.box.width || own.height < piece.box.height);
+        const own = seenSize(piece.map.source, piece.view);
+        piece.isSmall = Boolean(enlarge) && (own.displayWidth < piece.box.width || own.displayHeight < piece.box.height);
         piece.shape = shapeOf(frame, piece.box, piece.isSmall ? 'bt709' : piece.map.source.matrix, piece.isSmall ? enlarge.extra : []);
         piece.bytes = piece.shape.width * piece.shape.height * 3 / 2;
         piece.dir = path.join(dir, `layer${i}`);
@@ -223,7 +225,7 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
     function startReader(piece, output) {
         const { file, map, parts, shape } = piece;
         const { inputs, outputs, graph } = pictureInput(file, map, parts.map(({ in: from, out }) => ({ in: from, out })), {
-            filters: { perClip, after: [...after, ...shape.filters] }, every: REPORT_EVERY, alone: true, dir: piece.dir,
+            filters: { perClip, after: [...after, ...viewFilters(piece.view), ...shape.filters] }, every: REPORT_EVERY, alone: true, dir: piece.dir,
         });
         const reader = run(job, ffmpegPath, ['-hide_banner', '-nostats', '-v', 'level+info', '-nostdin', '-y', ...inputs, ...outputs, ...graph,
             '-map', '[v]', '-fps_mode', 'passthrough', '-c:v', 'rawvideo', '-f', 'rawvideo', output], { stdio: ['ignore', 'pipe', 'pipe'] });

@@ -103,7 +103,7 @@ test('saving never replaces a video, another file or a newer project, and a chan
     const other = path.join(dir, 'other.vforge');
     const newer = path.join(dir, 'newer.vforge');
     fs.writeFileSync(other, 'my text');
-    fs.writeFileSync(newer, JSON.stringify({ ...saved(), version: 5 }));
+    fs.writeFileSync(newer, JSON.stringify({ ...saved(), version: 6 }));
     for (const [file, text] of [[other, /not a VideoForge project/], [newer, /newer VideoForge/]]) {
         const old = fs.readFileSync(file);
         app.answers.save = file;
@@ -169,7 +169,7 @@ test('damaged, cut off and hand-edited files are refused with a plain message', 
     assert.ok((await app.read(file)).ticket);
     for (const part of [0, 0.3, 0.99]) await refuse(good.slice(0, good.length * part), /damaged/);
     for (const text of ['null', '[]', '{}', '7']) await refuse(text, /not a VideoForge project/);
-    await refuse(JSON.stringify(saved({ version: 5, future: true })), /newer VideoForge/);
+    await refuse(JSON.stringify(saved({ version: 6, future: true })), /newer VideoForge/);
     for (const version of [0, '1', null]) await refuse(JSON.stringify(saved({ version })), /version/);
 
     const edit = async (change, message) => {

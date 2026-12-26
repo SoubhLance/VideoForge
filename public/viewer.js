@@ -14,6 +14,7 @@ const viewer = {
 
     /** Width and height of the picture that is shown, or null. */
     get picture() {
+        if (editor.cropping) return null; // it has its own view
         const [width, height] = !$('cutView').hidden ? [$('cutView').width, $('cutView').height] : !video.hidden ? [video.videoWidth, video.videoHeight] : [0, 0];
         return width && height ? { width, height } : null;
     },
@@ -94,7 +95,7 @@ const viewer = {
         const { project } = editor;
         const hasPicture = editor.state !== 'none' && editor.current?.info?.video !== null;
         $('viewerBar').hidden = !hasPicture || editor.empty;
-        const canChoose = editor.ready && !editor.empty;
+        const canChoose = editor.ready && !editor.empty && !editor.cropping;
         const { ratio, picture } = (project || editor.saved)?.output || { ratio: 'original', picture: 'fit' };
         const base = canChoose ? VideoForgeProject.baseSize(project) : null;
         $('ratio').options[0].textContent = base ? `Original ${this.shapeName(base)}` : 'Original';
@@ -104,10 +105,10 @@ const viewer = {
         const all = canChoose && size ? VideoForgeProject.PICTURES.map(kind => editor.placesOf({ ...project, output: { ...project.output, picture: kind } })) : [];
         const changes = all.some(places => places !== all[0]);
         $('picture').disabled = !canChoose || (!changes && picture === 'fit');
-        const wait = canChoose ? '' : 'Wait until the video is checked';
+        const wait = canChoose ? '' : editor.cropping ? 'Finish the crop first' : 'Wait until the video is checked';
         $('ratio').title = wait || 'The shape of the exported video';
         $('picture').title = wait || (changes ? 'How the picture gets into another shape' : 'The picture already fills the frame');
-        $('ratioSize').hidden = !size || !canChoose || ratio === 'original';
+        $('ratioSize').hidden = !size || !canChoose || (ratio === 'original' && !VideoForgeProject.isCropped(project));
         $('ratioSize').textContent = size ? `${size.width} × ${size.height}` : '';
         this.render();
     },

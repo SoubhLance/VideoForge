@@ -6,7 +6,7 @@
  */
 const work = (() => {
     const desktop = window.videoforge;
-    const { isUntouched, isUnedited, exportProblem, usedMedia } = VideoForgeProject;
+    const { isUntouched, exportProblem, usedMedia } = VideoForgeProject;
     let name = null;      // of the project file, or null
     let saved = null;     // what is in the file, as text
     let recovered = false; // or a video was located: not in any file yet
@@ -56,6 +56,7 @@ const work = (() => {
     async function settle() {
         if (editor.trimming) editor.endTrim();
         editor.endChange();
+        editor.cropping?.done();
         changed();
         await desktop?.autosaveNow();
     }
@@ -122,6 +123,7 @@ const work = (() => {
     function askToQuit(count) {
         if (editor.trimming) editor.endTrim();
         editor.endChange();
+        editor.cropping?.done();
         const unsaved = isUnsaved();
         if (!unsaved && !count) return null;
         const exports = count === 1 ? 'An export is still running. If you quit now, it is cancelled and its unfinished file is deleted.'
@@ -257,7 +259,7 @@ const work = (() => {
     /** Why nothing can be exported, or an empty text. */
     function problem() {
         if (editor.state === 'missing') return `${editor.deciding.name} is missing. Locate it first.`;
-        if (editor.saved && !isUnedited(editor.saved)) return 'Your cuts are not ready yet, because the video has to be checked first.';
+        if (editor.saved && !isUntouched(editor.saved)) return 'Your cuts are not ready yet, because the video has to be checked first.';
         if (editor.empty && editor.layered) return 'There is no main video any more. Add one from Media, then export.';
         if (!editor.project || editor.empty) return '';
         if (editor.joined && !editor.ready) return editor.error ? `${editor.deciding.name} cannot be cut: ${editor.error}` : `${editor.deciding.name} has to be checked first.`;

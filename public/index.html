@@ -103,6 +103,34 @@
                     <button type="button" class="box-corner" data-corner="-1 1" aria-label="Resize from the bottom left"></button>
                     <button type="button" class="box-corner" data-corner="1 1" aria-label="Resize from the bottom right"></button>
                 </div>
+                <div class="guide-line across" id="guideX" hidden></div>
+                <div class="guide-line" id="guideY" hidden></div>
+                <div class="crop-stage" id="cropStage" role="group" aria-label="Crop" hidden>
+                    <div class="crop-area" id="cropArea">
+                        <canvas id="cropPicture" role="img" aria-label="The whole picture of the clip"></canvas>
+                        <div class="crop-dark"><div id="cropShade"></div></div>
+                        <div class="crop-frame" id="cropFrame" role="group" tabindex="0">
+                            <button type="button" class="crop-handle" data-side="-1 -1" aria-label="Top left corner"></button>
+                            <button type="button" class="crop-handle" data-side="0 -1" aria-label="Top edge"></button>
+                            <button type="button" class="crop-handle" data-side="1 -1" aria-label="Top right corner"></button>
+                            <button type="button" class="crop-handle" data-side="1 0" aria-label="Right edge"></button>
+                            <button type="button" class="crop-handle" data-side="1 1" aria-label="Bottom right corner"></button>
+                            <button type="button" class="crop-handle" data-side="0 1" aria-label="Bottom edge"></button>
+                            <button type="button" class="crop-handle" data-side="-1 1" aria-label="Bottom left corner"></button>
+                            <button type="button" class="crop-handle" data-side="-1 0" aria-label="Left edge"></button>
+                        </div>
+                    </div>
+                    <div class="crop-bar" id="cropBar">
+                        <div class="crop-buttons">
+                            <button type="button" class="tool" id="cropBorders">Remove black borders</button>
+                            <button type="button" class="tool" id="cropRotate" title="Turn to the right by 90 degrees">Rotate</button>
+                            <button type="button" class="tool" id="cropReset">Reset</button>
+                            <button type="button" class="tool" id="cropDone" title="Use this crop. Escape leaves everything as it was.">Done</button>
+                        </div>
+                        <div class="small" id="cropText" role="status" hidden></div>
+                        <div class="small num" id="cropSize"></div>
+                    </div>
+                </div>
                 <div class="preview-message" id="previewMessage" role="status" hidden></div>
 
                 <div class="compare" id="compareView" hidden>
@@ -140,6 +168,7 @@
                         <span class="tools-line" aria-hidden="true"></span>
                         <button type="button" class="tool" id="splitBtn" title="Split at the playhead (S)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M8 7H4v10h4M16 7h4v10h-4"></path></svg>Split</button>
                         <button type="button" class="tool" id="deleteBtn" title="Delete the clip (Delete)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"></path></svg>Delete</button>
+                        <button type="button" class="tool" id="cropBtn" aria-pressed="false" title="Crop or turn the clip (C)"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2v15h15M2 7h15v15"></path></svg>Crop</button>
                     </div>
                     <div class="tools" id="layerTools" hidden>
                         <span class="tools-line" aria-hidden="true"></span>
@@ -174,6 +203,7 @@
                             <canvas class="wave" id="wave" aria-hidden="true" hidden></canvas>
                             <div class="outside" id="outside" title="After the end of the main video. This is not exported." hidden></div>
                             <div class="drop-line" id="dropLine" aria-hidden="true" hidden></div>
+                            <div class="snap-line" id="snapLine" aria-hidden="true" hidden></div>
                             <div class="landing" id="landing" aria-hidden="true" hidden></div>
                             <div class="trim" id="trimIn" role="slider" tabindex="0" aria-label="Start of the clip" aria-valuemin="0" hidden></div>
                             <div class="trim" id="trimOut" role="slider" tabindex="0" aria-label="End of the clip" aria-valuemin="0" hidden></div>
@@ -377,6 +407,7 @@
     <script src="media.js"></script>
     <script src="viewer.js"></script>
     <script src="properties.js"></script>
+    <script src="cropper.js"></script>
     <script src="panels.js"></script>
     <script src="app.js"></script>
 </body>

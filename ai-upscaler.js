@@ -13,7 +13,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const ffmpeg = require('fluent-ffmpeg');
-const { place } = require('./public/project');
+const { place, seen, isCut, roomyCrop } = require('./public/project');
+const { roomFilters, trimFilters } = require('./crop');
 const control = require('./job-control');
 const paths = require('./paths');
 const { EXE_NAME, findModelDir } = require('./ai-tools');
@@ -417,7 +418,7 @@ const soundFilter = ({ steadyClock }) => (steadyClock
     ? `a${skipWrongTimes('select', 0)},aresample=async=1:first_pts=0:min_hard_comp=0.03`
     : 'aresample=async=1:first_pts=0');
 
-function startReader(job, ffmpegPath, source, { deinterlace, denoise }, damage, { seek = 0, frames = 0 } = {}) {
+function startReader(job, ffmpegPath, source, { deinterlace, denoise, view }, damage, { seek = 0, frames = 0 } = {}) {
     const start = source.steadyClock ? seek.toFixed(3) : 0; // time of the first frame
     const filters = [
         source.steadyClock && skipWrongTimes('select', start),
@@ -426,6 +427,7 @@ function startReader(job, ffmpegPath, source, { deinterlace, denoise }, damage, 
         denoise && 'hqdn3d=2:1.5:3:3',
         // Fills gaps by repeating a frame, so the picture never runs ahead of the sound
         `fps=${source.fps}:start_time=${start}`,
+        ...roomFilters(source, view),
         `scale=in_color_matrix=${source.matrix}:flags=lanczos+accurate_rnd+full_chroma_int`,
         'format=rgb24',
     ].filter(Boolean);
@@ -584,14 +586,14 @@ function barFilters({ size, x, y, width, height }, enable = '') {
 }
 
 async function mixChunk(job, ffmpegPath, look, chunk, size, session) {
-    const { fit, plain } = chunk.segment || {}; // of a join: every clip has its own place in the result
-    if (!chunk.plainDir && !fit) return;
+    const { fit, plain, view, source } = chunk.segment || {}; // of a join: every clip has its own place in the result
+    if (!chunk.plainDir && !fit && !view) return;
     const { width, height } = fit || size;
     const inputs = plain ? ['in'] : chunk.plainDir ? ['out', 'plain'] : ['out'];
     const mixedDir = path.join(chunk.dir, 'mixed');
     fs.mkdirSync(mixedDir, { recursive: true });
     const first = `${Number.parseInt(chunk.names[0], 10)}`;
-    const resize = `scale=${width}:${height}:flags=lanczos+accurate_rnd,format=gbrp`;
+    const resize = [...trimFilters(source, view), `scale=${width}:${height}:flags=lanczos+accurate_rnd`, 'format=gbrp'].join(',');
     // Paths inside the folder of the chunk: a % in the full path would be read as a part of the pattern
     const mixer = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostdin', ...inputs.flatMap(dir => ['-start_number', first, '-i', `${dir}/%08d.png`]),
         '-filter_complex', [
@@ -848,9 +850,10 @@ function createEnlarger(job, options, { gpu = createLock(), session = { closed: 
         const state = { level: 0 };
         let named = 0;
         for (let index = 0; ; index++) {
-            const chunk = await readChunk(frames, path.join(piece.dir, `chunk${index}`), named + 1, chunkFrames(piece.map.source, model.modelScale(scale)));
+            const chunk = await readChunk(frames, path.join(piece.dir, `chunk${index}`), named + 1, chunkFrames(roomyCrop(piece.map.source, piece.view.crop), model.modelScale(scale)));
             control.throwIfCancelled(job);
             if (!chunk) break;
+            if (isCut(piece.view)) chunk.segment = { source: piece.map.source, view: piece.view };
             named += chunk.names.length;
             keepPlain(chunk, look);
             await gpu(() => upscaleChunk(job, ai, model, scale, chunk, state));
@@ -926,7 +929,7 @@ async function processVideoWithAI(job, options) {
         session.processes.push(writer);
         writer.progress.on('data', () => watch.progress('written', writer.written));
 
-        const perChunk = (segment) => chunkFrames(segment?.source || source, segment?.plain ? 1 : model.modelScale(options.scale));
+        const perChunk = (segment) => chunkFrames(segment ? roomyCrop(segment.source, segment.view?.crop) : source, segment?.plain ? 1 : model.modelScale(options.scale));
         let named = 0; // frames that already have a name
         const frames = watched(cut ? readKeptFrames(job, cut, session, watch) : readFrames(job, options, source, damage, session), watch);
         const read = (index) => {
@@ -1042,7 +1045,7 @@ async function toJpeg(job, ffmpegPath, input, output, { width, height }, grain =
 /**
  * The frame at options.at, before and after, made like an export makes it.
  * task is cancelled like a job. options: { ai, ffmpegPath, model, look, scale, resolution, deinterlace, denoise, at,
- * frame: { width, height } of a result with its own shape, picture: see place() in project.js }
+ * frame: { width, height } of a result with its own shape, picture: see place() in project.js, view: crop and turn of the clip }
  * Returns JPEGs: { before, after, from: { width, height }, to: { width, height } }
  */
 async function upscaleFrame(task, target, options, onProgress = () => {}) {
@@ -1064,11 +1067,13 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
 
     try {
         const source = await probeSource(job.inputPath);
-        const from = outputSize(source, 1, 'source').picture;
-        const { frame, picture } = options;
+        const { frame, picture, view = {} } = options;
+        const whole = outputSize(source, 1, 'source').picture;
+        const shown = seen({ width: source.width, height: source.height, displayWidth: whole.width, displayHeight: whole.height }, view);
+        const from = { width: shown.displayWidth, height: shown.displayHeight };
         const to = frame || outputSize(source, options.scale, options.resolution).picture;
-        const placeIn = (size) => ({ source, fit: place(size, { displayWidth: from.width, displayHeight: from.height }, picture) });
-        const original = await readFrame(source, {}, 'original');
+        const placeIn = (size) => ({ source, view, fit: place(size, { displayWidth: from.width, displayHeight: from.height }, picture) });
+        const original = await readFrame(source, { view }, 'original');
         let small = from;
         if (frame) { // the same part of the picture, at the size it has in the file
             const factor = from.width / placeIn(frame).fit.width;
@@ -1091,7 +1096,7 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
         });
         await mixChunk(job, options.ffmpegPath, look, chunk, to, { processes: [] });
         const after = await toJpeg(job, options.ffmpegPath, fileOf(chunk, 'outDir'), path.join(dir, 'after.jpg'), to, look.grain, frame ? barFilters(placeIn(frame).fit) : []);
-        return { before, after, from: { width: source.width, height: source.height }, to };
+        return { before, after, from: view.turn % 180 ? { width: (view.crop || source).height, height: (view.crop || source).width } : { width: (view.crop || source).width, height: (view.crop || source).height }, to };
     } finally {
         removeFolder(dir);
     }

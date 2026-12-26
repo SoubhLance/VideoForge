@@ -367,7 +367,7 @@ $('compareBtn').addEventListener('click', () => {
     }
     stopEstimates(); // they would keep the GPU busy
     const { width, height } = editor.joined || editor.framed ? finalSize() : {};
-    compare.start({ ...aiRequest(), ...(width ? { joinSize: `${width}x${height}`, picture: editor.project.output.picture } : {}) }, upscaleName()).finally(planEstimates);
+    compare.start({ ...aiRequest(), ...(width ? { joinSize: `${width}x${height}`, picture: editor.project.output.picture, ...editor.shown().item } : {}) }, upscaleName()).finally(planEstimates);
 });
 
 // ─── Time estimates ─────────────────────────────────────────────────
@@ -427,13 +427,17 @@ function secondsFor(model, scale = options.scale) {
     const size = VideoForgeProject.frameSize(editor.project, { ...exportTarget(), scale: parseInt(scale, 10) });
     const pixels = ({ width, height }) => width * height;
     const first = media.find(({ id }) => id === file.mediaId);
-    const layers = VideoForgeProject.smallLayers(editor.project, size).reduce((sum, { media: source, frames }) => sum + frames * pixels(source) / pixels(first), 0);
-    if (!editor.joined) return measured.seconds * (editor.frames + layers) / measured.frames;
+    const layers = VideoForgeProject.smallLayers(editor.project, size).reduce((sum, { media: source, frames, share }) => sum + frames * share * pixels(source) / pixels(first), 0);
+    if (!editor.joined) {
+        const main = VideoForgeProject.keptParts(editor.project).reduce((sum, part) => sum + (part.out - part.in) * VideoForgeProject.shareOf(first, part), 0);
+        return measured.seconds * (main + layers) / measured.frames;
+    }
     const work = VideoForgeProject.keptParts(editor.project).reduce((sum, part) => {
         const source = media.find(({ id }) => id === part.mediaId);
-        const fit = VideoForgeProject.place(size, source, output.picture);
-        const isLarge = source.displayWidth >= fit.width && source.displayHeight >= fit.height;
-        return sum + (isLarge ? 0 : (part.out - part.in) * pixels(source));
+        const seen = VideoForgeProject.seen(source, part);
+        const fit = VideoForgeProject.place(size, seen, output.picture);
+        const isLarge = seen.displayWidth >= fit.width && seen.displayHeight >= fit.height;
+        return sum + (isLarge ? 0 : (part.out - part.in) * pixels(source) * VideoForgeProject.shareOf(source, part));
     }, 0);
     return measured.seconds / measured.frames * (work / pixels(first) + layers);
 }
@@ -442,9 +446,9 @@ function secondsFor(model, scale = options.scale) {
 const exportTarget = () => (isAudio() ? null : { resolution: options.format === 'gif' ? 'source' : options.resolution, scale: usesAI() ? parseInt(options.scale, 10) : 1 });
 
 /** Width and height of the exported picture, or null. */
-function finalSize() {
-    if (!editor.project || editor.empty || isAudio()) return null;
-    const size = VideoForgeProject.frameSize(editor.project, exportTarget());
+function finalSize(project = editor.project) {
+    if (!project || editor.empty || isAudio()) return null;
+    const size = VideoForgeProject.frameSize(project, exportTarget());
     return options.format === 'gif' ? { width: 480, height: 2 * Math.round(240 * size.height / size.width) } : size;
 }
 
@@ -452,7 +456,7 @@ function finalSize() {
 function hasMoreRoom() {
     if (!usesAI() || !file || options.scale !== '2x' || options.resolution === 'source') return false;
     if (editor.framed) {
-        const [source] = editor.used.map(({ mediaId }) => editor.project.media.find(({ id }) => id === mediaId));
+        const [source] = VideoForgeProject.shapes(editor.project);
         return VideoForgeProject.place(finalSize(), source, editor.project.output.picture).width > source.displayWidth * 2;
     }
     const size = editor.joined ? editor.project.output : file.info.video?.square;
@@ -526,7 +530,7 @@ function showJoin() {
     const { fps, width, height, picture } = editor.project.output;
     const size = finalSize();
     const whole = size && VideoForgeProject.frameSize(editor.project, exportTarget());
-    const isReshaped = Boolean(size) && VideoForgeProject.usedMedia(editor.project).some((source) => {
+    const isReshaped = Boolean(size) && VideoForgeProject.shapes(editor.project).some((source) => {
         const at = VideoForgeProject.place(whole, source);
         return at.width < whole.width || at.height < whole.height;
     });
@@ -604,6 +608,7 @@ async function startExport() {
     if (work.problem()) return showError(work.problem());
     if (editor.trimming) editor.endTrim();
     editor.endChange();
+    editor.cropping?.done();
     if (!await acceptPastEnd() || starting) return;
     starting = true;
     $('exportBtn').disabled = $('smallExport').disabled = true;
@@ -611,7 +616,7 @@ async function startExport() {
     const encoder = usesCpu() ? 'CPU' : 'GPU';
     const job = {
         body, fileId: file.id, sourceSize: editor.joined || editor.layered ? editor.allUsed.reduce((sum, { size }) => sum + size, 0) : file.size,
-        what: [usesAI() ? upscaleName() : 'Convert only', FORMAT_NAMES[options.format], hasVideoOptions() && encoder, editor.target && editor.project?.output.ratio !== 'original' && editor.project?.output.ratio, editor.edited && `${editor.joined ? `joined from ${editor.used.length} files,` : 'cut to'} ${formatClock(editor.seconds(editor.frames))}`].filter(Boolean).join(', '),
+        what: [usesAI() ? upscaleName() : 'Convert only', FORMAT_NAMES[options.format], hasVideoOptions() && encoder, editor.target && editor.project?.output.ratio !== 'original' && editor.project?.output.ratio, editor.target && editor.project && VideoForgeProject.isCropped(editor.project) && 'cropped', editor.edited && `${editor.joined ? `joined from ${editor.used.length} files,` : 'cut to'} ${formatClock(editor.seconds(editor.frames))}`].filter(Boolean).join(', '),
     };
     try {
         if (usesAI() && !await confirmTime(job)) return;
@@ -1107,6 +1112,7 @@ function openGuide() {
         'How do I join videos?': 'Import another video. It waits in Media, which you can turn on and off under View. Press + to add it to the end of the timeline, or drag it to a place. The first clip sets the size and the frame rate. Clips with another shape get black bars, and clips without sound are silent.',
         'How do I put a video or music on top?': 'Move the playhead to the place and press Add layer. Each layer has a row of its own, and the first row is in front. Drag a clip to another time, drag its ends to trim it, and drag the name of a layer up or down to change what is in front. The eye hides, the speaker mutes and the lock protects a layer. Properties has the place, size, opacity and volume. A video on top starts muted. What goes on after the end of the main video is not exported.',
         'How do I make a tall or square video?': 'Choose a Ratio above the picture, such as 9:16. Picture decides if the video gets black bars, loses its edges or is stretched. The size of the export is shown next to it. The zoom buttons on the right only change your view.',
+        'How do I crop or turn a video?': 'Click a clip and press Crop. Drag the edges, or press Remove black borders to find them. Rotate turns the picture by 90 degrees. Done keeps the crop, and Escape leaves everything as it was. The first clip decides the size of the export while Ratio is Original.',
         'How do I move the panels?': 'Drag the name of a panel to a side, or onto another panel to make tabs. Drag the edges to resize. The three dots do the same with the keyboard. View has ready layouts, keeps your own one, and Reset layout brings everything back.',
         'Why do DAT and VOB files not open in my editor?': 'Newer editors dropped these old MPEG formats. Export to MP4 and the file opens normally. The preset "Premiere and After Effects" is made for this.',
         'How does AI upscale work?': 'Real-ESRGAN enlarges every frame on your graphics card and adds detail. Press "Preview upscale" to compare one frame before you start a long export.',
@@ -1121,7 +1127,7 @@ function openGuide() {
 const openShortcuts = () => openDialog('Keyboard shortcuts', factList({
     'Ctrl + O': 'Import, also several files', 'Ctrl + E': 'Export',
     ...(window.videoforge ? { 'Ctrl + N': 'New project', 'Ctrl + Shift + O': 'Open project', 'Ctrl + S': 'Save', 'Ctrl + Shift + S': 'Save as' } : { 'Ctrl + N': 'Clear workspace' }), Space: 'Play or pause', 'Left, Right': 'Move one frame', 'Home, End': 'Go to the start or the end',
-    S: 'Split at the playhead', Delete: 'Delete the selected clip', 'Ctrl + Left, Ctrl + Right': 'Move the selected clip. In a layer: one frame, with Shift 10', 'Ctrl + Up, Ctrl + Down': 'Bring the layer forward or send it back', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
+    S: 'Split at the playhead', C: 'Crop the clip', 'Arrows on a crop handle': 'Move the edge, with Shift in larger steps', 'Alt while dragging': 'Do not snap', Delete: 'Delete the selected clip', 'Ctrl + Left, Ctrl + Right': 'Move the selected clip. In a layer: one frame, with Shift 10', 'Ctrl + Up, Ctrl + Down': 'Bring the layer forward or send it back', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
     'Left, Right on a trim handle': 'Trim one frame, with Shift 10 frames', 'Arrows on the frame in the picture': 'Move or resize the clip', H: 'Move the view while zoomed in', 'Ctrl + wheel on the picture': 'Shrink or enlarge the view', 'Arrows on a panel edge': 'Resize it, with Shift in larger steps', Esc: 'Stop a drag, close menus and dialogs',
 }));
 
@@ -1165,8 +1171,9 @@ const MENUS = {
         ...(editor.ready ? [
             { label: 'Undo', keys: 'Ctrl+Z', action: () => editor.undo(), disabled: !editor.canUndo },
             { label: 'Redo', keys: 'Ctrl+Y', action: () => editor.redo(), disabled: !editor.canRedo },
-            { label: 'Split at the playhead', keys: 'S', action: () => editor.split(), disabled: editor.empty },
-            { label: 'Delete the clip', keys: 'Delete', action: () => editor.remove(), disabled: !editor.selected },
+            { label: 'Split at the playhead', keys: 'S', action: () => editor.split(), disabled: $('splitBtn').disabled },
+            { label: 'Delete the clip', keys: 'Delete', action: () => editor.remove(), disabled: $('deleteBtn').disabled },
+            { label: 'Crop or turn the clip', keys: 'C', action: () => cropper.toggle(), disabled: $('cropBtn').disabled },
             { label: 'Move the clip left', keys: 'Ctrl+Left', action: () => editor.moveSelected(-1), disabled: !canMoveClip() },
             { label: 'Move the clip right', keys: 'Ctrl+Right', action: () => editor.moveSelected(1), disabled: !canMoveClip() },
             ...(editor.layered ? [
@@ -1245,6 +1252,7 @@ function editorKey(e) {
     else if (e.key === ' ') action = !e.target.closest('button, summary, input:not([type="range"])') && 'toggle';
     else if (e.key.toLowerCase() === 's') action = 'split';
     else if (e.key.toLowerCase() === 'h') return viewer.toggleHand();
+    else if (e.key.toLowerCase() === 'c' && !e.repeat && editor.ready) return cropper.toggle();
     else if (e.key === 'Delete') action = 'remove';
     else if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key) && !e.target.closest('input[type="range"]')) action = e.key;
     if (!action || !editor.files.length) return;

@@ -128,14 +128,17 @@ class LayerPlayer {
     /** Copy a picture, in the size that it is shown in. The player needs its own ones again. */
     keep(slot, picture, frame) {
         const { width } = VideoForgeProject.placeLayer(this.canvas, slot.clip.media, slot.clip.item);
-        const scale = Math.min(1, width / picture.displayWidth) * (this.playing && this.level ? 0.5 : 1);
+        const { view } = slot.clip.source;
+        const part = view ? { width: view.part.width * picture.displayWidth, height: view.part.height * picture.displayHeight } : { width: picture.displayWidth, height: picture.displayHeight };
+        const [ownWidth, ownHeight] = view?.turn % 180 ? [part.height, part.width] : [part.width, part.height];
+        const scale = Math.min(1, width / ownWidth) * (this.playing && this.level ? 0.5 : 1);
         const canvas = slot.pictures.length >= LayerPlayer.KEPT ? slot.pictures.shift().canvas : slot.spare.pop() || document.createElement('canvas');
-        const size = { width: Math.max(2, Math.round(picture.displayWidth * scale)), height: Math.max(2, Math.round(picture.displayHeight * scale)) };
+        const size = { width: Math.max(2, Math.round(ownWidth * scale)), height: Math.max(2, Math.round(ownHeight * scale)) };
         if (canvas.width !== size.width || canvas.height !== size.height) Object.assign(canvas, size);
         const pen = canvas.getContext('2d');
         pen.imageSmoothingQuality = this.playing ? 'medium' : 'high';
         pen.clearRect(0, 0, size.width, size.height);
-        pen.drawImage(picture, 0, 0, size.width, size.height);
+        CutPlayer.paint(pen, picture, view, 0, 0, size.width, size.height);
         slot.pictures.push({ frame, canvas });
     }
 
