@@ -19,6 +19,7 @@ const control = require('./job-control');
 const { freeSpace, gigabytes } = require('./storage');
 const { run, stop, lastError } = require('./ai-upscaler');
 const { viewFilters } = require('./crop');
+const { steadyFilters, colourFilters } = require('./effect-export');
 const { pictureInput } = require('./cut-export');
 const { seenSize } = require('./cut-join');
 const { createTexts, planesOf } = require('./text-export');
@@ -179,10 +180,11 @@ function piecesOf({ project: edit, files }, frame, mainBoxes, isMainHidden) {
         const media = clip.media;
         const box = project.placeLayer(shown, media, clip.item);
         const part = { start: clip.start, end, in: clip.frameOf(clip.start), out: clip.frameOf(end - 1) + 1, frameOf: clip.frameOf };
-        const key = JSON.stringify([media.id, box, project.viewOf(clip.item)]);
+        const view = project.lookOf(edit, clip.item);
+        const key = JSON.stringify([media.id, box, view]);
         const last = pieces.at(-1);
         if (last && layer === clip.layer && last.key === key && part.in >= last.parts.at(-1).out) last.parts.push(part);
-        else pieces.push({ key, box, view: project.viewOf(clip.item), order, isBehind, parts: [part], ...files.get(media.id) });
+        else pieces.push({ key, box, view, order, isBehind, parts: [part], ...files.get(media.id) });
         layer = clip.layer;
     }
     return pieces.map(piece => ({ ...piece, start: piece.parts[0].start, end: piece.parts.at(-1).end, frames: piece.parts.reduce((sum, part) => sum + part.out - part.in, 0) }))
@@ -249,9 +251,9 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
 
     /** Start the program that sends the pictures of a piece. */
     function startReader(piece, output) {
-        const { file, map, parts, shape } = piece;
+        const { file, map, parts, shape, view, studies } = piece;
         const { inputs, outputs, graph } = pictureInput(file, map, parts.map(({ in: from, out }) => ({ in: from, out })), {
-            filters: { perClip, after: [...after, ...viewFilters(piece.view), ...shape.filters] }, every: REPORT_EVERY, alone: true, dir: piece.dir,
+            filters: { perClip, lead: (clips, own) => steadyFilters(view, studies, clips, own), after: [...after, ...viewFilters(view), ...colourFilters(view, piece.dir, { matrix: map.source.matrix }), ...shape.filters] }, every: REPORT_EVERY, alone: true, dir: piece.dir,
         });
         const reader = run(job, ffmpegPath, ['-hide_banner', '-nostats', '-v', 'level+info', '-nostdin', '-y', ...inputs, ...outputs, ...graph,
             '-map', '[v]', '-fps_mode', 'passthrough', '-c:v', 'rawvideo', '-f', 'rawvideo', output], { stdio: ['ignore', 'pipe', 'pipe'] });

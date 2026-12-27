@@ -19,6 +19,7 @@ const { run, stop, lastError, probeColours } = require('./ai-upscaler');
 const { inputArgs, grid, readBoth, sampleAt, secondsAt, parseRate } = require('./frame-map');
 const { saveSound, soundInput } = require('./cut-sound');
 const { roomFilters } = require('./crop');
+const { steadyFilters } = require('./effect-export');
 const { encoderOptions } = require('./encoders');
 
 const SEEK_BEFORE = 5; // seconds in front of the first clip, enough for every picture to be complete
@@ -107,7 +108,7 @@ function isolateParts(perClip, clips, fps) {
 }
 
 /** The kept pictures: FFmpeg options up to a stream called [v]. filters: see splitFilters() in server.js. alone: no other reading runs. */
-function pictureInput(job, map, clips, { filters: { perClip = [], after = [] } = {}, dir, every = 1, alone = false }) {
+function pictureInput(job, map, clips, { filters: { perClip = [], lead = () => [], after = [] } = {}, dir, every = 1, alone = false }) {
     const { source } = map;
     const passes = readings(job, map, clips);
     // Several readings of a small picture at the same time are a third faster if each has only a few threads
@@ -119,7 +120,7 @@ function pictureInput(job, map, clips, { filters: { perClip = [], after = [] } =
         return `[${i}:V:0]${[...signs, ...grid(source, from), `trim=end_frame=${pass.at(-1).out - from}`, `select='${kept}'`, evenTimes(source.fps)].join(',')}[q${i}]`;
     });
     const isolated = perClip.length ? isolateParts(perClip, clips, source.fps) : [];
-    lines.push(`${passes.map((_, i) => `[q${i}]`).join('')}concat=n=${passes.length}:v=1:a=0,${[evenTimes(source.fps), ...isolated, ...(isolated.length ? [evenTimes(source.fps)] : []), `fps=${source.fps}`, ...after].join(',')}[v]`);
+    lines.push(`${passes.map((_, i) => `[q${i}]`).join('')}concat=n=${passes.length}:v=1:a=0,${[evenTimes(source.fps), ...isolated, ...(isolated.length ? [evenTimes(source.fps)] : []), `fps=${source.fps}`, ...lead(clips, dir), ...after].join(',')}[v]`);
 
     fs.mkdirSync(dir, { recursive: true });
     const graph = path.join(dir, 'picture.txt');
@@ -370,14 +371,15 @@ async function exportCut(job, map, clips, options) {
 }
 
 /** The kept pictures as PNG, from one FFmpeg after the other. See inTurn(). file: if it is not the one of the job. view: crop and turn, see roomFilters(). */
-function readKept(job, map, clips, { ffmpegPath, dir, deinterlace, denoise, file, view }, onStart) {
+function readKept(job, map, clips, { ffmpegPath, dir, deinterlace, denoise, file, view, studies }, onStart) {
     const perClip = [deinterlace && 'yadif=0:-1:0', denoise && 'hqdn3d=2:1.5:3:3'].filter(Boolean);
     const after = [...roomFilters(map.source, view), `scale=in_color_matrix=${map.source.matrix}:flags=lanczos+accurate_rnd+full_chroma_int`, 'format=rgb24'];
-    return inTurn(job, map, clips, { ffmpegPath, dir, file, filters: { perClip, after } }, ['-c:v', 'png', '-compression_level', '1', '-f', 'image2pipe'], onStart);
+    const lead = (kept, folder) => steadyFilters(view, studies, kept, folder);
+    return inTurn(job, map, clips, { ffmpegPath, dir, file, filters: { perClip, lead, after } }, ['-c:v', 'png', '-compression_level', '1', '-f', 'image2pipe'], onStart);
 }
 
 /** The pictures of a clip on top as PNG, for the AI. piece: see piecesOf() in layer-export.js */
-const layerReaders = (job, options) => (piece, onStart) => readKept(job, piece.map, piece.parts.map(({ in: from, out }) => ({ in: from, out })), { ...options, file: piece.file, view: piece.view, dir: piece.dir }, onStart);
+const layerReaders = (job, options) => (piece, onStart) => readKept(job, piece.map, piece.parts.map(({ in: from, out }) => ({ in: from, out })), { ...options, file: piece.file, view: piece.view, studies: piece.studies, dir: piece.dir }, onStart);
 
 /** What processVideoWithAI needs to know about an edited video. */
 async function aiCut(job, map, clips, options) {

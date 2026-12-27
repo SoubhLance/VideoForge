@@ -36,7 +36,7 @@ const work = (() => {
     }
 
     const data = () => ({
-        project: project(), settings: settings(), outputName: $('outputName').value,
+        project: VideoForgeProject.tidy(project()), settings: settings(), outputName: $('outputName').value,
         files: Object.fromEntries(editor.files.filter(({ id, mediaId }) => id && mediaId).map(({ id, mediaId }) => [mediaId, id])),
     });
 
@@ -46,7 +46,7 @@ const work = (() => {
         const unsaved = isUnsaved();
         document.title = title() ? `${title()}${unsaved ? '*' : ''} - VideoForge` : 'VideoForge';
         if (!desktop) return;
-        const text = unsaved ? asText() + JSON.stringify(editor.files.map(({ id, mediaId }) => [id, mediaId])) : null;
+        const text = unsaved ? asText() + JSON.stringify([editor.files.map(({ id, mediaId }) => [id, mediaId]), project().studies?.length]) : null;
         if (text === sent) return;
         sent = text;
         desktop.projectChanged(unsaved ? { name: title(), data: data() } : null).catch(err => console.error(err));

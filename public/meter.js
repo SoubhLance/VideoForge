@@ -11,6 +11,9 @@ const VideoForgeMeter = (() => {
     const LETTER = 64;     // pixels that a letter is measured with
     const LARGEST = 9e5;   // pixels of the whole title
     const RING = 5;        // percent of a letter that is looked at around it
+    const CLEAR = 9;       // contrast with black or white. Letters below it with both are a middle tone.
+    const MOST_MOVED = 0.75; // more would leave nothing of the colour
+    const THIN = [3, 5, 7, 9, 12]; // outlines that are tried, in percent of a letter
     const WHITE = VideoForgeProject.paint('fill', { color: '#ffffff' });
 
     const mix = (under, over, part) => under.map((value, k) => value + (over[k] - value) * part);
@@ -68,27 +71,46 @@ const VideoForgeMeter = (() => {
     }
 
     /**
-     * What makes a title easy to read here: { fill, outline, opacity }. It adds or corrects the outline, and changes more only if that is
-     * not enough. The first way that is easy is taken, and the last one always is.
+     * What makes a title easy to read here: { fill, outline, opacity }. Light or dark letters keep their colour. A middle tone never reads
+     * well, so it becomes lighter or darker first. An outline is only added if that is not enough, as thin as possible.
+     * The first way that is easy is taken, and the last one always is.
      */
     function fix(item, behind) {
-        const { paint } = VideoForgeProject;
-        const fill = { ...(item.fill || WHITE), hidden: false, opacity: 100 };
-        const line = (color, width) => paint('outline', { color, width });
-        const ends = [fill.color, fill.to].filter(Boolean);
-        const least = (color) => Math.min(...ends.map(end => contrast(end, color)));
-        const colours = ['#000000', '#ffffff'].sort((a, b) => least(b) - least(a));
-        const isDark = colours[0] === '#ffffff'; // the letters
-        const moved = (color, part) => toHex(mix(toRgb(color), isDark ? [0, 0, 0] : [255, 255, 255], part));
-        const ways = [
-            ...(item.outline ? [{ outline: { ...item.outline, hidden: false, opacity: 100, width: Math.max(8, item.outline.width) } }] : []),
-            { outline: line(colours[0], 8) }, { outline: line(colours[0], 12) },
-            { outline: line(colours[0], 12), fill, opacity: 100 },
-            ...[0.25, 0.5, 0.75].map(part => ({ outline: line(colours[0], 12), fill: { ...fill, color: moved(fill.color, part), to: fill.to && moved(fill.to, part) }, opacity: 100 })),
-            { outline: line('#000000', 12), fill: WHITE, opacity: 100 },
-        ];
+        const ways = waysFor(item);
         return ways.find(way => measure({ ...item, ...way }, behind)?.level === 'easy') || ways.at(-1);
     }
 
-    return { measure, fix };
+    /** What fix() tries, the best first. */
+    function waysFor(item) {
+        const { paint } = VideoForgeProject;
+        const fill = { ...(item.fill || WHITE), hidden: false, opacity: 100 };
+        /** Letters that are moved to white or black by a part. */
+        const moved = (end, part) => {
+            const one = color => toHex(mix(toRgb(color), toRgb(end), part));
+            return { ...fill, color: one(fill.color), to: fill.to && one(fill.to) };
+        };
+        const otherOf = end => (end === '#ffffff' ? '#000000' : '#ffffff');
+        const isClear = (letters, end) => [letters.color, letters.to].filter(Boolean).every(color => contrast(color, otherOf(end)) >= CLEAR);
+        /** The smallest part that makes the letters light or dark enough. */
+        const partFor = end => { let part = 0; while (part < 1 && !isClear(moved(end, part), end)) part += 0.05; return Math.min(1, part); };
+        const ends = ['#ffffff', '#000000'].map(end => ({ end, part: partFor(end) })).sort((a, b) => a.part - b.part); // the smaller change first
+        const [{ end, part }] = ends;
+        const letters = part ? moved(end, part) : fill;
+        const isOwn = !part && isSeen(item.fill); // the letters stay as they are
+        const ways = [];
+        if (!isOwn) for (const more of [0, 0.15]) for (const one of ends) if (one.part + more <= MOST_MOVED) ways.push({ fill: moved(one.end, one.part + more) });
+        for (const width of THIN) {
+            const outline = { ...paint('outline', { color: otherOf(end), width: Math.max(width, item.outline?.width || 0) }) };
+            ways.push(isOwn ? { outline } : { fill: letters, outline });
+        }
+        const strong = paint('outline', { color: otherOf(end), width: THIN.at(-1) });
+        ways.push({ outline: strong, fill: letters, opacity: 100 });
+        for (const more of [0.3, 0.6]) ways.push({ outline: strong, fill: moved(end, Math.min(1, part + more)), opacity: 100 });
+        ways.push({ outline: paint('outline', { color: '#000000', width: 12 }), fill: WHITE, opacity: 100 });
+        return ways;
+    }
+
+    return { measure, fix, waysFor };
 })();
+
+if (typeof module !== 'undefined') module.exports = VideoForgeMeter;

@@ -23,6 +23,7 @@ const VideoForgeLayout = (() => {
      */
     const PANELS = {
         media: { name: 'Media', home: 'left', places: ['left', 'right', 'top', 'bottom'], least: { width: 232, height: 190 } },
+        effects: { name: 'Effects', home: 'left', places: ['left', 'right', 'top', 'bottom'], least: { width: 232, height: 190 } },
         settings: { name: 'Export settings', home: 'right', places: ['left', 'right', 'top', 'bottom'], least: { width: 300, height: 250 } },
         properties: { name: 'Properties', home: 'right', places: ['left', 'right', 'top', 'bottom'], least: { width: 260, height: 190 } },
         timeline: { name: 'Timeline', home: 'bottom', places: ['top', 'bottom'], least: { width: 520, height: 200 }, refusal: 'The timeline needs width, so it only goes to the top or the bottom.' },
@@ -35,9 +36,9 @@ const VideoForgeLayout = (() => {
     const make = (places, closed) => ({ version: VERSION, places: Object.fromEntries(PLACES.map(name => [name, places[name] || place()])), closed });
 
     const PRESETS = {
-        simple: { name: 'Simple', layout: make({ right: place(['settings']), bottom: place(['timeline']), below: place(['queue']) }, { media: 'left', properties: 'right' }) },
-        editing: { name: 'Editing', layout: make({ left: place(['media'], 300), right: place(['settings']), bottom: place(['timeline'], 260), below: place(['queue']) }, { properties: 'right' }) },
-        big: { name: 'Big timeline', layout: make({ right: place(['media', 'settings']), bottom: place(['timeline'], 430), below: place(['queue']) }, { properties: 'right' }) },
+        simple: { name: 'Simple', layout: make({ right: place(['settings']), bottom: place(['timeline']), below: place(['queue']) }, { media: 'left', effects: 'left', properties: 'right' }) },
+        editing: { name: 'Editing', layout: make({ left: place(['media', 'effects'], 300), right: place(['settings']), bottom: place(['timeline'], 260), below: place(['queue']) }, { properties: 'right' }) },
+        big: { name: 'Big timeline', layout: make({ right: place(['media', 'settings']), bottom: place(['timeline'], 430), below: place(['queue']) }, { effects: 'right', properties: 'right' }) },
     };
 
     // ─── Look things up ─────────────────────────────────────────────

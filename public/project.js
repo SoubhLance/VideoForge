@@ -17,6 +17,8 @@
  *          they also have the settings of LOOKS. What lies after the end of the main layer stays, but is not exported.
  *          A video can have crop: { x, y, width, height } in pixels of the file, before it is turned, and turn: 90, 180 or 270
  *          degrees to the right. Without them, all of the picture is seen. seen() is the only place that knows its new shape.
+ *          A video can also have effects: a list, see effects.js. What a study found is not in the clip but in
+ *          studies: [{ mediaId, kind, in, out, ... }] of the project. Those are facts about a file, so they are no step for undo.
  *          A text has no mediaId. It has the settings of TEXT and STYLE, and counts thousandths of a second like a sound.
  *          How it looks is only decided in text.js, for the player and the export.
  *          A shape and a drawing are made like a text: see STYLES_OF. Strokes of a drawing are [x, y, x, y, ...], from 0 to
@@ -28,7 +30,8 @@
  */
 const VideoForgeProject = (() => {
     const { FONTS } = typeof module === 'undefined' ? VideoForgeFonts : require('./fonts');
-    const VERSION = 7; // 1: one video, without the facts from displayWidth on. 2: without ratio and picture. 3: only the main layer. 4: without crop and turn. 5: without text. 6: without shapes and drawings
+    const effectsOf = typeof module === 'undefined' ? VideoForgeEffects : require('./effects');
+    const VERSION = 8; // 1: one video, without the facts from displayWidth on. 2: without ratio and picture. 3: only the main layer. 4: without crop and turn. 5: without text. 6: without shapes and drawings. 7: without effects
     const RATIOS = { original: null, '16:9': 16 / 9, '1:1': 1, '9:16': 9 / 16, '2.35:1': 2.35 };
     const PICTURES = ['fit', 'fill', 'stretch'];
     const MAX_SIDE = 16384; // what the encoders can do
@@ -123,8 +126,14 @@ const VideoForgeProject = (() => {
 
     // ─── Crop and turn ──────────────────────────────────────────────
     const isCut = ({ crop, turn }) => Boolean(crop || turn);
-    /** Only crop and turn, and only if there are any. For comparing, and for the parts of a clip. */
-    const viewOf = ({ crop, turn }) => ({ ...(crop && { crop }), ...(turn && { turn }) });
+    /** Only crop, turn and fx, and only if there are any. For comparing, and for the parts of a clip. A clip has no fx itself: see lookOf(). */
+    const viewOf = ({ crop, turn, fx }) => ({ ...(crop && { crop }), ...(turn && { turn }), ...(fx && { fx }) });
+    const studiesOf = (project, mediaId) => (project.studies || []).filter(study => study.mediaId === mediaId);
+    /** The view of a clip with what its effects really do, see active() in effects.js. */
+    const lookOf = (project, item) => {
+        const fx = item.effects && effectsOf.active(item.effects, studiesOf(project, item.mediaId));
+        return { ...viewOf(item), ...(fx && { fx }) };
+    };
     const sameView = (a, b) => JSON.stringify(viewOf(a)) === JSON.stringify(viewOf(b));
     const wholeOf = ({ width, height }) => ({ x: 0, y: 0, width, height });
 
@@ -375,6 +384,7 @@ const VideoForgeProject = (() => {
     const isJoin = (project) => usedMedia(project).length > 1;
     /** Is any clip of the main layer cropped or turned? */
     const isCropped = (project) => mainLayer(project).items.some(isCut);
+    const hasEffects = (project) => mainLayer(project).items.some(item => lookOf(project, item).fx);
     const sizeText = ({ displayWidth, displayHeight }) => `${displayWidth}x${displayHeight}`;
 
     /**
@@ -441,7 +451,7 @@ const VideoForgeProject = (() => {
         const { ratio, picture } = project.output;
         const used = usedMedia(project);
         if (used.length !== 1) return false;
-        if (isCropped(project)) return true;
+        if (isCropped(project) || hasEffects(project)) return true;
         if (ratio === 'original' && picture === 'fit') return false;
         const [size, usual] = [frameSize(project, target), frameSize({ ...project, output: { ...project.output, ratio: 'original' } }, target)];
         return JSON.stringify(place(size, used[0], picture)) !== JSON.stringify(place(usual, used[0]));
@@ -519,7 +529,7 @@ const VideoForgeProject = (() => {
 
     /** A project of an older version, with what it did not know yet. */
     function upgrade(project) {
-        if (![1, 2, 3, 4, 5, 6].includes(project.version)) return project;
+        if (![1, 2, 3, 4, 5, 6, 7].includes(project.version)) return project;
         const picked = project.version === 1 ? { pickedSize: '', pickedFps: '' } : {};
         const shape = project.version >= 3 ? {} : { ratio: 'original', picture: 'fit' };
         const media = project.media.map(one => (project.version === 1 || one.kind === 'sound' ? asMedia(one, one.id) : one));
@@ -931,6 +941,93 @@ const VideoForgeProject = (() => {
         return layer ? `The layer ${layer.name} is locked, and it uses this file.` : null;
     }
 
+    // ─── Effects ────────────────────────────────────────────────────
+    /** Why a clip cannot have effects, or null. */
+    function whyNoEffects({ layer, media }) {
+        if (layer.type !== 'video') return 'Effects work on video clips. Click one in the timeline first.';
+        return media.hdr ? `${media.name} is an HDR video. This version cannot use effects on HDR.` : null;
+    }
+
+    /** Change the effects of a clip. change: gets the list, and returns the new one. */
+    function setEffects(project, itemId, change) {
+        const found = editable(project, itemId);
+        const problem = found.problem || whyNoEffects(found);
+        if (problem) return refuse(project, problem);
+        const { layer, item } = found;
+        const effects = change(item.effects || []);
+        if (JSON.stringify(effects) === JSON.stringify(item.effects || [])) return refuse(project, null);
+        const wrong = effectsOf.problemOf(effects);
+        if (wrong) return refuse(project, wrong);
+        const { effects: old, ...rest } = item;
+        const changed = effects.length ? { ...rest, effects } : rest;
+        return { project: replaceLayer(project, layer, { ...layer, items: layer.items.map(other => (other === item ? changed : other)) }), problem: null };
+    }
+
+    const rangeOf = ({ inFrame, outFrame }) => ({ in: inFrame, out: outFrame });
+
+    /** Add an effect. A look takes the place of the other look. Its study is for the clip as it is now. */
+    const addEffect = (project, itemId, kind) => setEffects(project, itemId, (effects) => {
+        const { KINDS, make } = effectsOf;
+        if (effects.some(effect => effect.kind === kind)) return effects;
+        const made = make(kind, rangeOf(find(project, itemId).item));
+        const old = KINDS[kind].look ? effects.findIndex(effect => KINDS[effect.kind].look) : -1;
+        return old < 0 ? [...effects, made] : effects.map((effect, i) => (i === old ? made : effect));
+    });
+    const removeEffect = (project, itemId, kind) => setEffects(project, itemId, effects => effects.filter(effect => effect.kind !== kind));
+    /** Settings of an effect: its values, or on. again: it is studied for the clip as it is now. */
+    const setEffect = (project, itemId, kind, changes, again = false) => setEffects(project, itemId, effects => effects.map((effect) => {
+        if (effect.kind !== kind) return effect;
+        const { values } = effectsOf.KINDS[kind];
+        const moved = Object.fromEntries(Object.entries(changes).map(([key, value]) => [key, values[key] ? Math.round(Math.max(values[key][0], Math.min(values[key][1], value))) : value]));
+        return { ...effect, ...moved, ...(again ? rangeOf(find(project, itemId).item) : {}) };
+    }));
+
+    /** Give every other clip that can have them the same effects. Each clip gets its own study. Returns also count: the clips that changed. */
+    function copyEffects(project, itemId) {
+        const { problem, item } = editable(project, itemId);
+        if (problem) return refuse(project, problem);
+        let next = project;
+        let count = 0;
+        let left = 0; // clips that could not get them
+        for (const layer of project.layers.filter(({ type }) => type === 'video')) for (const { id } of layer.items) {
+            if (id === itemId) continue;
+            const found = find(next, id);
+            if (layer.locked || whyNoEffects(found)) { left++; continue; }
+            const own = (kind) => (found.item.effects || []).find(effect => effect.kind === kind);
+            const copy = (item.effects || []).map(effect => (effect.in === undefined ? effect : { ...effect, ...(own(effect.kind) ? { in: own(effect.kind).in, out: own(effect.kind).out } : rangeOf(found.item)) }));
+            const changed = setEffects(next, id, () => copy).project;
+            if (changed !== next) count++;
+            next = changed;
+        }
+        return { project: next, problem: null, count, left };
+    }
+
+    /** What still has to be studied: [{ mediaId, kind, in, out }], each once. The effects that are off wait too, but not for this. */
+    function missingStudies(project) {
+        const found = new Map();
+        for (const { items } of project.layers) for (const { mediaId, effects } of items) {
+            if (!effects) continue;
+            for (const effect of effectsOf.waiting(effects, studiesOf(project, mediaId))) found.set([mediaId, effect.kind, effect.in, effect.out].join(), { mediaId, kind: effect.kind, in: effect.in, out: effect.out });
+        }
+        return [...found.values()];
+    }
+
+    /** What a study found. It is no edit, so it goes into every step: see everywhere(). */
+    function addStudy(project, mediaId, study) {
+        if (!project.media.some(({ id }) => id === mediaId)) return project;
+        const others = (project.studies || []).filter(one => !(one.mediaId === mediaId && one.kind === study.kind && one.in === study.in && one.out === study.out));
+        return { ...project, studies: [...others, { mediaId, ...study }] };
+    }
+
+    /** Without the studies that no clip uses any more. For saving and for the export. */
+    function tidy(project) {
+        const { studies, ...rest } = project;
+        if (!studies) return project;
+        const used = new Set(project.layers.flatMap(({ items }) => items.flatMap(({ mediaId, effects = [] }) => effects.map(effect => [mediaId, effect.kind, effect.in, effect.out].join()))));
+        const kept = studies.filter(study => used.has([study.mediaId, study.kind, study.in, study.out].join()));
+        return kept.length ? { ...rest, studies: kept } : rest;
+    }
+
     // ─── Several files ──────────────────────────────────────────────
     /** Put a whole video in the main layer. index: its place, the end if there is none. */
     function insert(project, mediaId, index = Infinity) {
@@ -950,7 +1047,7 @@ const VideoForgeProject = (() => {
     /** Take a file and all its clips out. */
     const removeMedia = (project, mediaId) => withBlurs(() => ({ project: settle(withoutMedia(project, mediaId)) }))(project).project;
     const withoutMedia = (project, mediaId) => ({
-        ...project, media: project.media.filter(({ id }) => id !== mediaId),
+        ...project, media: project.media.filter(({ id }) => id !== mediaId), ...(project.studies && { studies: project.studies.filter(study => study.mediaId !== mediaId) }),
         layers: project.layers.map(layer => ({ ...layer, items: layer.items.filter(item => item.mediaId !== mediaId) })).filter(layer => layer.main || layer.items.length),
     });
 
@@ -975,6 +1072,7 @@ const VideoForgeProject = (() => {
         const counted = asMedia({ ...media, ...Object.fromEntries([...keys, ...Object.keys(FACTS)].filter(key => key in found).map(key => [key, found[key]])) }, mediaId);
         const withMedia = { ...project, media: project.media.map(other => (other === media ? counted : other)) };
         if (keys.every(isSame)) return { project: settle(withMedia), change: null };
+        if (project.studies) withMedia.studies = project.studies.filter(study => study.mediaId !== mediaId); // they counted other frames
         const [old, now] = [parseFps(media.fps), parseFps(found.fps)];
         const [up, down] = [old.den * now.num, old.num * now.den];
         const place = (frame) => (up === down ? frame : Math.round(frame * up / down));
@@ -985,7 +1083,9 @@ const VideoForgeProject = (() => {
             const inFrame = place(item.inFrame);
             const toEnd = item.outFrame === media.frames && inFrame < found.frames;
             const shaped = item.crop && (counted.width !== media.width || counted.height !== media.height) ? { crop: cropFor(item.crop) } : {};
-            return { ...item, ...shaped, inFrame, outFrame: toEnd ? found.frames : Math.max(inFrame + 1, place(item.outFrame)) };
+            // The effects look at the same part, which has other numbers now
+            const again = item.effects ? { effects: item.effects.map(effect => (effect.in === undefined ? effect : { ...effect, in: Math.min(found.frames - 1, place(effect.in)), out: Math.min(found.frames, Math.max(Math.min(found.frames - 1, place(effect.in)) + 1, place(effect.out))) })) } : {};
+            return { ...item, ...shaped, ...again, inFrame, outFrame: toEnd ? found.frames : Math.max(inFrame + 1, place(item.outFrame)) };
         };
         const result = settle({ ...withMedia, layers: project.layers.map(layer => ({ ...layer, items: layer.items.map(fit) })) });
         const outside = outsideOf(result).filter(item => item.mediaId === mediaId).length;
@@ -1034,7 +1134,7 @@ const VideoForgeProject = (() => {
 
     // ─── Export ─────────────────────────────────────────────────────
     /**
-     * What the export keeps: [{ mediaId, in, out }] in frames of the source, with crop and turn if there are any. Parts that touch
+     * What the export keeps: [{ mediaId, in, out }] in frames of the source, with crop, turn and fx if there are any. Parts that touch
      * there, like after a split with nothing removed, are one part. So a split alone never
      * changes the picture, not even with filters that look at neighbouring frames.
      */
@@ -1043,8 +1143,9 @@ const VideoForgeProject = (() => {
         for (const item of mainLayer(project).items) {
             const { mediaId, inFrame, outFrame } = item;
             const last = parts.at(-1);
-            if (last && last.mediaId === mediaId && last.out === inFrame && sameView(last, item)) last.out = outFrame;
-            else parts.push({ mediaId, in: inFrame, out: outFrame, ...viewOf(item) });
+            const look = lookOf(project, item);
+            if (last && last.mediaId === mediaId && last.out === inFrame && sameView(last, look)) last.out = outFrame;
+            else parts.push({ mediaId, in: inFrame, out: outFrame, ...look });
         }
         return parts;
     }
@@ -1062,7 +1163,7 @@ const VideoForgeProject = (() => {
     /** Nothing that would be missed: one whole video, as after an import. Files that wait in Media do not count. */
     function isUntouched(project) {
         const { ratio, picture } = project.output;
-        return isPlain(project) && mainLayer(project).items.length === 1 && isUnedited(project) && !isCropped(project) && ratio === 'original' && picture === 'fit';
+        return isPlain(project) && mainLayer(project).items.length === 1 && isUnedited(project) && !isCropped(project) && !mainLayer(project).items[0].effects && ratio === 'original' && picture === 'fit';
     }
 
     /** One whole video. It is exported without any cutting. Its ratio can be another one, and it can be cropped, see isFramed(). */
@@ -1080,8 +1181,14 @@ const VideoForgeProject = (() => {
         if (other) return `This version cannot export the layer ${other.name}.`;
         if (outsideOf(project).length) return 'A clip lies after the end of its video. Trim or delete it first.';
         if (!main.items.length) return 'The timeline is empty, so there is nothing to export.';
-        const extra = project.layers.flatMap(layer => layer.items.flatMap(item => Object.keys(item).filter(key => !ITEM_KEYS.includes(key) && !(layer.type === 'video' && ['crop', 'turn'].includes(key)) && (layer.main || !(LOOKS[layer.type][key] || STYLES_OF[layer.type]?.keys.includes(key)))))).at(0);
+        const extra = project.layers.flatMap(layer => layer.items.flatMap(item => Object.keys(item).filter(key => !ITEM_KEYS.includes(key) && !(layer.type === 'video' && ['crop', 'turn', 'effects'].includes(key)) && (layer.main || !(LOOKS[layer.type][key] || STYLES_OF[layer.type]?.keys.includes(key)))))).at(0);
         if (extra) return `This version cannot export the clip setting ${extra}.`;
+        for (const { item, media } of target ? [...(main.hidden ? [] : main.items.map(one => ({ item: one, media: mediaOf(project, one) }))), ...shownLayers(project)] : []) {
+            const on = (item.effects || []).filter(effect => effect.on && !effectsOf.isZero(effect));
+            if (on.length && media.hdr) return `${media.name} is an HDR video. This version cannot use effects on HDR. Remove or hide them.`;
+            const [wait] = effectsOf.waiting(on, studiesOf(project, item.mediaId));
+            if (wait) return `${effectsOf.KINDS[wait.kind].name} is still looking at a clip of ${media.name}. Wait until it is done, or hide the effect with its eye.`;
+        }
         const wanted = outputFor(project);
         if (['width', 'height', 'fps'].some(key => project.output[key] !== wanted[key])) return 'This version cannot change the size or frame rate of a project.';
         if (isLayered(project)) {
@@ -1144,6 +1251,12 @@ const VideoForgeProject = (() => {
             if (![rest.muted, rest.hidden, rest.locked].every(value => typeof value === 'boolean')) return `The layer ${name} is not valid.`;
             if (!Array.isArray(items) || !items.every(isObject)) return `The layer ${name} is not valid.`;
         }
+        const { studies = [] } = project;
+        if (!Array.isArray(studies) || studies.length > MAX_ITEMS) return 'What was found out about a video is not valid.';
+        for (const { mediaId, ...study } of studies.map(one => (isObject(one) ? one : {}))) {
+            const problem = media.some(({ id, kind }) => id === mediaId && kind === 'video') ? effectsOf.problemOfStudy(study) : 'What was found out about a video is not valid.';
+            if (problem) return problem;
+        }
         const items = layers.flatMap(layer => layer.items);
         if (items.length > MAX_ITEMS) return `A project can have at most ${MAX_ITEMS} clips.`;
         if (!isUnique(items)) return 'Two clips in the project have the same id.';
@@ -1159,6 +1272,10 @@ const VideoForgeProject = (() => {
             if (!layer.main && Object.entries(LOOKS[layer.type]).some(([key, [least, most]]) => !Number.isFinite(item[key]) || item[key] < least || item[key] > most)) return 'A setting of a clip in the project is not valid.';
             const { inFrame, outFrame, crop, turn } = item;
             if ((crop !== undefined || turn !== undefined) && !isView(source, item)) return 'The crop of a clip in the project is not valid.';
+            if (item.effects !== undefined) {
+                const problem = source.kind === 'video' ? effectsOf.problemOf(item.effects) : 'Only a video can have effects.';
+                if (problem) return problem;
+            }
             if (!Number.isInteger(inFrame) || !isCount(outFrame) || inFrame < 0 || outFrame <= inFrame || (outFrame > source.frames && !allowOutside)) return 'A clip in the project is outside its video.';
         }
         return null;
@@ -1169,6 +1286,7 @@ const VideoForgeProject = (() => {
 
     return {
         VERSION, RATIOS, PICTURES, LAYER_TYPES, LOOKS, PAINTS, ALIGNS, STYLES, TEXT_KEYS, MAX_TEXT, SOUND_FPS, SHAPES, SPAN, STYLES_OF, paint, isBlur, shownTexts, shownDrawn, shownBlurs, placeBlur, underBlur, addText, addShape, addStroke, setStyle, nameOf, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, placedLayers, endOf, pastEnd, shownLayers, heardSounds, isLayered, isPlain,
+        studiesOf, lookOf, hasEffects, whyNoEffects, addEffect, removeEffect, setEffect, copyEffects, missingStudies, addStudy, tidy,
         seen, isCut, viewOf, sameView, turnRect, fitCrop, roomyCrop, shareOf, setCrop: withBlurs(setCrop), shapes, isCropped, placeLayer, smallLayers, allUsed, moveTo, addLayer, setLook: withBlurs(setLook, false), setLayer, moveLayer, whyKeepMedia, totalFrames, duration, find, frameAt, layout, placeOfItem,
         create, upgrade, trim, split, remove: withBlurs(remove), move: withBlurs(move), insert: withBlurs(insert), showOnly, removeMedia, pickOutput: withBlurs(pickOutput),
         createHistory, everywhere, addMedia, drag, commit, cancelDrag, undo, redo, renumber, outsideOf,

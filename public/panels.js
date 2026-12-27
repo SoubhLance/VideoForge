@@ -37,9 +37,9 @@ const panels = (() => {
     /** Media can be open by itself, see openMedia(). */
     const mediaIsExtra = () => view.open && view.media === undefined && !L.isOpen(chosen, 'media');
     const withMedia = () => (mediaIsExtra() ? L.open(chosen, 'media') : chosen);
-    /** Properties belong to the layers: without any, nobody sees the panel. With the first one it opens by itself, beside the export settings. */
+    /** Properties belong to the layers and effects: without any, nobody sees the panel. With the first one it opens by itself, beside the export settings. */
     function withProperties(layout) {
-        if (!editor.layered) return L.isOpen(layout, 'properties') ? L.close(layout, 'properties') : layout;
+        if (!editor.hasProperties) return L.isOpen(layout, 'properties') ? L.close(layout, 'properties') : layout;
         if (L.isOpen(layout, 'properties') || view.properties === false) return layout;
         const beside = L.placeOf(layout, 'settings');
         if (!beside || view.properties) return L.open(layout, 'properties');
@@ -144,6 +144,7 @@ const panels = (() => {
             (button || document.querySelector('[data-menu="view"]')).focus();
         }
         media.render();
+        effectsPanel.render();
         timeline.plan();
     }
 
@@ -239,7 +240,7 @@ const panels = (() => {
         const layoutItem = ({ name, layout }) => ({ label: name, checked: !isTooLarge && L.isSame(now, L.close(layout, 'properties')), action: () => choose(layout) });
         return [
             { heading: 'Panels' },
-            ...L.IDS.filter(id => id !== 'properties' || editor.layered).map(id => ({ label: L.PANELS[id].name, ticked: L.isOpen(shown, id), action: () => toggle(id) })),
+            ...L.IDS.filter(id => id !== 'properties' || editor.hasProperties).map(id => ({ label: L.PANELS[id].name, ticked: L.isOpen(shown, id), action: () => toggle(id) })),
             null,
             { heading: 'Layouts' },
             ...Object.values(L.PRESETS).map(layoutItem),

@@ -18,6 +18,7 @@ const previewCopy = require('./preview-copy');
 const cutExport = require('./cut-export');
 const cutJoin = require('./cut-join');
 const cropping = require('./crop');
+const effectStudy = require('./effect-study');
 const layerExport = require('./layer-export');
 const layerSound = require('./layer-sound');
 const { prepareSound } = require('./sound-copy');
@@ -81,7 +82,7 @@ let encoderCheck = Promise.resolve([]); // NVENC encoders that work on this PC
 // Middleware
 const access = { port: null, token: null }; // set in start()
 app.use(createGuard(access));
-app.use(express.json({ limit: '5mb' })); // a project can have thousands of clips
+app.use(express.json({ limit: '20mb' })); // a project can have thousands of clips, and movements of the camera
 
 // The version is only written in package.json
 app.get(['/', '/index.html'], (req, res) => {
@@ -529,6 +530,47 @@ app.post('/api/edit/:id/borders', async (req, res) => {
     }
 });
 
+const studyDirs = new Set();
+/**
+ * Study a clip for an effect: { kind, in, out }. The answer is text, a line at a time: { progress }, and at last { study } or
+ * { error }. It stops if the page does not want it any more, and the player and the exports do not wait for it.
+ */
+app.post('/api/edit/:id/study', async (req, res) => {
+    const job = getOrCreateJob(req.params.id);
+    const map = job?.edit?.map;
+    const { kind, in: from, out } = req.body || {};
+    if (!map) return res.status(404).json({ error: 'File not found' });
+    if (!effectStudy.KINDS.includes(kind) || ![from, out].every(Number.isInteger) || from < 0 || out <= from || out > map.frames) return res.status(400).json({ error: 'Invalid part' });
+    const running = new Set();
+    res.on('close', () => { for (const proc of running) proc.kill(); });
+    res.type('application/x-ndjson');
+    const say = (line) => { if (!res.closed) res.write(`${JSON.stringify(line)}\n`); };
+    const dir = path.join(aiUpscaler.TEMP_DIR, `cut-${storage.ownerTag()}`); // a name that is cleaned after a crash
+    studyDirs.add(dir);
+    let shown = -1;
+    try {
+        const { width, height, num, den, matrix } = map.source;
+        const study = await effectStudy.study(kind, { ffmpegPath: ffmpegBinary, file: editFile(job), source: { width, height, matrix }, num, den, in: from, out, damaged: map.damaged, dir }, (proc) => {
+            running.add(proc);
+            if (!res.closed) return;
+            proc.kill();
+            throw new Error('It was stopped.'); // so no other program starts
+        }, (progress) => {
+            if (Math.floor(progress) === shown) return;
+            shown = Math.floor(progress);
+            say({ progress: shown });
+        });
+        say({ study });
+    } catch (err) {
+        if (!res.closed) console.error(`[Study] ${job.originalName}: ${err.message}`);
+        say({ error: err.message });
+    } finally {
+        studyDirs.delete(dir);
+        storage.discardPart(dir);
+        res.end();
+    }
+});
+
 /** The loudness of the sound, one byte for each 1/100 second. */
 app.get('/api/edit/:id/wave', async (req, res) => {
     const job = getOrCreateJob(req.params.id);
@@ -599,7 +641,7 @@ function readLayers(project, jobOf) {
     return {
         known, layers: {
             project: known, sounds: projects.heardSounds(known), sound: projects.soundFor(known), hasPictures: projects.mainLayer(known).hidden || [projects.shownLayers, projects.shownDrawn, projects.shownBlurs].some(shown => shown(known).length > 0),
-            files: new Map([...files].map(([id, { job: { inputPath, inputExt, originalName }, map }]) => [id, { file: { inputPath, inputExt, originalName }, map }])),
+            files: new Map([...files].map(([id, { job: { inputPath, inputExt, originalName }, map }]) => [id, { file: { inputPath, inputExt, originalName }, map, studies: projects.studiesOf(known, id) }])),
         },
     };
 }
@@ -629,7 +671,7 @@ function readJoin(project, jobOf, target) {
         join: {
             isHidden: Boolean(target) && projects.mainLayer(known).hidden,
             size: projects.frameSize(known, target || {}), picture, fps, sound: projects.soundFor(known), parts: projects.placedParts(known),
-            files: new Map([...found].map(([id, { inputPath, inputExt, originalName, edit }]) => [id, { file: { inputPath, inputExt, originalName }, map: edit.map }])),
+            files: new Map([...found].map(([id, { inputPath, inputExt, originalName, edit }]) => [id, { file: { inputPath, inputExt, originalName }, map: edit.map, studies: projects.studiesOf(known, id) }])),
         },
     };
 }
@@ -679,7 +721,7 @@ function readTexts({ layers }, drawn, frame) {
 // ─── Cache (uploads and temp files, never exports) ──────────────────
 /** Files of running jobs and of the files that are open in the app stay. */
 const jobsInUse = (openIds) => [...jobs].filter(([id, job]) => storage.isRunningOrQueued(job) || openIds.includes(id));
-const filesInUse = (openIds) => workFilesOf(jobsInUse(openIds));
+const filesInUse = (openIds) => [...workFilesOf(jobsInUse(openIds)), ...studyDirs];
 /** Preview copies of these jobs stay. */
 const copiesInUse = (openIds) => editKeysInUse(jobsInUse(openIds).map(([, job]) => job));
 /** One id, or a list. */

@@ -53,6 +53,8 @@ const editor = {
     get edited() { return Boolean(this.project) && !this.empty && !VideoForgeProject.isUnedited(this.project); },
     /** There is something besides the main video, so the timeline shows its layers. */
     get layered() { return Boolean(this.project) && !VideoForgeProject.isPlain(this.project); },
+    /** There is something that the Properties panel can change. */
+    get hasProperties() { return this.layered || Boolean(this.project?.layers.some(({ items }) => items.some(({ effects }) => effects))); },
     /** { layer, index, item, media } of the selected clip, or null. */
     get chosen() { return this.project ? VideoForgeProject.find(this.project, this.selected) : null; },
     /** Is a file in the timeline, in any layer? */
@@ -360,12 +362,103 @@ const editor = {
     /** What the player needs to know about a file, and what a clip shows of it. */
     sourceOf(mediaId, clip = {}, fit = this.placeOf(mediaId, clip)) {
         const { id, found } = this.fileOf(mediaId);
-        const item = VideoForgeProject.viewOf(clip);
+        const { fx = null, ...item } = clip.effects ? VideoForgeProject.lookOf(this.project, clip) : VideoForgeProject.viewOf(clip);
         const [num, den = 1] = found.fps.split('/').map(Number);
         return {
             key: mediaId, num, den, frames: found.frames, url: `/api/edit/${id}/video?${found.direct ? 'original' : 'copy'}`,
-            fit, item, view: this.viewOf(mediaId, item),
+            fit, item, view: this.viewOf(mediaId, item), fx, steady: this.steadyOf(mediaId, fx),
         };
+    },
+
+    /** The study that Steady needs, or null. */
+    steadyOf(mediaId, fx) {
+        const wanted = fx?.steady;
+        return (wanted && VideoForgeProject.studiesOf(this.project, mediaId).find(study => study.kind === 'steady' && study.in === wanted.in && study.out === wanted.out)) || null;
+    },
+
+    /** Only effects of the main video changed, maybe while it plays: the next picture has them. Returns false if the parts are others now. */
+    showEffects() {
+        const parts = VideoForgeProject.placedParts(this.project);
+        const plain = (list) => JSON.stringify(list.map(({ mediaId, in: from, out, start, length, crop, turn }) => [mediaId, from, out, start, length, crop, turn]));
+        if (plain(parts) !== plain(this.cut.parts)) return false;
+        parts.forEach(({ mediaId, fx = null }, i) => Object.assign(this.cut.parts[i].source, { fx, steady: this.steadyOf(mediaId, fx) }));
+        return true;
+    },
+
+    // ─── Effects ────────────────────────────────────────────────────
+    /** The clip that the Effects panel works on: { layer, item, media }. The selected one, else the one at the playhead. Null if that is no video. */
+    get effectClip() {
+        if (!this.ready || this.empty) return null;
+        const { chosen } = this;
+        if (chosen) return chosen.layer.type === 'video' ? chosen : null;
+        const at = VideoForgeProject.frameAt(this.project, this.position);
+        return at && VideoForgeProject.find(this.project, at.item.id);
+    },
+
+    /** Show an effect without keeping it, or null to stop. It is no edit, and it starts no study. Returns false if it cannot be shown. */
+    tryEffect(kind) {
+        if (!this.cut || !player.edited || !this.ready || this.changing || this.trimming || this.cropping || (this.playing && EffectPainter.slow)) kind = null;
+        const clip = kind && this.effectClip;
+        const { project } = clip ? VideoForgeProject.addEffect(this.project, clip.item.id, kind) : {};
+        const fx = project && VideoForgeProject.lookOf(project, VideoForgeProject.find(project, clip.item.id).item).fx;
+        const isSeen = Boolean(fx) && project !== this.project && !VideoForgeProject.missingStudies(project).some(study => study.kind === kind);
+        const textOf = one => JSON.stringify(one && { ...one, steady: null });
+        const before = textOf(this.cut?.trial ?? null);
+        const steady = isSeen ? this.steadyOf(clip.item.mediaId, fx) : null;
+        let trial = null;
+        if (isSeen && clip.layer.main) {
+            const { start, length } = VideoForgeProject.placeOfItem(this.project, clip.item.id);
+            trial = { start, end: start + length, fx, steady };
+        } else if (isSeen) trial = { id: clip.item.id, fx, steady };
+        if (this.cut && before !== textOf(trial)) {
+            this.cut.trial = this.cut.layers.trial = trial;
+            if (!this.playing && this.ready && this.frames && player.edited) this.cut.show(this.position);
+        }
+        return isSeen;
+    },
+
+    /** Add or remove an effect of a clip. The clip is selected, so its settings are seen. */
+    keepEffect(kind, isOn = true, id = this.effectClip?.item.id) {
+        if (!this.canEdit()) return;
+        if (!id) return showToast(this.empty ? 'Add a video to the timeline first.' : 'Effects work on video clips. Click one in the timeline first.');
+        this.tryEffect(null);
+        const { KINDS } = VideoForgeEffects;
+        const { item } = VideoForgeProject.find(this.project, id);
+        const old = isOn && KINDS[kind].look && (item.effects || []).find(effect => KINDS[effect.kind].look);
+        if (!this.apply((isOn ? VideoForgeProject.addEffect : VideoForgeProject.removeEffect)(this.project, id, kind))) return;
+        if (isOn) this.select(id);
+        if (old) showToast(`${KINDS[kind].name} took the place of ${KINDS[old.kind].name}`);
+        if (isOn) panels.bring('properties');
+    },
+
+    setEffect(kind, changes, again = false) {
+        if (!this.canEdit() || !this.chosen) return;
+        const { item } = this.chosen;
+        const { project, problem } = VideoForgeProject.setEffect(this.project, item.id, kind, changes, again);
+        if (!again || problem || project !== this.project) return this.apply({ project, problem });
+        // The same part once more: forget what was found
+        const { in: from, out } = item.effects.find(effect => effect.kind === kind);
+        const forget = one => ({ ...one, studies: (one.studies || []).filter(study => !(study.mediaId === item.mediaId && study.kind === kind && study.in === from && study.out === out)) });
+        this.change(VideoForgeProject.everywhere(this.history, forget));
+    },
+
+    effectsForAll() {
+        if (!this.canEdit() || !this.chosen) return;
+        const { count, left, ...edit } = VideoForgeProject.copyEffects(this.project, this.chosen.item.id);
+        const more = left ? ` ${left === 1 ? 'One clip is' : `${left} clips are`} locked or HDR and stayed as before.` : '';
+        if (this.apply(edit)) showToast(`${count === 1 ? 'One more clip has' : `${count} more clips have`} these effects now.${more}`);
+        else if (!edit.problem) showToast(`All clips have these effects already.${more}`);
+    },
+
+    /** A study is done. It belongs to the file, so it is no step, and undo does not lose it. */
+    learn(mediaId, study) {
+        const add = project => VideoForgeProject.addStudy(project, mediaId, study);
+        const history = VideoForgeProject.everywhere(this.history, add);
+        if (this.changing || this.trimming || this.moving) { // the end of the drag shows it
+            this.history = history;
+            if (this.changing) this.changing.start = add(this.changing.start);
+            this.onChange();
+        } else this.change(history);
     },
 
     /** What is seen of a file, as the player needs it: see cut-player.js. */
@@ -540,12 +633,13 @@ const editor = {
         const parts = partsOf(this.project);
         const layers = this.layersText();
         const before = this.project;
+        if (this.cut) this.cut.trial = this.cut.layers.trial = null;
         this.history = history;
         if (!VideoForgeProject.find(this.project, this.selected)) this.selected = null;
         if (this.ready && player.edited) {
             const { playing } = this;
             const moved = position !== this.position;
-            if (partsOf(this.project) !== parts) {
+            if (partsOf(this.project) !== parts && !this.showEffects()) {
                 if (playing) this.cut.stop();
                 this.setParts();
                 this.finished = false;
@@ -564,7 +658,7 @@ const editor = {
     /** The layers as text to compare. onlyPlaces: not how they look, which the player can change while it plays. */
     layersText(onlyPlaces = false, project = this.project) {
         const places = ({ id, mediaId, inFrame, outFrame, start, crop, turn }) => ({ id, mediaId, inFrame, outFrame, start, crop, turn });
-        return JSON.stringify(project.layers.map(({ id, main, hidden, muted, items }) => [id, hidden, muted, main ? [] : onlyPlaces ? items.map(places) : items]));
+        return JSON.stringify([(project.studies || []).length, ...project.layers.map(({ id, main, hidden, muted, items }) => [id, hidden, muted, main ? [] : onlyPlaces ? items.map(places) : items])]);
     },
 
     /** Do an edit of project.js as one step. Says why if it is not possible. */
@@ -778,6 +872,7 @@ const editor = {
         if (project === this.project) return;
         this.history = VideoForgeProject.drag(this.history, project);
         if (!isPlace && player.edited) {
+            this.showEffects();
             this.setLayers();
             if (!this.playing && this.frames) this.cut.show(this.position);
         }

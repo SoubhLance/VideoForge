@@ -333,7 +333,7 @@ test('a project of the version before gets what it did not know', () => {
 
 test('the same file works in the page', () => {
     const context = vm.createContext({});
-    vm.runInContext(`${['fonts', 'project'].map(name => fs.readFileSync(path.join(__dirname, `../public/${name}.js`), 'utf8')).join('\n')}\nthis.result = VideoForgeProject.VERSION;`, context);
+    vm.runInContext(`${['fonts', 'effects', 'project'].map(name => fs.readFileSync(path.join(__dirname, `../public/${name}.js`), 'utf8')).join('\n')}\nthis.result = VideoForgeProject.VERSION;`, context);
     assert.equal(context.result, P.VERSION);
 });
 

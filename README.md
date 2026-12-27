@@ -44,6 +44,7 @@ No uploads, no cloud processing, no subscription — everything runs on your mac
 - **Shapes and Pen** — Draw a box, a circle or an arrow, or use the pen, whose lines join one drawing. They move, resize, turn and lock like a title
 - **Blur Box** — Hides a face or a number plate below it. It also covers the first and the last frame of its clip, and moves along when the clip below is cropped or turned. It does not follow what moves inside the video
 - **Colours** — A picker with gradients, Hex, RGB, CSS, HSL and HSB, an eyedropper, the main colours of the video and your saved ones. For titles it says if the words are easy to read there, and **Fix it** corrects them
+- **Effects** — The Effects panel, under View, repairs a clip or gives it a look: Fix faded colours, Light and colour, Sharpen, Steady, Warm film, Black and white, Sepia and Old tape. Point at one to try it, press **+** to keep it. Fix faded colours and Steady look at the whole clip once, while you go on working, and use the same correction from start to end. **Before and after** compares in the viewer. HDR videos cannot have effects
 - **Crop, Rotate and Black Borders** — Crop any clip with the handles, turn it in steps of 90 degrees, or let **Remove black borders** find the borders from several places in the clip. The crop is made before AI upscaling, so no time is spent on what is cut off
 - **Snapping** — Clips snap to the middle and the edges of the picture, and to the playhead and other clips in the timeline. Hold `Alt` to turn it off
 - **Movable Panels** — Drag Media, Export settings, Timeline and Queue to any side, make tabs, and resize them, by mouse or keyboard. View has the layouts Simple, Editing and Big timeline, and keeps one of your own
@@ -197,6 +198,8 @@ VideoForge/
 ├── preview.js             # Direct playback, on-demand conversion and timeline pictures
 ├── ai-tools.js            # Real-ESRGAN and FFmpeg downloads and file lists
 ├── security.js            # Request checks and content policy
+├── effect-export.js       # FFmpeg filters for the effects
+├── effect-study.js        # Looks at a whole clip, for Fix faded colours and Steady
 ├── preload.js             # Desktop bridge: import in place, folder dialog, history file
 ├── setup-tools.js         # Downloads Real-ESRGAN and FFmpeg into tools/
 ├── package.json
@@ -207,6 +210,10 @@ VideoForge/
 │   ├── player.js          # Playback of the original, and before/after
 │   ├── project.js         # The rules of cuts, used by the page and the server
 │   ├── editor.js          # The open edit: getting ready, every change and undo
+│   ├── effects.js         # What every effect does, for the preview and the export
+│   ├── effect-painter.js  # Shows the effects with the graphics card
+│   ├── effects-panel.js   # Effects panel, their settings, and Before and after
+│   ├── studies.js         # Lets the server look at whole clips, one after the other
 │   ├── cut-player.js      # Plays only the kept parts, frame by frame
 │   ├── layer-player.js    # Shows the layers while playing
 │   ├── text.js            # Draws a text, for the preview and the export

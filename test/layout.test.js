@@ -44,7 +44,7 @@ test('panels move, become tabs, close and come back where they were', () => {
 
 test('groups change places, and the timeline never lands at a side', () => {
     const { layout } = L.moveGroup(editing, 'left', 'right');
-    assert.deepEqual([layout.places.left.panels, layout.places.right.panels, layout.places.right.size], [['settings'], ['media'], 300]);
+    assert.deepEqual([layout.places.left.panels, layout.places.right.panels, layout.places.right.size], [['settings'], ['media', 'effects'], 300]);
     whole(layout);
     assert.match(L.moveGroup(editing, 'left', 'bottom').problem, /needs width/);
     assert.match(L.moveGroup(editing, 'bottom', 'right').problem, /needs width/);
@@ -81,12 +81,12 @@ test('a damaged layout is not used, and one of another version loses no panel', 
     ];
     for (const saved of damage) assert.equal(L.read(saved), null, JSON.stringify(saved));
     const newer = structuredClone(simple);
-    newer.places.right.panels.push('effects');
-    newer.places.right.active = 'effects';
+    newer.places.right.panels.push('markers');
+    newer.places.right.active = 'markers';
     assert.ok(L.isSame(L.read(newer), simple));
     const older = structuredClone(simple);
     delete older.closed.media;
-    assert.deepEqual(L.read(older).closed, { media: 'left', properties: 'right' });
+    assert.deepEqual(L.read(older).closed, { media: 'left', effects: 'left', properties: 'right' });
 });
 
 test('large places give way in a small window, and too much does not fit', () => {

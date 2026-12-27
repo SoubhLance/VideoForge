@@ -13,6 +13,7 @@ const SNAP_DISTANCE = 8; // pixels from which a dragged clip jumps to an edge or
 const TIMELINE_SIDE = 8; // room beside the first and the last frame for the handle of the playhead. Also in styles.css.
 
 const timeline = {
+    hadProperties: false,
     scale: 0,
     fitted: true,   // the scale follows the window
     fitFor: 0,      // seconds that fill the view then. An edit does not change the scale.
@@ -267,6 +268,10 @@ const timeline = {
             const name = clip.media ? VideoForgeProject.nameOf(clip.item, clip.media) : editor.current.name;
             entry.name.textContent = note + name;
             entry.length.textContent = length;
+            const count = clip.item?.effects?.length || 0;
+            entry.count.hidden = !count;
+            entry.count.lastChild.textContent = count;
+            if (count) node.setAttribute('aria-label', `${node.getAttribute('aria-label')}, ${count} ${count === 1 ? 'effect' : 'effects'}`);
             node.title = clip.layer ? `${name}. Drag to move. Ctrl+Left and Ctrl+Right also move the selected clip.` : editor.project && list.length > 1 ? `${name}. Drag to move. Ctrl+Left and Ctrl+Right also move the selected clip.` : '';
             // The name stays in view when the start of the clip is not
             const hidden = Math.max(0, $('tlView').scrollLeft - TIMELINE_SIDE - left);
@@ -293,8 +298,9 @@ const timeline = {
     makeClip(id) {
         const entry = {
             pictures: el('div', { className: 'clip-pictures' }), damage: el('div'), label: el('div', { className: 'clip-label' }), name: el('span'), length: el('span', { className: 'num' }), images: new Map(),
+            count: el('span', { className: 'clip-count' }, this.icon('M4 8h9M17 8h3M15 5.5v5M4 16h3M11 16h9M9 13.5v5', 14), ''),
         };
-        entry.label.append(entry.name, entry.length);
+        entry.label.append(entry.name, entry.length, entry.count);
         entry.node = el('div', { className: 'clip' }, entry.pictures, entry.damage, entry.label);
         entry.node.dataset.clip = id;
         if (id !== 'file') {
@@ -465,9 +471,10 @@ const timeline = {
     showLayerButton() {
         const isOpen = editor.state !== 'none' && editor.state !== 'sound' && (editor.current?.info?.video || Boolean(editor.history));
         $('layerTools').hidden = !isOpen;
-        if ($('tracks').classList.contains('layered') === editor.layered) return;
+        if ($('tracks').classList.contains('layered') === editor.layered && this.hadProperties === editor.hasProperties) return;
         $('tracks').classList.toggle('layered', editor.layered);
-        panels.render(); // it is higher with layers
+        this.hadProperties = editor.hasProperties;
+        panels.render(); // it is higher with layers, and Properties open with the first layer or effect
     },
 
     /** The names on the left and a lane for each layer. Without layers there is only the lane of the video. */
@@ -1054,8 +1061,11 @@ for (const [id, action] of Object.entries({
 })) $(id).addEventListener('click', action);
 
 editor.onChange = () => {
+    studies.update();
     timeline.changed();
     properties.render();
+    effectsPanel.render();
+    beforeAfter.render();
     cropper.render();
     projectChanged();
 };
@@ -1063,6 +1073,8 @@ editor.onMove = () => {
     timeline.follow();
     timeline.renderPlayhead();
     properties.renderBox();
+    effectsPanel.follow();
+    beforeAfter.render();
     cropper.follow();
 };
 timeline.showTools();

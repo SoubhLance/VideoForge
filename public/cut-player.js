@@ -8,7 +8,8 @@
  *
  * Parts can come from different files. A source is { key, url, num, den, frames, fit }: its rate, its
  * number of frames, and its place in the picture of a join, or null if it is the only file. view: what is seen of it,
- * { part: { x, y, width, height } as shares of the picture, turn }, or null for all of it.
+ * { part: { x, y, width, height } as shares of the picture, turn }, or null for all of it. fx: what its effects do, or
+ * null, and steady: the study that one of them needs. See effect-painter.js.
  *
  * Other layers are drawn together with each picture, see layer-player.js. If they have a sound of their
  * own, sound-player.js plays everything that is heard. Then the players here are silent and follow its clock.
@@ -25,6 +26,8 @@ class CutPlayer {
         this.looking = null; // promise while frames are being looked up
         this.picture = canvas.getContext('2d', { alpha: false });
         this.hidden = false; // the main video is not seen, only the layers
+        this.trial = null;   // an effect that is only tried: { start, end: places of the main video, or id: a clip on top, fx, steady }
+        this.split = null;   // before and after: how far the line is from the left of the picture, 0 to 1
         this.hearing = 'own'; // the sound of the video itself, 'none', or 'mixed' by the mixer
         this.fps = { num: 25, den: 1 }; // of the timeline
         this.layers = new LayerPlayer(canvas, { onProblem: source => this.fail(source), onLevel: () => events.onSlow?.() });
@@ -128,8 +131,9 @@ class CutPlayer {
         return { picture, frame: Math.round(picture.timestamp * num / den / 1e6) };
     }
 
-    /** Draw what is seen of a picture into a box. */
-    static paint(pen, picture, view, x, y, width, height) {
+    /** Draw what is seen of a picture into a box. effect: see effect-painter.js, or null. */
+    static paint(pen, picture, view, x, y, width, height, effect = null) {
+        if (effect?.fx) return CutPlayer.paint(pen, EffectPainter.paint(picture, view, effect), view && { part: { x: 0, y: 0, width: 1, height: 1 }, turn: view.turn }, x, y, width, height);
         if (!view) return pen.drawImage(picture, x, y, width, height);
         const { part, turn } = view;
         const [wide, high] = [picture.displayWidth ?? picture.width, picture.displayHeight ?? picture.height];
@@ -141,8 +145,8 @@ class CutPlayer {
         pen.restore();
     }
 
-    /** place: of the timeline, to draw the layers too. Returns false if one of them is not ready, then nothing changes. */
-    draw(picture, { fit, view }, place = null) {
+    /** place: of the timeline, to draw the layers too. frame: its number in the file. Returns false if a layer is not ready, then nothing changes. */
+    draw(picture, { fit, view, fx = null, steady = null }, place = null, frame = 0) {
         const layers = place === null ? [] : this.layers.pictures(place);
         if (!layers) return false;
         const { displayWidth, displayHeight } = picture;
@@ -151,7 +155,19 @@ class CutPlayer {
         const hidden = this.hidden && place !== null;
         if (fit || hidden) this.picture.clearRect(0, 0, size.width, size.height); // black, because the canvas has no alpha
         this.layers.draw(this.picture, layers, true);
-        if (!hidden) CutPlayer.paint(this.picture, picture, view, x, y, width, height);
+        if (!hidden) {
+            const { trial } = this;
+            const effect = trial && place !== null && place >= trial.start && place < trial.end ? { ...trial, frame } : { fx, steady, frame };
+            CutPlayer.paint(this.picture, picture, view, x, y, width, height, effect);
+            if (this.split !== null && effect.fx) {
+                this.picture.save();
+                this.picture.beginPath();
+                this.picture.rect(0, 0, size.width * this.split, size.height);
+                this.picture.clip();
+                CutPlayer.paint(this.picture, picture, view, x, y, width, height);
+                this.picture.restore();
+            }
+        }
         this.layers.draw(this.picture, layers, false);
         return true;
     }
@@ -208,7 +224,7 @@ class CutPlayer {
                 if (turn !== this.turn) return;
                 if (right) {
                     const { picture } = CutPlayer.grab(slot.video, slot.source);
-                    this.draw(picture, next.source, next.place);
+                    this.draw(picture, next.source, next.place, next.frame);
                     picture.close();
                 }
                 if (this.wanted !== next) continue;
@@ -274,7 +290,7 @@ class CutPlayer {
             last = frame;
             this.position = Math.min(part.placeOf(frame), part.start + part.length - 1);
             this.layers.follow(this.position);
-            this.draw(picture, source, this.position);
+            this.draw(picture, source, this.position, frame);
             this.events.onFrame(this.position);
         };
         /** Planned ahead on the clock of the sound, so a busy page cannot make it late. */

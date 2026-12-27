@@ -14,6 +14,7 @@ const os = require('os');
 const path = require('path');
 const ffmpeg = require('fluent-ffmpeg');
 const { place, seen, isCut, roomyCrop } = require('./public/project');
+const { colourFilters } = require('./effect-export');
 const { roomFilters, trimFilters } = require('./crop');
 const control = require('./job-control');
 const paths = require('./paths');
@@ -598,7 +599,7 @@ async function mixChunk(job, ffmpegPath, look, chunk, size, session) {
     const mixer = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostdin', ...inputs.flatMap(dir => ['-start_number', first, '-i', `${dir}/%08d.png`]),
         '-filter_complex', [
             inputs.length === 1 ? `[0:v]${resize}` : `[0:v]${resize}[ai];[1:v]${resize}[plain];[ai][plain]mix=inputs=2:weights='${look.ai} ${100 - look.ai}':scale=0.01`,
-            ...(fit ? ['setsar=1', placeFilter(fit)] : []), 'format=rgb24',
+            ...colourFilters(view, chunk.dir, { inside: true }), ...(fit ? ['setsar=1', placeFilter(fit)] : []), 'format=rgb24',
         ].join(','),
         '-fps_mode', 'passthrough', '-c:v', 'png', '-compression_level', '1', '-start_number', first, 'mixed/%08d.png'],
     { cwd: chunk.dir, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -853,7 +854,7 @@ function createEnlarger(job, options, { gpu = createLock(), session = { closed: 
             const chunk = await readChunk(frames, path.join(piece.dir, `chunk${index}`), named + 1, chunkFrames(roomyCrop(piece.map.source, piece.view.crop), model.modelScale(scale)));
             control.throwIfCancelled(job);
             if (!chunk) break;
-            if (isCut(piece.view)) chunk.segment = { source: piece.map.source, view: piece.view };
+            if (isCut(piece.view) || piece.view.fx) chunk.segment = { source: piece.map.source, view: piece.view };
             named += chunk.names.length;
             keepPlain(chunk, look);
             await gpu(() => upscaleChunk(job, ai, model, scale, chunk, state));

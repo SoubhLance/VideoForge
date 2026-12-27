@@ -18,10 +18,11 @@ const { sampleAt, secondsAt, parseRate } = require('./frame-map');
 const { saveSound, soundInput } = require('./cut-sound');
 const { encoderOptions } = require('./encoders');
 const { viewFilters } = require('./crop');
+const { steadyFilters, colourFilters } = require('./effect-export');
 const { REPORT_EVERY, lengthOf, anyOf, readings, pictureInput, firstFrame, readKept, expectedFrames, keptDamage, layerReaders } = require('./cut-export');
 
 /*
- * join: { parts: see placedParts() in project.js, files: Map of media id → { file: { inputPath, inputExt }, map },
+ * join: { parts: see placedParts() in project.js, files: Map of media id → { file: { inputPath, inputExt }, map, studies: see project.js },
  *         size: { width, height } of the result, picture: 'fit', 'fill' or 'stretch', fps, sound: { sampleRate, layout, channels } or null }
  */
 const totalOf = ({ parts }) => parts.reduce((sum, { length }) => sum + length, 0);
@@ -62,7 +63,7 @@ function coloursOf({ size: { height }, fps }) {
 }
 
 /** Filters that give the pictures of a piece the rate, size and colours of the result. */
-function evenPictures(join, piece, source, after) {
+function evenPictures(join, piece, source, after, dir) {
     const at = placeOf(join, source, piece.view);
     const { num, den } = parseRate(join.fps);
     const [from, to] = piece.step;
@@ -71,9 +72,10 @@ function evenPictures(join, piece, source, after) {
         `settb=${den}/${num}`, `setpts='ceil((${piece.shift}+N*${from})/${to})'`, `fps=${join.fps}:start_time=0`,
         `tpad=stop_mode=clone:stop=${Math.ceil(from / to) + 2}`,
     ];
+    const colours = colourFilters(piece.view, dir, { matrix: source.matrix }); // from here on it is RGB, if there are any
     const size = [
-        ...viewFilters(piece.view),
-        `scale=${at.width}:${at.height}:flags=bicubic+accurate_rnd:in_color_matrix=${source.matrix}:out_color_matrix=${coloursOf(join).matrix}:out_range=tv`,
+        ...viewFilters(piece.view), ...colours,
+        `scale=${at.width}:${at.height}:flags=bicubic+accurate_rnd${colours.length ? '' : `:in_color_matrix=${source.matrix}`}:out_color_matrix=${coloursOf(join).matrix}:out_range=tv`,
         'format=yuv420p', 'setsar=1', placeFilter(at), ...after,
     ];
     // The resize is the slow part, so it never works on repeated pictures
@@ -110,9 +112,10 @@ async function readInto(writer, job, join, pieces, layers, { ffmpegPath, dir, fi
     writer.proc.stdin.on('error', () => {}); // its exit code says why
     for (const [i, piece] of pieces.entries()) {
         control.throwIfCancelled(job);
-        const { file, map } = join.files.get(piece.mediaId);
+        const { file, map, studies } = join.files.get(piece.mediaId);
+        const folder = path.join(dir, `piece${i}`);
         const { inputs, outputs, graph } = pictureInput(file, map, piece.clips, {
-            filters: { perClip, after: evenPictures(join, piece, map.source, after) }, every: REPORT_EVERY, alone: true, dir: path.join(dir, `piece${i}`),
+            filters: { perClip, lead: (clips, own) => steadyFilters(piece.view, studies, clips, own), after: evenPictures(join, piece, map.source, after, folder) }, every: REPORT_EVERY, alone: true, dir: folder,
         });
         const reader = run(job, ffmpegPath, ['-hide_banner', '-nostats', '-v', 'level+info', '-nostdin', '-progress', 'pipe:2', ...inputs, ...outputs, ...graph,
             '-map', '[v]', '-fps_mode', 'passthrough', '-c:v', 'rawvideo', '-f', 'rawvideo', 'pipe:1'], { stdio: ['ignore', layers ? 'pipe' : writer.proc.stdin, 'pipe'] });
@@ -239,14 +242,14 @@ async function aiJoin(job, join, options) {
     }
     async function* readers(onStart) {
         for (const [i, piece] of pieces.entries()) {
-            const { file, map } = files.get(piece.mediaId);
+            const { file, map, studies } = files.get(piece.mediaId);
             const last = lengthOf(piece.clips) - 1;
             let n = 0;
             const repeat = () => {
                 const place = placeIn(piece, n);
                 return (n++ === last ? piece.length : placeIn(piece, n)) - place; // 0: left out, before the AI works on it
             };
-            for await (const reading of readKept(job, map, piece.clips, { ...options, file, view: piece.view, dir: path.join(options.dir, `piece${i}`) }, onStart)) yield { ...reading, segment: piece.segment, repeat };
+            for await (const reading of readKept(job, map, piece.clips, { ...options, file, view: piece.view, studies, dir: path.join(options.dir, `piece${i}`) }, onStart)) yield { ...reading, segment: piece.segment, repeat };
         }
     }
     return {

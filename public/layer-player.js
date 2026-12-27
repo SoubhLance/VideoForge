@@ -42,6 +42,10 @@ class LayerPlayer {
 
     setTexts(texts) { this.texts = texts; }
 
+    /** Before and after, and an effect that is tried: see cut-player.js. */
+    split = null;
+    trial = null;
+
     active(place) { return this.clips.filter(({ start, length }) => place >= start && place < start + length).slice(0, LayerPlayer.MOST); }
     /** More clips at once than the player can show. */
     get tooMany() { return this.clips.filter(({ start, length }) => this.place >= start && this.place < start + length).length > LayerPlayer.MOST; }
@@ -77,7 +81,7 @@ class LayerPlayer {
         if (slot.video.playbackRate !== 1) slot.video.playbackRate = 1;
         if (slot.state === 'running') slot.from = -1;
         slot.state = 'free';
-        slot.spare.push(...slot.pictures.splice(0).map(({ canvas }) => canvas));
+        for (const { canvas, plain } of slot.pictures.splice(0)) slot.spare.push(canvas, ...(plain ? [plain] : []));
     }
 
     free(slot) {
@@ -135,14 +139,22 @@ class LayerPlayer {
         const part = view ? { width: view.part.width * picture.displayWidth, height: view.part.height * picture.displayHeight } : { width: picture.displayWidth, height: picture.displayHeight };
         const [ownWidth, ownHeight] = view?.turn % 180 ? [part.height, part.width] : [part.width, part.height];
         const scale = Math.min(1, width / ownWidth) * (this.playing && this.level ? 0.5 : 1);
-        const canvas = slot.pictures.length >= LayerPlayer.KEPT ? slot.pictures.shift().canvas : slot.spare.pop() || document.createElement('canvas');
+        if (slot.pictures.length >= LayerPlayer.KEPT) {
+            const { canvas, plain } = slot.pictures.shift();
+            slot.spare.push(canvas, ...(plain ? [plain] : []));
+        }
         const size = { width: Math.max(2, Math.round(ownWidth * scale)), height: Math.max(2, Math.round(ownHeight * scale)) };
-        if (canvas.width !== size.width || canvas.height !== size.height) Object.assign(canvas, size);
-        const pen = canvas.getContext('2d');
-        pen.imageSmoothingQuality = this.playing ? 'medium' : 'high';
-        pen.clearRect(0, 0, size.width, size.height);
-        CutPlayer.paint(pen, picture, view, 0, 0, size.width, size.height);
-        slot.pictures.push({ frame, canvas });
+        const paint = (effect) => {
+            const canvas = slot.spare.pop() || document.createElement('canvas');
+            if (canvas.width !== size.width || canvas.height !== size.height) Object.assign(canvas, size);
+            const pen = canvas.getContext('2d');
+            pen.imageSmoothingQuality = this.playing ? 'medium' : 'high';
+            pen.clearRect(0, 0, size.width, size.height);
+            CutPlayer.paint(pen, picture, view, 0, 0, size.width, size.height, effect);
+            return canvas;
+        };
+        const { fx = null, steady = null } = this.trial?.id === slot.clip.id ? this.trial : slot.clip.source;
+        slot.pictures.push({ frame, canvas: paint({ fx, steady, frame }), plain: fx && this.split !== null ? paint(null) : null });
     }
 
     // ─── Pictures for a place ───────────────────────────────────────
@@ -150,7 +162,7 @@ class LayerPlayer {
     nearest(slot, place) {
         const wanted = this.frameAt(slot.clip, place);
         const awayOf = frame => (frame === wanted ? 0 : frame < wanted ? place - slot.clip.placeOf(frame + 1) + 1 : slot.clip.placeOf(frame) - place);
-        return slot.pictures.map(({ canvas, frame }) => ({ canvas, away: awayOf(frame) })).reduce((best, one) => (best && best.away <= one.away ? best : one), null);
+        return slot.pictures.map(({ canvas, plain, frame }) => ({ canvas, plain, away: awayOf(frame) })).reduce((best, one) => (best && best.away <= one.away ? best : one), null);
     }
 
     /** What belongs to a place, front first: [{ clip, canvas }]. null: a layer is not there yet. */
@@ -165,7 +177,7 @@ class LayerPlayer {
                 return null;
             }
             worst = Math.max(worst, best.away);
-            found.push({ clip, canvas: best.canvas });
+            found.push({ clip, canvas: best.canvas, plain: best.plain });
         }
         if (found.length) this.judge(true);
         this.stats.worst = Math.max(this.stats.worst, worst);
@@ -188,7 +200,7 @@ class LayerPlayer {
 
     /** Draw the layers behind or in front of the main video. */
     draw(pen, found, behind) {
-        for (const { clip, canvas, isText } of found.filter(one => one.clip.behind === behind).reverse()) {
+        for (const { clip, canvas, plain, isText } of found.filter(one => one.clip.behind === behind).reverse()) {
             if (isText) {
                 if (this.watch?.id === clip.item.id) this.watch.take(this.canvas);
                 if (VideoForgeProject.isBlur(clip.item)) {
@@ -200,18 +212,27 @@ class LayerPlayer {
                 continue;
             }
             const { width, height, x, y, angle, radius, opacity } = VideoForgeProject.placeLayer(this.canvas, clip.media, clip.item);
-            pen.save();
-            pen.globalAlpha = opacity;
-            pen.imageSmoothingQuality = 'high';
-            pen.translate(x + width / 2, y + height / 2);
-            if (angle) pen.rotate(angle * Math.PI / 180);
-            if (radius) {
-                pen.beginPath();
-                pen.roundRect(-width / 2, -height / 2, width, height, radius);
-                pen.clip();
+            // Before and after: the left side of the line shows the clip without its effects
+            const line = plain && this.split !== null ? this.split * this.canvas.width : 0;
+            for (const [one, from, to] of line ? [[plain, 0, line], [canvas, line, this.canvas.width]] : [[canvas]]) {
+                pen.save();
+                if (line) {
+                    pen.beginPath();
+                    pen.rect(from, 0, to - from, this.canvas.height);
+                    pen.clip();
+                }
+                pen.globalAlpha = opacity;
+                pen.imageSmoothingQuality = 'high';
+                pen.translate(x + width / 2, y + height / 2);
+                if (angle) pen.rotate(angle * Math.PI / 180);
+                if (radius) {
+                    pen.beginPath();
+                    pen.roundRect(-width / 2, -height / 2, width, height, radius);
+                    pen.clip();
+                }
+                pen.drawImage(one, -width / 2, -height / 2, width, height);
+                pen.restore();
             }
-            pen.drawImage(canvas, -width / 2, -height / 2, width, height);
-            pen.restore();
         }
     }
 

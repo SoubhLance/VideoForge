@@ -49,6 +49,7 @@ const viewer = {
         $('viewHand').setAttribute('aria-pressed', this.hand && canMove);
         $('preview').classList.toggle('hand', this.hand && canMove);
         properties.renderBox();
+        beforeAfter.render();
         tools.render();
     },
 
@@ -151,6 +152,8 @@ $('preview').addEventListener('wheel', (e) => {
     if (e.deltaY) viewer.step(e.deltaY < 0 ? 1 : -1);
 }, { passive: false });
 
-new ResizeObserver(() => viewer.render()).observe($('preview'));
-new MutationObserver(() => viewer.render()).observe($('cutView'), { attributes: true, attributeFilter: ['width', 'height', 'hidden'] });
+document.addEventListener('DOMContentLoaded', () => { // the first answer can come before the other files are there
+    new ResizeObserver(() => viewer.render()).observe($('preview'));
+    new MutationObserver(() => viewer.render()).observe($('cutView'), { attributes: true, attributeFilter: ['width', 'height', 'hidden'] });
+});
 video.addEventListener('resize', () => viewer.render());

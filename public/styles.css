@@ -215,6 +215,33 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
 .media-add { position: absolute; top: 4px; right: 4px; width: 30px; height: 30px; border-radius: 7px; background: rgba(6, 10, 13, .82); color: #fff; display: grid; place-items: center; }
 .media-add:hover { background: var(--selected); }
 
+/* Effects. The cards are the ones of Media. */
+.effects .scales { flex: 1; }
+.effects .scales button { flex: 1; }
+.effects .media-list { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 14px 10px; }
+.effects .media-card.wide { grid-column: 1 / -1; }
+.effects .media-picture { height: 84px; }
+.effects .wide .media-picture { height: 118px; }
+.effects .media-picture canvas { display: block; width: 100%; height: 100%; }
+.effect-add[data-on="true"] { color: var(--ok); }
+#effectHint { margin: 14px 0 0; }
+.clip.taking::after { content: ''; position: absolute; z-index: 1; inset: 0; border: 2px solid #fff; border-radius: 7px; }
+.clip-label .clip-count { flex: none; display: flex; align-items: center; gap: 4px; margin-left: 2px; padding-left: 7px; border-left: 1px solid rgba(255, 255, 255, .3); font-variant-numeric: tabular-nums; }
+.effect { padding: 8px 0; border-top: 1px solid var(--line); }
+.effect-head { display: flex; align-items: center; }
+.effect-head b { flex: 1; min-width: 0; }
+.effect.off .effect-head b, .effect.off .prop-volume { opacity: .55; }
+.effect .prop-volume { min-height: 32px; }
+.effect .prop-volume > span:first-child { width: 74px; color: var(--mute); }
+.effect .btn { height: 32px; }
+.effect p { margin: 4px 0 6px; }
+.study-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; color: var(--mute); }
+.study-line span { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.study-line .btn { flex: none; background: var(--raised); }
+.study-bar { height: 4px; margin: 4px 0; border-radius: 2px; background: var(--line); overflow: hidden; }
+.study-bar div { height: 100%; background: var(--accent); }
+#effectsForAll { width: 100%; }
+
 /* Preview */
 .viewer-row { position: relative; flex: 1; min-height: 0; display: flex; gap: 8px; }
 .tool-strip { flex: none; width: 48px; padding: 4px; display: flex; flex-direction: column; gap: 4px; border-radius: 12px; background: var(--panel); overflow: hidden auto; }
@@ -290,6 +317,13 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
 }
 .compare:has(input:focus-visible) .split span { outline: 3px solid var(--accent); outline-offset: 3px; }
 .compare input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; }
+.effect-split { position: absolute; --split: 50%; }
+.effect-split:has(input:focus-visible) .split span { outline: 3px solid var(--accent); outline-offset: 3px; }
+.effect-split input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; appearance: none; }
+.effect-split input::-webkit-slider-thumb { appearance: none; width: 1px; height: 100%; }
+.preview.hand .effect-split input, .preview.drawing .effect-split input { pointer-events: none; }
+.before-button { position: absolute; right: 14px; bottom: 14px; display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 14px; border-radius: 9px; background: rgba(6, 10, 13, .82); color: #fff; font-weight: 600; }
+.before-button:hover, .before-button[aria-pressed="true"] { background: var(--selected); color: var(--on-selected); }
 .tag { position: absolute; top: 14px; pointer-events: none; padding: 8px 12px; border-radius: 10px; background: rgba(6, 10, 13, .78); color: #fff; }
 .tag b, .tag > span { display: block; }
 .tag > span { color: #c3ccd2; font-variant-numeric: tabular-nums; }

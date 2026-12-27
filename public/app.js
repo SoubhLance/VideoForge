@@ -584,7 +584,7 @@ function exportRequest() {
         encoder: usesCpu() ? 'cpu' : 'gpu',
         deinterlace: options.deinterlace,
         // Without any cut, the export is the one of a file that was never edited
-        ...(editor.edited || editor.framed ? { project: editor.project } : {}),
+        ...(editor.edited || editor.framed ? { project: VideoForgeProject.tidy(editor.project) } : {}),
         ...(editor.joined || (editor.edited && editor.layered) ? { files: Object.fromEntries(editor.allUsed.map(({ mediaId, id }) => [mediaId, id])) } : {}),
         ...(upscale
             ? { upscale: true, aiUpscale: true, ...aiRequest() }

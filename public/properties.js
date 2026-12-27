@@ -54,7 +54,7 @@ const properties = {
     // ─── Show ───────────────────────────────────────────────────────
     render() {
         const { chosen } = editor;
-        const isShown = editor.ready && editor.layered && chosen;
+        const isShown = editor.ready && chosen && (editor.layered || chosen.item.effects);
         $('propEmpty').hidden = Boolean(isShown);
         $('propBody').hidden = !isShown;
         if (isShown) {
@@ -62,6 +62,7 @@ const properties = {
             const { layers } = editor.project;
             const kind = layer.main ? 'main' : VideoForgeProject.isBlur(item) ? 'blur' : layer.type;
             $('propName').textContent = $('propName').title = VideoForgeProject.nameOf(item, media);
+            $('propUp').hidden = $('propDown').hidden = !editor.layered;
             $('propUp').disabled = layer.locked || layers[0] === layer;
             $('propDown').disabled = layer.locked || layers.at(-1) === layer;
             for (const node of $('propBody').querySelectorAll('[data-for]')) node.hidden = !node.dataset.for.split(' ').includes(kind);
@@ -90,6 +91,7 @@ const properties = {
                 }
             }
         }
+        clipEffects.render();
         paintPanel.render();
         this.renderBox();
     },

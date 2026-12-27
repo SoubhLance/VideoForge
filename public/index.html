@@ -57,6 +57,18 @@
                 <template id="plusIcon"><svg class="icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg></template>
                 <template id="waveIcon"><svg class="icon media-wave" viewBox="0 0 108 72" aria-hidden="true"><path d="M12 32v8M20 26v20M28 18v36M36 28v16M44 12v48M52 22v28M60 30v12M68 16v40M76 24v24M84 29v14M92 20v32"></path></svg></template>
             </section>
+            <section class="media effects" id="effectsPanel" data-panel="effects" aria-label="Effects" hidden>
+                <div class="media-tools">
+                    <div class="scales" id="effectGroups" role="group" aria-label="Kind of effect">
+                        <button type="button" data-group="repair" aria-pressed="true">Repair</button>
+                        <button type="button" data-group="looks" aria-pressed="false">Looks</button>
+                    </div>
+                </div>
+                <div class="media-scroll">
+                    <div class="media-list" id="effectList" role="list"></div>
+                    <p class="small mute" id="effectHint"></p>
+                </div>
+            </section>
             </div>
             <div class="edge" data-edge="left" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Width of the panels on the left" title="Drag to resize" hidden></div>
             <div class="viewer" id="viewer">
@@ -111,6 +123,13 @@
                     <button type="button" class="box-corner" data-corner="-1 1" aria-label="Resize from the bottom left"></button>
                     <button type="button" class="box-corner" data-corner="1 1" aria-label="Resize from the bottom right"></button>
                 </div>
+                <div class="effect-split" id="effectSplit" hidden>
+                    <div class="split" aria-hidden="true"><span><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7l-5 5 5 5M15 7l5 5-5 5"></path></svg></span></div>
+                    <input type="range" id="effectRange" min="0" max="100" step="0.1" value="50" aria-label="Line between before and after">
+                    <div class="tag tag-left"><b>Before</b></div>
+                    <div class="tag tag-right"><b>After</b></div>
+                </div>
+                <button type="button" class="before-button" id="beforeBtn" aria-pressed="false" title="Compare with the clip without its effects. The export does not change." hidden><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4zM12 3v18"></path></svg>Before and after</button>
                 <div class="guide-line across" id="guideX" hidden></div>
                 <div class="guide-line" id="guideY" hidden></div>
                 <div class="aim" id="aim" role="application" tabindex="0" hidden></div>
@@ -300,6 +319,12 @@
                     </div>
                     <div class="props two" data-for="sound"><label class="prop"><span>Fade in</span><input type="text" data-look="fadeIn" aria-label="Fade in, in seconds" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Fade out</span><input type="text" data-look="fadeOut" aria-label="Fade out, in seconds" autocomplete="off" spellcheck="false"></label></div>
                 </fieldset>
+                <div id="propEffects" hidden>
+                    <fieldset id="propEffectFields">
+                        <div id="effectRows"></div>
+                        <button type="button" class="btn" id="effectsForAll">Use these on all clips</button>
+                    </fieldset>
+                </div>
             </div>
         </section>
         <section class="settings" id="settingsPanel" data-panel="settings" aria-label="Export settings">
@@ -428,12 +453,14 @@
     <script src="ui.js"></script>
     <script src="player.js"></script>
     <script src="fonts.js"></script>
+    <script src="effects.js"></script>
     <script src="project.js"></script>
     <script src="shape.js"></script>
     <script src="text.js"></script>
     <script src="colours.js"></script>
     <script src="meter.js"></script>
     <script src="mix.js"></script>
+    <script src="effect-painter.js"></script>
     <script src="layer-player.js"></script>
     <script src="sound-player.js"></script>
     <script src="cut-player.js"></script>
@@ -442,6 +469,8 @@
     <script src="timeline.js"></script>
     <script src="work.js"></script>
     <script src="media.js"></script>
+    <script src="studies.js"></script>
+    <script src="effects-panel.js"></script>
     <script src="viewer.js"></script>
     <script src="properties.js"></script>
     <script src="paint-panel.js"></script>
