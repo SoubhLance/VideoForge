@@ -8,7 +8,7 @@ const P = require('../public/project');
 const mix = require('../public/mix');
 const projectFile = require('../project-file');
 const mixer = require('../join-mixer');
-const { startServer, probe, root, breakEncoder } = require('./helpers');
+const { startServer, skipWithoutNvidia, probe, root, breakEncoder } = require('./helpers');
 const { VCD, makeClip, makeRestartingDisc } = require('./counter-clips');
 
 const facts = (more = {}) => ({ path: 'C:\\a.mpg', name: 'a.mpg', width: 352, height: 288, fps: '25/1', frames: 100, numbering: 'a', hasSound: true, sampleRate: 44100, channels: 2, layout: 'stereo', size: 1, modified: 1, ...more });
@@ -195,7 +195,7 @@ function made(clips, joins = []) {
 
 async function exported(project, ids, options = {}, state = 'done') {
     const { id } = await server.convert(Object.values(ids)[0], { newJob: true, encoder: 'cpu', quality: 'high', ...options, project, files: ids });
-    const job = await server.waitFor(id, ['done', 'error'], 60000);
+    const job = await server.waitFor(id, ['done', 'error']);
     assert.equal(job.status, state, job.errorDetail || job.error);
     return job;
 }
@@ -323,7 +323,7 @@ test('the AI makes the same joins, with a Look and with a layer', async () => {
     compare(project, before.outputPath, result.outputPath, 5);
     const layered = P.addShape(project, 'box', {}, 0).project;
     const text = await server.convert(Object.values(ids)[0], { newJob: true, encoder: 'cpu', ...options, look: 'natural', project: P.setLook(P.addLayer(project, 'm1', 0).project, `i${project.nextId}`, { w: 10 }).project, files: ids });
-    const job = await server.waitFor(text.id, ['done', 'error'], 60000);
+    const job = await server.waitFor(text.id, ['done', 'error']);
     assert.equal(job.status, 'done', job.errorDetail || job.error);
     assert.equal(pictures(job.outputPath).frames.length, P.totalFrames(project));
     assert.ok(layered);
@@ -339,7 +339,7 @@ test('50 clips with 49 joins', async () => {
 });
 
 test('when the graphics encoder fails, the processor makes the same joins', async (t) => {
-    if (!(await server.ready()).encoders.includes('NVENC H.264')) return t.skip('no NVENC');
+    if (skipWithoutNvidia(t, await server.ready())) return;
     t.mock.property(mixer.limits, 'memoryBytes', 0);
     const { plain, project, files: ids } = MANY();
     const before = await exported(plain, ids);

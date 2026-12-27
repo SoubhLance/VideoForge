@@ -81,6 +81,11 @@ async function saveSound(job, ffmpegPath, source, parts, file, watch = control.n
                     for (let place = from; place < to; place += SILENCE.length) await write(SILENCE.subarray(0, Math.min(to - place, SILENCE.length)), place + move);
                 }
                 if (left.length && await counter.done !== 0) throw new Error(`Reading the sound failed: ${counter.startError?.message || lastLine(counter.output)}`);
+                if (reader.proc.exitCode !== null) {
+                    // It has ended, but its pipe only closes when nothing is left in it. Without this, an export could wait here forever.
+                    reader.proc.stdout.unpipe();
+                    reader.proc.stdout.resume();
+                }
                 if (reader.proc.exitCode !== null && await readerFailed) throw new Error(`Reading the sound failed: ${reader.startError?.message || lastLine(reader.output)}`);
             } finally {
                 await Promise.all([stop(reader), stop(counter)]);

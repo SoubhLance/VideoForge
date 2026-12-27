@@ -34,12 +34,12 @@ VideoForge is now a video editor. It still opens old VCD, DVD and camcorder file
 
 ## Downloads
 
-| File | What it is | Size | SHA-256 |
-|---|---|---|---|
-| `VideoForge.Setup.2.0.0.exe` | Installer | 228.0 MB | `f31969ea15a166baa5b0ddd9e6977d8dbdb566a82bbeebec13c682c608fad2a5` |
-| `VideoForge.2.0.0.exe` | Portable, runs without installing | 211.4 MB | `15932f8a81d989f92906a59a074456e249cfa8e8b4306bffea7fd954a71f1f08` |
+| File | What it is | Size |
+|---|---|---|
+| `VideoForge.Setup.2.0.0.exe` | Installer | 228 MB |
+| `VideoForge.2.0.0.exe` | Portable, runs without installing | 211 MB |
 
-Check a download in PowerShell with `Get-FileHash "VideoForge.Setup.2.0.0.exe"`.
+The SHA-256 sums of both files are on the [release page](https://github.com/SoubhLance/VideoForge/releases). To check a download, compare its sum with the output of `Get-FileHash "VideoForge.Setup.2.0.0.exe"` in PowerShell.
 
 VideoForge is free under the MIT License. It includes FFmpeg 9.0.2 as a separate program under the GNU GPL v3, [source code](https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz). All licenses are in **Help > Licenses**.
 

@@ -77,7 +77,7 @@ function made(names, layers = []) {
 async function exported({ project, files: ids }, options = {}) {
     assert.equal(P.validate(project), null);
     const { id } = await server.convert(ids.m1, { newJob: true, encoder: 'cpu', quality: 'high', ...options, project, files: ids });
-    const job = await server.waitFor(id, ['done', 'error'], 60000);
+    const job = await server.waitFor(id, ['done', 'error']);
     assert.equal(job.status, 'done', job.errorDetail || job.error);
     const video = probe(job.outputPath).streams.find(({ codec_type: type }) => type === 'video');
     const data = pixels(job.outputPath);

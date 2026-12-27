@@ -8,7 +8,7 @@ const { execFileSync, spawnSync } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { startServer, probe, isRunning, root, breakEncoder, breakPreview, breakPacketTime } = require('./helpers');
+const { startServer, skipWithoutNvidia, probe, isRunning, root, breakEncoder, breakPreview, breakPacketTime } = require('./helpers');
 const { chooseEncoders } = require('../encoders');
 
 let server, encoders;
@@ -289,7 +289,7 @@ test('H.264 up to 4096, HEVC above, CPU last', () => {
 });
 
 test('exports report the encoder that was used', async (t) => {
-    if (!encoders.length) return t.skip('no NVENC on this PC');
+    if (skipWithoutNvidia(t, { encoders })) return;
     const hd = await exportFile(make('hd.mp4', '-f', 'lavfi', '-i', 'testsrc2=s=1920x1080:d=0.5', ...X264), {});
     assert.equal(hd.job.encoder, 'NVENC H.264');
     assert.equal(hd.video.codec_name, 'h264');
@@ -302,7 +302,7 @@ test('exports report the encoder that was used', async (t) => {
 });
 
 test('a failing GPU encode falls back to the CPU', async (t) => {
-    if (!encoders.length) return t.skip('no NVENC on this PC');
+    if (skipWithoutNvidia(t, { encoders })) return;
     breakEncoder('h264_nvenc');
     const { job } = await exportFile(server.makeClip({ seconds: 2 }), {});
     breakEncoder(null);

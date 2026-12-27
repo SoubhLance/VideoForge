@@ -68,6 +68,7 @@ async function main() {
             fs.writeFileSync(path.join(results, 'app.png'), Buffer.from(data, 'base64'));
         };
         try {
+            await until('the page', () => run('typeof ai !== "undefined" && document.readyState === "complete"'), 60);
             await until('the GPU check', () => run('!ai.checking && Boolean(ai.encoders)'), 120);
             await wait(500); // the page asks for the status a few times per second
             const state = JSON.parse(await run(`JSON.stringify({
@@ -82,7 +83,7 @@ async function main() {
             const { nodeId } = await send('DOM.querySelector', { nodeId: root.nodeId, selector: '#fileInput' });
             await send('DOM.setFileInputFiles', { nodeId, files: [path.resolve(clip)] });
             await until('the import', () => run('Boolean(file) && video.readyState >= 2'), 60);
-            await until('the timeline', () => run(`[...$('frames').children].filter(p => p.naturalWidth).length === TIMELINE_FRAMES`), 60);
+            await until('the timeline', () => run('Boolean(editor.ready) && editor.frames > 0'), 60);
 
             await run(`$('exportBtn').click()`);
             const job = await until('the export', () => run(`(() => {

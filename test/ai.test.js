@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { execFileSync, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const { startServer, probe, root, breakEncoder, breakPacketTime } = require('./helpers');
+const { startServer, skipWithoutNvidia, probe, root, breakEncoder, breakPacketTime } = require('./helpers');
 const { makeClip, readFrames } = require('./counter-clips');
 const P = require('../public/project');
 const { packMoves } = require('../public/effects');
@@ -32,7 +32,7 @@ const framesOf = (file) => Number(execFileSync('ffprobe', ['-v', 'error', '-coun
 async function upscale(file, options = {}, state = 'done') {
     const { id } = server.app.importFile(file);
     await server.convert(id, { upscale: true, upscaleMode: '2x', aiModel: 'animation', ...options });
-    const job = await server.waitFor(id, ['done', 'error'], 60000);
+    const job = await server.waitFor(id, ['done', 'error']);
     assert.equal(job.status, state, job.error);
     assert.ok(!fs.existsSync(path.join(server.workDir, 'temp', id)), 'temp frames are gone');
     return { job, video: state === 'done' && probe(job.outputPath).streams.find(s => s.codec_type === 'video') };
@@ -282,7 +282,12 @@ test('if reading stops in the middle, the job goes on after the damage', async (
     const { id } = server.app.importFile(mpeg('stops.mpg'));
     await server.convert(id, { upscale: true, aiModel: 'animation', outputName: 'stops' });
     const frames = path.join(server.workDir, 'temp', id, '0', 'in');
-    while (!fs.existsSync(frames) || fs.readdirSync(frames).length < 5) await new Promise(r => setTimeout(r, 2));
+    const hasSome = () => fs.existsSync(frames) && fs.readdirSync(frames).length >= 5;
+    while (!hasSome()) { // on a slow PC, the AI can be done with these frames before they are seen here
+        const { status } = server.app.jobs.get(id);
+        assert.ok(['queued', 'converting'].includes(status), `the export ended too early: ${status}`);
+        await new Promise(r => setTimeout(r, 2));
+    }
     server.spawned.findLast(p => p.spawnargs.includes('image2pipe') && p.spawnargs.includes('pipe:1')).kill('SIGKILL');
     const job = await server.waitFor(id, ['done', 'error']);
     assert.equal(job.status, 'done', job.error);
@@ -363,7 +368,7 @@ test('the encoder choice works for AI and normal exports', async (t) => {
     assert.equal((await server.waitFor(id, ['done', 'error'])).encoder, 'CPU H.264');
     await assert.rejects(server.convert(id, { encoder: 'x' }), /Invalid encoder/);
 
-    if (!(await server.ready()).encoders.length) return t.skip('no NVENC on this PC');
+    if (skipWithoutNvidia(t, await server.ready())) return;
     assert.equal((await upscale(clip, { encoder: 'gpu' })).job.encoder, 'NVENC H.264');
     breakEncoder('h264_nvenc');
     const fallback = await upscale(clip, { encoder: 'gpu' });
@@ -455,7 +460,7 @@ test('every frame is mixed with itself: plain, cut and moved, rotated', async ()
     const make = async (file, look, more = {}) => {
         const given = file === plain && more.project ? id : server.app.importFile(file).id;
         const started = await server.convert(given, { newJob: true, encoder: 'cpu', quality: 'high', upscale: true, upscaleMode: '2x', aiModel: 'best', look, ...more });
-        const job = await server.waitFor(started.id, ['done', 'error'], 60000);
+        const job = await server.waitFor(started.id, ['done', 'error']);
         assert.equal(job.status, 'done', job.errorDetail);
         return job.outputPath;
     };

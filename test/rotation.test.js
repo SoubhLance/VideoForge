@@ -79,7 +79,7 @@ function projectOf(info, parts) {
 
 async function convert(id, options) {
     const started = await server.convert(id, { newJob: true, encoder: 'cpu', quality: 'high', ...options });
-    const job = await server.waitFor(started.id, ['done', 'error'], 60000);
+    const job = await server.waitFor(started.id, ['done', 'error']);
     assert.equal(job.status, 'done', job.errorDetail);
     return job.outputPath;
 }

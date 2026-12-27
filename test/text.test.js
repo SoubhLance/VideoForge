@@ -201,7 +201,7 @@ async function exported(project, pictures, points, more = {}) {
     const texts = {};
     for (const [id, one] of Object.entries(pictures)) texts[id] = await send(one);
     const { id } = await server.api('/api/convert', { ...body, texts });
-    const job = await server.waitFor(id, ['done', 'error'], 60000);
+    const job = await server.waitFor(id, ['done', 'error']);
     assert.equal(job.status, 'done', job.errorDetail);
     const raw = execFileSync('ffmpeg', ['-v', 'error', '-i', path.join(server.exportDir, job.outputFileName), '-vf', 'extractplanes=y', '-f', 'rawvideo', '-'], { maxBuffer: 1e9 });
     const { width, height } = first.draw.frame;

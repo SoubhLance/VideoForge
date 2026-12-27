@@ -160,7 +160,7 @@ for (const [what, { plain, moved, ai, when }] of Object.entries(HANGS)) {
         hangWhen(); // the queue goes on
         Object.assign(control.limits, limits);
         const again = await server.convert(opened.id, options);
-        assert.equal((await server.waitFor(again.id, ['done', 'error'], 60000)).status, 'done');
+        assert.equal((await server.waitFor(again.id, ['done', 'error'])).status, 'done');
         assertClean();
     });
 }
@@ -195,6 +195,28 @@ test('a hang while a file is prepared for editing is stopped as well', async () 
     const info = await until(async () => { const state = await server.api(`/api/edit/${id}`); return state.state === 'error' && state; });
     assert.match(info.error, /preview copy made no progress/);
     assertClean();
+});
+
+test('a reader that has ended with unread sound does not hold an export forever', async () => {
+    // The second program has enough after its first bytes, while more of the first one waits in the pipe. On a slow PC this happens by itself.
+    hangWhen((name, args) => (args.includes('-copyts') && args.includes('pipe:0')
+        ? 'process.stdin.once("data", () => { process.stdin.pause(); setTimeout(() => process.stdout.write(Buffer.alloc(4000)), 700); }); setInterval(() => {}, 1000)'
+        : 'process.stdout.write(Buffer.alloc(350000))'));
+    const file = path.join(root, 'unread.pcm');
+    const source = { sampleRate: 44100, channels: 2, layout: 'stereo', num: 25, den: 1 };
+    const saved = cutSound.saveSound({}, 'ffmpeg', source, [{ input: [], start: 0, end: 1, ranges: [{ first: 0, length: 1000, at: 0 }] }], file);
+    const limit = new Promise((resolve, reject) => { setTimeout(reject, 15000, new Error('it still waits')).unref(); });
+    assert.equal(await Promise.race([saved, limit]), file);
+    assert.equal(fs.statSync(file).size, 4000);
+});
+
+test('a job that does not end after a cancel or a safety stop is given up', async () => {
+    control.limits.endMs = 200;
+    const never = new Promise(() => {});
+    await assert.rejects(control.finish({ cancelRequested: true }, never), control.CancelledError);
+    const stalled = new control.StalledError('no progress');
+    await assert.rejects(control.finish({ stalled }, never), stalled);
+    assert.equal(await control.finish({}, new Promise(resolve => setTimeout(resolve, 500, 'done'))), 'done'); // a job that goes on has no limit
 });
 
 test('too little space for the sound is said before anything is written', async () => {

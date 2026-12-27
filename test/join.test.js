@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const { execFileSync, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const { startServer, probe, root, breakEncoder } = require('./helpers');
+const { startServer, skipWithoutNvidia, probe, root, breakEncoder } = require('./helpers');
 const { VCD, DVD, makeClip, makeRestartingDisc, readFrames, readBeeps } = require('./counter-clips');
 const { placeOf } = require('../cut-join');
 const { outputSize } = require('../ai-upscaler');
@@ -83,7 +83,7 @@ function join(...clips) {
 
 async function exportJoin({ project, files }, options = {}) {
     const started = await server.convert(Object.values(files)[0], { newJob: true, encoder: 'cpu', ...options, project, files });
-    const job = await server.waitFor(started.id, ['done', 'error'], 60000);
+    const job = await server.waitFor(started.id, ['done', 'error']);
     assert.equal(job.status, 'done', job.errorDetail);
     return job;
 }
@@ -148,7 +148,7 @@ test('clips of every size, shape, rate and sound are joined in every order', asy
 });
 
 test('the GPU gives the same, and the CPU takes over if it fails', async (t) => {
-    if (!status.encoders.includes('NVENC H.264')) return t.skip('needs NVENC');
+    if (skipWithoutNvidia(t, status)) return;
     const joined = join(...ORDERS[1]);
     const job = await exportJoin(joined, { encoder: 'gpu' });
     assert.equal(job.encoder, 'NVENC H.264');

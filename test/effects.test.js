@@ -225,7 +225,7 @@ const decode = (name, frame, filters = []) => spawnSync('ffmpeg', ['-v', 'error'
 const start = (project, options = {}, main = 'patches', files = {}) => server.convert(media[main].id, { newJob: true, encoder: 'cpu', format: 'mkv', quality: 'high', ...options, project, files: { m1: media[main].id, ...files } });
 async function save(...args) {
     const { id } = await start(...args);
-    const job = await server.waitFor(id, ['done', 'error'], 60000);
+    const job = await server.waitFor(id, ['done', 'error']);
     assert.equal(job.status, 'done', job.errorDetail || job.error);
     return job.outputPath;
 }
@@ -299,7 +299,7 @@ test('a queued export keeps the effects that it was started with, and a missing 
     const project = withStudy(does(P.addEffect(base(), 'i3', 'fix')));
     const first = start(project);
     project.layers[0].items[0].effects[0].strength = 0; // the user goes on
-    const job = await server.waitFor((await first).id, ['done', 'error'], 60000);
+    const job = await server.waitFor((await first).id, ['done', 'error']);
     assertColours(job.outputPath, { fix: { ...FOUND, strength: 70 } }, 'queued');
     await assert.rejects(start(does(P.addEffect(base(), 'i3', 'fix'))), /still looking/);
     const unknown = does(P.addEffect(base(), 'i3', 'bw'));

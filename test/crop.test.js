@@ -78,7 +78,7 @@ function edit(clips, output = {}) {
 
 async function save({ project, files }, options = {}) {
     const started = await server.convert(files.m1, { newJob: true, encoder: 'cpu', format: 'mkv', quality: 'high', ...options, project, files });
-    const job = await server.waitFor(started.id, ['done', 'error'], 60000);
+    const job = await server.waitFor(started.id, ['done', 'error']);
     assert.equal(job.status, 'done', job.errorDetail || job.error);
     return job.outputPath;
 }

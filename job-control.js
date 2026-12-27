@@ -47,7 +47,7 @@ function cancelAll() {
 
 // ─── Safety stop ────────────────────────────────────────────────────
 // Without any progress for this long, a job is stopped. AI can need minutes for its first frame.
-const limits = { stallMs: 3 * 60 * 1000, aiStallMs: 15 * 60 * 1000, bytesPerMs: 10000 }; // changed by the tests
+const limits = { stallMs: 3 * 60 * 1000, aiStallMs: 15 * 60 * 1000, bytesPerMs: 10000, endMs: 30 * 1000 }; // changed by the tests
 
 /**
  * Stop a job that makes no progress. what: 'export' or 'preview copy', for the message.
@@ -83,6 +83,32 @@ function watchStall(job, { what, limitMs = limits.stallMs, size = () => 0 }) {
         end() { clearInterval(timer); },
     };
 }
+
+/**
+ * Wait for the work of a job. After a cancel or a safety stop its programs are gone, so it has to end soon.
+ * If it does not, it is given up after a while: a job must never stay open and block the ones behind it.
+ */
+async function finish(job, work) {
+    let timer;
+    let waited = 0;
+    const tick = Math.max(20, Math.min(500, limits.endMs / 10));
+    const givenUp = new Promise((resolve, reject) => {
+        timer = setInterval(() => {
+            if (!job.cancelRequested && !job.stalled) return;
+            waited += tick;
+            if (waited < limits.endMs) return;
+            console.error('[Job] Its programs were stopped, but it did not end. It was given up.');
+            killAll(job);
+            reject(job.cancelRequested ? new CancelledError() : job.stalled);
+        }, tick);
+    });
+    try {
+        return await Promise.race([work, givenUp]);
+    } finally {
+        clearInterval(timer);
+    }
+}
+
 const noWatch = { progress() {}, allow() {}, end() {} };
 
-module.exports = { CancelledError, StalledError, throwIfCancelled, track, trackCommand, cancel, cancelAll, watchStall, noWatch, limits };
+module.exports = { CancelledError, StalledError, throwIfCancelled, track, trackCommand, cancel, cancelAll, watchStall, finish, noWatch, limits };

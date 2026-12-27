@@ -388,10 +388,10 @@ function startEdit(job, forceCopy) {
         try {
             control.throwIfCancelled(task);
             edit.state = 'running';
-            edit.map = await (images.isImage(job.inputExt) ? images : previewCopy).prepare(task, {
+            edit.map = await control.finish(task, (images.isImage(job.inputExt) ? images : previewCopy).prepare(task, {
                 ffmpegPath: ffmpegBinary, dir: PREVIEW_DIR, keepKeys: editKeysInUse(), forceCopy, watch,
                 onProgress: (progress) => { edit.progress = progress; },
-            });
+            }));
             edit.hdr = !edit.map.source.isImage && (await aiUpscaler.probeSource(job.inputPath)).hdr;
             edit.state = 'ready';
         } catch (err) {
@@ -414,7 +414,7 @@ function startSound(job) {
         try {
             control.throwIfCancelled(task);
             sound.state = 'running';
-            Object.assign(sound, await prepareSound(task, job.edit?.map || null, { ffmpegPath: ffmpegBinary, dir: PREVIEW_DIR, keepKeys: editKeysInUse(), watch }), { state: 'ready' });
+            Object.assign(sound, await control.finish(task, prepareSound(task, job.edit?.map || null, { ffmpegPath: ffmpegBinary, dir: PREVIEW_DIR, keepKeys: editKeysInUse(), watch })), { state: 'ready' });
         } catch (err) {
             sound.state = 'error';
             sound.error = plainReason((task.stalled || err).message, job, '');
@@ -1337,10 +1337,12 @@ async function runJob(job, partPath, encode) {
     job.startedAt = Date.now();
     unfinished.begin(partPath);
     try {
-        await encode();
+        await control.finish(job, encode());
         control.throwIfCancelled(job);
     } catch (error) {
         const err = job.stalled || error;
+        if (job.cutDir) storage.discardPart(job.cutDir); // only if the export was given up
+        job.cutDir = null;
         storage.discardPart(partPath);
         unfinished.end(partPath);
         if (job.cancelRequested) return markCancelled(job);

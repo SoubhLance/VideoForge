@@ -130,6 +130,7 @@ test('playing and converting do not wait, there is progress, and it can be cance
     await server.convert(id, { format: 'mp3' });
     const seen = new Set();
     while (server.app.jobs.get(id).status !== 'done') {
+        assert.ok(['queued', 'converting'].includes(server.app.jobs.get(id).status), server.app.jobs.get(id).error);
         seen.add((await server.api(`/api/edit/${id}`)).state);
         await new Promise(resolve => setTimeout(resolve, 5));
     }

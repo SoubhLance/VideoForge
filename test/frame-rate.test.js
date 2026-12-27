@@ -43,7 +43,7 @@ const both = () => {
 async function exported(project, options = {}) {
     const [first] = P.usedMedia(project); // like the page
     const { id } = await server.convert(files[first.name].id, { newJob: true, encoder: 'cpu', project, files: Object.fromEntries(project.media.map(({ id: key, name }) => [key, files[name].id])), ...options });
-    const job = await server.waitFor(id, ['done', 'error'], 60000);
+    const job = await server.waitFor(id, ['done', 'error']);
     assert.equal(job.status, 'done', job.errorDetail || job.error);
     return job.outputPath;
 }

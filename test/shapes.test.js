@@ -204,7 +204,7 @@ after(() => { encodeLossless(false); return server.close(); });
 const read = (file) => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-'], { maxBuffer: 1e9 });
 async function exported(project) {
     const { id } = await server.api('/api/convert', { id: main.id, newJob: true, encoder: 'cpu', project, files: { m1: main.id } });
-    const job = await server.waitFor(id, ['done', 'error'], 60000);
+    const job = await server.waitFor(id, ['done', 'error']);
     assert.equal(job.status, 'done', job.errorDetail);
     return read(path.join(server.exportDir, job.outputFileName));
 }

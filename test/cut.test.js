@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const { startServer, probe, root, breakEncoder } = require('./helpers');
+const { startServer, skipWithoutNvidia, probe, root, breakEncoder } = require('./helpers');
 const { VCD, DVD, makeClip, makeRestartingDisc, readFrames, readBeeps, pictureSums } = require('./counter-clips');
 const { exportCut, keptDamage } = require('../cut-export');
 const P = require('../public/project');
@@ -40,7 +40,7 @@ async function open(source) {
         if (info.state === 'ready') {
             const video = info.direct ? source : path.join(server.workDir, 'previews', `${server.app.jobs.get(id).edit.map.key}.mp4`);
             const whole = info.hasSound ? await server.convert(id, { newJob: true, encoder: 'cpu', quality: 'low' }) : null;
-            const beeps = whole && readBeeps((await server.waitFor(whole.id, ['done'], 60000)).outputPath);
+            const beeps = whole && readBeeps((await server.waitFor(whole.id, ['done'])).outputPath);
             return { id, info, video, beeps, project: P.create({ ...info, name: path.basename(source), path: source }) };
         }
         assert.ok(['waiting', 'running'].includes(info.state), info.error);
@@ -72,7 +72,7 @@ function arrange(project, parts) {
 
 async function exportProject({ id }, project, options = {}) {
     const started = await server.convert(id, { newJob: true, encoder: 'cpu', ...options, project });
-    const job = await server.waitFor(started.id, ['done', 'error'], 60000);
+    const job = await server.waitFor(started.id, ['done', 'error']);
     assert.equal(job.status, 'done', job.errorDetail);
     assert.deepEqual(fs.readdirSync(path.join(server.workDir, 'temp')).filter(name => name.startsWith('cut-')), []);
     return job;
@@ -161,7 +161,7 @@ test('a clip that is moved and moved back gives the export from before', async (
     assert.deepEqual(await run(back), await run(before));
 });
 
-test('every format takes moved clips, also after the GPU failed', async () => {
+test('every format takes moved clips, also after the GPU failed', async (t) => {
     const opened = await open(clips.vcd);
     const parts = [[290, 320], [20, 60]];
     const project = arrange(opened.project, parts);
@@ -171,7 +171,7 @@ test('every format takes moved clips, also after the GPU failed', async () => {
         assert.deepEqual(readFrames((await exportProject(opened, project, { format, quality: 'low' })).outputPath), expected, format);
     }
     for (const format of ['mp3', 'gif']) await exportProject(opened, project, { format });
-    if (!status.encoders.includes('NVENC H.264')) return;
+    if (!status.encoders.includes('NVENC H.264')) return t.diagnostic('the part with the GPU needs an NVIDIA GPU');
     check(await exportProject(opened, project, { encoder: 'gpu' }), opened, parts);
     breakEncoder('h264_nvenc');
     try {
@@ -206,7 +206,7 @@ test('every format can be cut', async () => {
 });
 
 test('the GPU exports the same frames', async (t) => {
-    if (!status.encoders.includes('NVENC H.264')) return t.skip('needs NVENC');
+    if (skipWithoutNvidia(t, status)) return;
     const opened = await open(clips.dvd);
     const job = await exportProject(opened, keep(opened.project, CASES.dvd[1]), { encoder: 'gpu' });
     assert.equal(job.encoder, 'NVENC H.264');
@@ -214,7 +214,7 @@ test('the GPU exports the same frames', async (t) => {
 });
 
 test('the CPU takes over if the GPU fails in a cut export', async (t) => {
-    if (!status.encoders.includes('NVENC H.264')) return t.skip('needs NVENC');
+    if (skipWithoutNvidia(t, status)) return;
     breakEncoder('h264_nvenc');
     try {
         const opened = await open(clips.vcd);

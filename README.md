@@ -189,7 +189,7 @@ npm run dev
 
 Open **http://localhost:3000** in your browser.
 
-To run the desktop app instead, use `npm run electron`. To build the Windows installer and the portable app, use `npm run dist`. They end up in `dist/`. GitHub also builds it, installs it and tests it on every push to `main` and `v2.1`, and attaches it to the run.
+To run the desktop app instead, use `npm run electron`. To build the Windows installer and the portable app, use `npm run dist`. They end up in `dist/`. GitHub also builds both, installs and tests the installer on every push to `main` and for every pull request into `main`, and attaches them to the run.
 
 **Windows is supported. The macOS version is untested**, and its build only starts by hand.
 
