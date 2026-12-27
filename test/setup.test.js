@@ -1,4 +1,5 @@
 /** setup-tools.js against a small local download. Nothing comes from the internet. */
+require('./guard');
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('child_process');

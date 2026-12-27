@@ -68,12 +68,36 @@ function openPopup(anchor, node) {
     const at = anchor.getBoundingClientRect();
     const { width, height } = node.getBoundingClientRect();
     node.style.left = `${Math.max(10, Math.min(at.left, innerWidth - width - 10))}px`;
-    node.style.top = `${at.bottom + 4 + height < innerHeight ? at.bottom + 4 : at.top - height - 4}px`;
+    node.style.top = `${at.bottom + 4 + height < innerHeight ? at.bottom + 4 : Math.max(10, at.top - height - 4)}px`;
     anchor.setAttribute('aria-expanded', 'true');
     popup = { node, anchor };
 }
 
-/** items: { label, action, checked } or null for a line */
+/**
+ * Fit a long list to the room: below its button, or beside the panel if there is not enough. It never covers the nodes of clear.
+ * most: its height.
+ */
+function fitPopup(clear, most) {
+    if (!popup) return;
+    const { node, anchor } = popup;
+    const at = anchor.getBoundingClientRect();
+    const boxes = clear.filter(one => one.offsetParent).map(one => one.getBoundingClientRect());
+    node.style.maxHeight = `${most}px`;
+    const { width, height } = node.getBoundingClientRect();
+    const isAcross = (left, box) => box.left < left + width && box.right > left;
+    const left = Math.max(10, Math.min(at.left, innerWidth - width - 10));
+    const floor = Math.min(innerHeight - 10, ...boxes.filter(box => isAcross(left, box) && box.bottom > at.bottom).map(box => box.top - 6));
+    const room = floor - at.bottom - 4;
+    if (room >= Math.min(height, 160)) {
+        Object.assign(node.style, { left: `${left}px`, top: `${at.bottom + 4}px`, maxHeight: `${Math.min(most, room)}px` });
+        return;
+    }
+    const panel = (anchor.closest('.place') || anchor).getBoundingClientRect();
+    const beside = panel.left - width - 8 >= 10 ? panel.left - width - 8 : Math.min(innerWidth - width - 10, panel.right + 8);
+    Object.assign(node.style, { left: `${beside}px`, top: `${Math.max(10, Math.min(at.top, innerHeight - height - 10))}px` });
+}
+
+/** items: { label, action, keys: shortcut such as Ctrl+S, checked: one of several, ticked: on or off, disabled } or null for a line */
 function openMenu(anchor, items) {
     const menu = el('div', { role: 'menu' });
     for (const item of items) {
@@ -81,20 +105,30 @@ function openMenu(anchor, items) {
             menu.append(el('hr'));
             continue;
         }
-        const button = el('button', { type: 'button', textContent: item.label, role: 'checked' in item ? 'menuitemradio' : 'menuitem' });
-        if ('checked' in item) button.setAttribute('aria-checked', item.checked);
+        if (item.heading) {
+            menu.append(el('div', { className: 'menu-head', textContent: item.heading }));
+            continue;
+        }
+        const button = el('button', { type: 'button', textContent: item.label, disabled: Boolean(item.disabled), role: 'checked' in item ? 'menuitemradio' : 'ticked' in item ? 'menuitemcheckbox' : 'menuitem' });
+        if (item.keys) {
+            const keys = el('span', { className: 'keys', textContent: item.keys });
+            keys.setAttribute('aria-hidden', 'true'); // the next line says it to a screen reader
+            button.setAttribute('aria-keyshortcuts', item.keys.replace('Ctrl', 'Control').replace(/(Left|Right|Up|Down)$/, 'Arrow$1'));
+            button.append(keys);
+        }
+        if ('checked' in item || 'ticked' in item) button.setAttribute('aria-checked', item.checked ?? item.ticked);
         button.addEventListener('click', () => { closePopup(true); item.action(); });
         menu.append(button);
     }
     menu.addEventListener('keydown', (e) => {
-        const buttons = [...menu.querySelectorAll('button')];
+        const buttons = [...menu.querySelectorAll('button:enabled')];
         const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
         if (!step) return;
         e.preventDefault();
         buttons.at((buttons.indexOf(document.activeElement) + step) % buttons.length).focus();
     });
     openPopup(anchor, menu);
-    if (popup) menu.querySelector('button').focus();
+    if (popup) menu.querySelector('button:enabled').focus();
 }
 
 document.addEventListener('pointerdown', (e) => {
@@ -144,30 +178,26 @@ function ask(title, text, yes) {
     });
 }
 
-/** Asked by the desktop app when it is closed during an export. Resolves to true to quit. */
-function askToQuit(count) {
-    const text = count === 1
-        ? 'An export is still running. If you quit now, it is cancelled and its unfinished file is deleted.'
-        : `${count} exports are still running or waiting. If you quit now, they are cancelled and their unfinished files are deleted.`;
+/** Like ask(), for more answers. choices: { label, value, main }. Resolves to null if it is closed. */
+function choose(title, body, choices) {
     return new Promise((resolve) => {
-        openDialog('Quit VideoForge?', el('p', { textContent: text }), {
-            buttons: [{ label: 'Quit and cancel', action: () => resolve(true) }, { label: 'Keep working', main: true }],
-            onClose: () => resolve(false),
+        openDialog(title, typeof body === 'string' ? el('p', { textContent: body }) : body, {
+            buttons: choices.map(({ label, value, main }) => ({ label, main, action: () => resolve(value) })),
+            onClose: () => resolve(null),
         });
     });
 }
-window.videoforge?.onQuitQuestion(askToQuit);
 
 // ─── Messages ───────────────────────────────────────────────────────
 let toastTimer = null;
 
-function showToast(text, isError = false) {
+function showToast(text, isError = false, time = isError ? 8000 : 3000) {
     document.querySelector('.toast')?.remove();
     const toast = el('div', { className: `toast${isError ? ' bad' : ''}`, textContent: text, role: isError ? 'alert' : 'status', popover: 'manual' });
     document.body.append(toast);
     toast.showPopover(); // above open dialogs
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toast.remove(), isError ? 8000 : 3000);
+    toastTimer = setTimeout(() => toast.remove(), time);
 }
 const showError = (text) => showToast(text, true);
 

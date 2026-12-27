@@ -1,11 +1,13 @@
 name: Build Windows installer
 
-# Builds and tests the installer. It never publishes a release: the files are
-# only attached to the run.
+# Builds the installer and the portable app, and tests them. It never publishes a
+# release: the files are only attached to the run.
 on:
   workflow_dispatch:
   push:
-    branches: [main, v2.1]
+    branches: [main]
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
@@ -17,7 +19,7 @@ concurrency:
 jobs:
   build-windows:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     defaults:
       run:
         shell: pwsh
@@ -38,43 +40,58 @@ jobs:
       - name: Get FFmpeg, Real-ESRGAN and the models
         run: node setup-tools.js
 
-      # The runner has no GPU. Tests that need NVENC skip themselves, and the
-      # run fails if the list of skipped tests is not exactly the one below.
+      # The runner has no GPU. Tests that need an NVIDIA card skip themselves and say
+      # so. The run fails if a test is skipped for any other reason. Every test has a
+      # time limit, see "test" in package.json.
       - name: Run all tests
         shell: bash
+        timeout-minutes: 40
         run: |
           set -o pipefail
           npm test 2>&1 | tee tests.log
-          cat > expected.txt <<'LIST'
-          a failing GPU encode falls back to the CPU
-          exports report the encoder that was used
-          the encoder choice works for AI and normal exports
-          LIST
-          grep '^﹣' tests.log | sed -E 's/^﹣ (.*) \([0-9.]+ms\).*/\1/' | LC_ALL=C sort > skipped.txt || true
-          { echo '### Skipped tests, they need an NVIDIA GPU'; sed 's/^/- /' skipped.txt; } | tee -a "$GITHUB_STEP_SUMMARY"
-          diff expected.txt skipped.txt
+          grep -E '^\s*﹣' tests.log > skipped.txt || true
+          { echo '### Skipped tests, they need an NVIDIA GPU'; sed -E 's/^\s*﹣ (.*) \([0-9.]+ms\).*/- \1/' skipped.txt; } | tee -a "$GITHUB_STEP_SUMMARY"
+          if grep -vE '# needs an NVIDIA GPU\s*$' skipped.txt; then
+            echo '::error::These tests were skipped for another reason'
+            exit 1
+          fi
 
-      - name: Build the installer
-        run: npm run dist:installer -- --publish never
+      # The same command as for a release
+      - name: Build the installer and the portable app
+        timeout-minutes: 15
+        run: npm run dist -- --publish never
 
-      - name: Write the SHA-256 file
+      - name: Check the version and the files in the build
         run: |
-          $file = Get-Item 'dist/VideoForge Setup *.exe'
-          $line = "$((Get-FileHash $file).Hash.ToLower()) *$($file.Name)"
-          Set-Content "$($file.FullName).sha256" $line -Encoding ascii
-          "``$line``" >> $env:GITHUB_STEP_SUMMARY
+          $lines = node .github/scripts/check-build.js dist/win-unpacked
+          if ($LASTEXITCODE -ne 0) { throw 'The build is not the same as this checkout' }
+          $lines | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+
+      - name: Write the SHA-256 files
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          foreach ($name in "VideoForge Setup $version.exe", "VideoForge $version.exe") {
+            $file = Get-Item "dist/$name"
+            $line = "$((Get-FileHash $file).Hash.ToLower()) *$name"
+            Set-Content "$($file.FullName).sha256" $line -Encoding ascii
+            "``$line``" >> $env:GITHUB_STEP_SUMMARY
+          }
 
       - name: Install, and check the names
+        timeout-minutes: 15
         run: .github/scripts/test-installer.ps1 install
 
       - name: Use the installed app without FFmpeg on PATH
+        timeout-minutes: 15
         run: .github/scripts/test-installer.ps1 app
 
       - name: Uninstall, and check that the export stays
+        timeout-minutes: 15
         run: .github/scripts/test-installer.ps1 uninstall
 
       # With the real v1.0 installer, in its default folder and in another one
       - name: Update from v1.0, and check that every export survives
+        timeout-minutes: 15
         run: .github/scripts/test-installer.ps1 update
 
       - name: Upload the screenshots
@@ -87,12 +104,12 @@ jobs:
             test-results/update/app.png
           if-no-files-found: warn
 
-      # Only an installer that passed every check
-      - name: Upload the installer
+      # Only files that passed every check
+      - name: Upload the installer and the portable app
         uses: actions/upload-artifact@v7
         with:
           name: VideoForge-Windows-installer
           path: |
-            dist/VideoForge Setup *.exe
-            dist/VideoForge Setup *.exe.sha256
+            dist/VideoForge *.exe
+            dist/VideoForge *.exe.sha256
           if-no-files-found: error

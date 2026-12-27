@@ -5,6 +5,7 @@
  *
  * Run: npm test
  */
+require('./guard');
 const { test, beforeEach, after } = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('module');

@@ -72,15 +72,15 @@ test('recent files have keys, and the page never sees a path', async () => {
 });
 
 test('the version comes from package.json, and the lockfile agrees', async () => {
-    assert.equal(version, '2.0.0');
+    assert.equal(version, '2.2.4');
     const lock = require('../package-lock.json');
     assert.deepEqual([lock.version, lock.packages[''].version], [version, version]);
     const page = await (await get('/')).text();
-    assert.ok(page.includes(`Version ${version}, ${releaseName}`));
+    assert.ok(page.includes(`Version ${version} ${releaseName}`));
     assert.ok(!page.includes('%VERSION%'));
     assert.match(require('../package.json').build.nsis.artifactName, /\$\{version\}/);
     for (const file of ['afterPack.js', 'main.js', 'server.js', 'public/index.html', 'public/app.js']) {
-        assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), /(?<![\d.])[12]\.0\.0\b/, file);
+        assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), /(?<![\d.])(?:[12]\.0\.0|2\.2\.4)\b/, file);
     }
 });
 
@@ -88,7 +88,7 @@ test('About has all licenses, and system info has no names or folders', async ()
     const licenses = await (await get('/api/licenses')).text();
     for (const text of ['Copyright (c) 2026 Soubhik Sadhu', 'FFmpeg', 'Real-ESRGAN', 'SIL OPEN FONT LICENSE']) assert.ok(licenses.includes(text), text);
     const info = await (await get('/api/system-info')).text();
-    assert.ok(info.startsWith(`VideoForge ${version}, ${releaseName}`));
+    assert.ok(info.startsWith(`VideoForge ${version} ${releaseName}`));
     for (const name of [os.userInfo().username, os.hostname(), os.homedir()]) assert.ok(!info.includes(name));
     assert.equal((await fetch(`${server.base}/api/system-info`)).status, 403);
 });
@@ -118,10 +118,15 @@ test('the app has the name and ID of the installer, and no GPU name is written i
 
 test('the installer includes every file the app loads', () => {
     const { files } = require('../package.json').build;
-    for (const name of ['main.js', 'server.js']) {
+    // Also what these files load themselves
+    const loaded = new Set(['main.js', 'preload.js']);
+    for (const name of loaded) {
+        assert.ok(files.includes(name) || name.startsWith('public/'), name);
         const source = fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
-        for (const [, file] of source.matchAll(/require\('\.\/([\w-]+)'\)/g)) assert.ok(files.includes(`${file}.js`), file);
+        for (const [, file] of source.matchAll(/require\('\.\/([\w/-]+)'\)/g)) loaded.add(path.posix.join(path.posix.dirname(name), `${file}.js`));
     }
+    assert.ok(loaded.size > 20);
+    assert.ok(files.includes('public/**/*'));
     assert.ok(files.includes('LICENSE'));
     // Only named files of tools/, and no tests, docs, samples or pictures for this repo
     const { extraResources } = require('../package.json').build;

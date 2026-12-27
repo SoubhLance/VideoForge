@@ -4,7 +4,10 @@ const assert = require('node:assert/strict');
 const { execFileSync, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const { startServer, probe, root, breakEncoder, breakPacketTime } = require('./helpers');
+const { startServer, skipWithoutNvidia, probe, root, breakEncoder, breakPacketTime } = require('./helpers');
+const { makeClip, readFrames } = require('./counter-clips');
+const P = require('../public/project');
+const { packMoves } = require('../public/effects');
 
 let server, ai;
 before(async () => {
@@ -29,7 +32,7 @@ const framesOf = (file) => Number(execFileSync('ffprobe', ['-v', 'error', '-coun
 async function upscale(file, options = {}, state = 'done') {
     const { id } = server.app.importFile(file);
     await server.convert(id, { upscale: true, upscaleMode: '2x', aiModel: 'animation', ...options });
-    const job = await server.waitFor(id, ['done', 'error'], 60000);
+    const job = await server.waitFor(id, ['done', 'error']);
     assert.equal(job.status, state, job.error);
     assert.ok(!fs.existsSync(path.join(server.workDir, 'temp', id)), 'temp frames are gone');
     return { job, video: state === 'done' && probe(job.outputPath).streams.find(s => s.codec_type === 'video') };
@@ -279,7 +282,12 @@ test('if reading stops in the middle, the job goes on after the damage', async (
     const { id } = server.app.importFile(mpeg('stops.mpg'));
     await server.convert(id, { upscale: true, aiModel: 'animation', outputName: 'stops' });
     const frames = path.join(server.workDir, 'temp', id, '0', 'in');
-    while (!fs.existsSync(frames) || fs.readdirSync(frames).length < 5) await new Promise(r => setTimeout(r, 2));
+    const hasSome = () => fs.existsSync(frames) && fs.readdirSync(frames).length >= 5;
+    while (!hasSome()) { // on a slow PC, the AI can be done with these frames before they are seen here
+        const { status } = server.app.jobs.get(id);
+        assert.ok(['queued', 'converting'].includes(status), `the export ended too early: ${status}`);
+        await new Promise(r => setTimeout(r, 2));
+    }
     server.spawned.findLast(p => p.spawnargs.includes('image2pipe') && p.spawnargs.includes('pipe:1')).kill('SIGKILL');
     const job = await server.waitFor(id, ['done', 'error']);
     assert.equal(job.status, 'done', job.error);
@@ -360,7 +368,7 @@ test('the encoder choice works for AI and normal exports', async (t) => {
     assert.equal((await server.waitFor(id, ['done', 'error'])).encoder, 'CPU H.264');
     await assert.rejects(server.convert(id, { encoder: 'x' }), /Invalid encoder/);
 
-    if (!(await server.ready()).encoders.length) return t.skip('no NVENC on this PC');
+    if (skipWithoutNvidia(t, await server.ready())) return;
     assert.equal((await upscale(clip, { encoder: 'gpu' })).job.encoder, 'NVENC H.264');
     breakEncoder('h264_nvenc');
     const fallback = await upscale(clip, { encoder: 'gpu' });
@@ -426,6 +434,83 @@ test('a recording that starts in the middle of a sound packet keeps its sound', 
     assert.ok(Number(stderr.match(/mean_volume: (-?[\d.]+)/)?.[1]) > -40, stderr);
 });
 
+// ─── Look ───────────────────────────────────────────────────────────
+/** Brightness of the 24 blocks of every frame. In a counter clip they are dark or bright. */
+function blocksOf(file) {
+    const data = execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:v:0', '-vf', 'scale=8:8:flags=area,format=gray', '-f', 'rawvideo', '-'], { maxBuffer: 1e8 });
+    return Array.from({ length: data.length / 64 }, (_, n) => [...data.subarray(n * 64, n * 64 + 64)]);
+}
+const spread = (blocks) => Math.max(...blocks) - Math.min(...blocks);
+const numbers = (from, to) => Array.from({ length: to - from }, (_, i) => from + i);
+
+test('every frame is mixed with itself: plain, cut and moved, rotated', async () => {
+    const plain = await makeClip(path.join(root, 'look.mp4'), 0, 60, [25, 1], [...X264, '-crf', '12', '-c:a', 'aac']);
+    const rotated = path.join(root, 'look-rotated.mp4');
+    ffmpeg('-display_rotation', '90', '-i', plain, '-c', 'copy', rotated);
+
+    const { id } = server.app.importFile(plain);
+    await server.api(`/api/edit/${id}`, {});
+    let info;
+    do info = await server.api(`/api/edit/${id}`); while (['waiting', 'running'].includes(info.state));
+    const project = P.create({ ...info, name: 'x', path: 'x' });
+    const [item] = project.layers[0].items;
+    project.layers[0].items = [[40, 55], [5, 30]].map(([inFrame, outFrame], i) => ({ ...item, id: `i${3 + i}`, inFrame, outFrame }));
+    project.nextId = 5;
+
+    const make = async (file, look, more = {}) => {
+        const given = file === plain && more.project ? id : server.app.importFile(file).id;
+        const started = await server.convert(given, { newJob: true, encoder: 'cpu', quality: 'high', upscale: true, upscaleMode: '2x', aiModel: 'best', look, ...more });
+        const job = await server.waitFor(started.id, ['done', 'error']);
+        assert.equal(job.status, 'done', job.errorDetail);
+        return job.outputPath;
+    };
+    const cases = [[plain, {}, numbers(0, 60)], [plain, { project: P.normalize(project) }, [...numbers(40, 55), ...numbers(5, 30)]], [rotated, {}, numbers(0, 60)]];
+    for (const [file, more, expected] of cases) {
+        let output = await make(file, 'natural', more);
+        const { width, height } = probe(output).streams[0];
+        assert.deepEqual([width, height], file === rotated ? [576, 704] : [704, 576]);
+        if (file === rotated) {
+            const lying = path.join(root, 'look-lying.mkv');
+            ffmpeg('-i', output, '-vf', 'transpose=clock', '-c:v', 'ffv1', '-an', lying);
+            output = lying;
+        }
+        assert.deepEqual(readFrames(output), expected);
+    }
+
+    // With an AI that gives a negative, half and half is flat grey, but only if both are the same frame
+    on('negate');
+    try {
+        for (const [file, more, expected] of cases) {
+            const frames = blocksOf(await make(file, 'natural', more));
+            assert.equal(frames.length, expected.length);
+            const worst = Math.max(...frames.map(spread));
+            assert.ok(worst < 12, `not flat: ${worst}`);
+        }
+        const balanced = blocksOf(await make(plain, 'balanced')).map(spread);
+        assert.ok(balanced.every(value => value > 75 && value < 110), `${balanced}`);
+        assert.ok(blocksOf(await make(plain, 'sharp')).map(spread).every(value => value > 190));
+
+        const spreadOfPreview = async (look) => {
+            const { key, error } = (await linesOf(await compareFrame(id, { aiModel: 'best', look }))).at(-1);
+            assert.ok(key, error);
+            const file = path.join(root, 'look.jpg');
+            fs.writeFileSync(file, Buffer.from(await (await fetch(`${server.base}/api/compare/${id}/after?key=${encodeURIComponent(key)}`)).arrayBuffer()));
+            assert.equal(probe(file).streams[0].width, 704);
+            return spread(blocksOf(file)[0]);
+        };
+        assert.ok(await spreadOfPreview('natural') < 12);
+        assert.ok(await spreadOfPreview('sharp') > 190);
+    } finally {
+        off('negate');
+    }
+
+    // Animation has no look, and a request without one is as before there were looks
+    const pictures = (file) => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:v:0', '-f', 'md5', '-']).toString();
+    const [first, ...others] = [await make(plain, 'natural', { aiModel: 'animation' }), await make(plain, 'sharp', { aiModel: 'animation' }), await make(plain, undefined, { aiModel: 'animation' })].map(pictures);
+    for (const other of others) assert.equal(other, first);
+    await assert.rejects(server.convert(id, { newJob: true, upscale: true, look: 'x' }), /Invalid look/);
+});
+
 // ─── One frame, before and after ────────────────────────────────────
 const compareFrame = async (id, options = {}, signal) => {
     const res = await fetch(`${server.base}/api/compare`, {
@@ -460,6 +545,31 @@ test('compare gives the same frame before and after, and makes it once', async (
     assert.equal((await fetch(`${server.base}/api/compare/${id}/after?key=${encodeURIComponent(key)}`)).status, 404);
     assert.ok(!fs.existsSync(path.join(server.workDir, 'temp', `compare_${id}`)));
     for (const bad of [{ at: -1 }, { at: '1' }, { upscaleMode: '8x' }, { aiModel: 'x' }, { resolution: 'x' }]) assert.equal((await compareFrame(id, bad)).status, 400);
+});
+
+test('compare shows the effects of the clip, before and after', async () => {
+    const { id } = server.app.importFile(server.makeClip({ seconds: 2 }));
+    const steady = { kind: 'steady', on: true, strength: 100, in: 0, out: 50 };
+    const effects = [{ kind: 'bw', on: true, strength: 100 }, steady];
+    const studies = [{ kind: 'steady', in: 0, out: 50, path: packMoves(Array.from({ length: 50 }, (_, i) => [i === 25 ? 8 : 0, 0, 0])), width: 320, height: 240, fps: 25 }];
+    const seen = { joinSize: '640x480', effects, studies, frame: 25 };
+    const pictures = [];
+    for (const options of [{ joinSize: '640x480' }, seen, { ...seen, effects: effects.slice(0, 1) }]) {
+        const { key, error } = (await linesOf(await compareFrame(id, { ...options, at: 1.02 }))).at(-1);
+        assert.ok(key, error);
+        pictures.push(await Promise.all(['before', 'after'].map(async (side) => {
+            const file = path.join(root, `effect-${side}.jpg`);
+            fs.writeFileSync(file, Buffer.from(await (await fetch(`${server.base}/api/compare/${id}/${side}?key=${encodeURIComponent(key)}`)).arrayBuffer()));
+            return spawnSync('ffmpeg', ['-v', 'error', '-i', file, '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'], { maxBuffer: 1e8 }).stdout;
+        })));
+    }
+    const colour = data => data.reduce((sum, _, i) => sum + (i % 3 ? 0 : Math.abs(data[i] - data[i + 1]) + Math.abs(data[i + 1] - data[i + 2])), 0) / data.length;
+    for (const side of [0, 1]) {
+        assert.ok(colour(pictures[0][side]) > 10);
+        assert.ok(colour(pictures[1][side]) < 1, `${colour(pictures[1][side])}`);
+        assert.ok(!pictures[1][side].equals(pictures[2][side]), 'Steady changes the picture');
+    }
+    for (const bad of [{ effects: [{ kind: 'x' }] }, { effects: null }, { studies: [{}] }, { frame: -1 }, { joinSize: null }]) assert.equal((await compareFrame(id, { ...seen, ...bad })).status, 400);
 });
 
 test('compare waits for an AI export, and can be cancelled while it waits', async () => {

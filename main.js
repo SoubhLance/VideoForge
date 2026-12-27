@@ -1,10 +1,13 @@
-const { app, BrowserWindow, dialog, ipcMain, nativeTheme, Notification, session, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, nativeTheme, Notification, session, shell, screen } = require('electron');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const paths = require('./paths');
 const { TOKEN_HEADER } = require('./security');
 const { createRecent } = require('./recent');
+const processes = require('./processes');
+const { createProjects } = require('./project-session');
+const { releaseName } = require('./package.json');
 
 // Who we are, before anything uses it. The ID must be the appId in package.json, because
 // Windows matches the window, the shortcuts and the notifications by it.
@@ -43,6 +46,35 @@ const libraryFile = path.join(app.getPath('userData'), 'library.json');
 const recent = createRecent(path.join(app.getPath('userData'), 'recent.json'));
 
 let serverModule = null;
+const PROJECT_TYPE = [{ name: 'VideoForge project', extensions: ['vforge'] }];
+const VIDEO_TYPES = () => [{ name: 'Videos, images and sound', extensions: serverModule.ALLOWED_EXTS.map(ext => ext.slice(1)) }];
+const chooseFile = async (title, filters, defaultPath) => {
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, { title, filters, defaultPath, properties: ['openFile'] });
+    return canceled ? null : filePaths[0];
+};
+const projects = createProjects({
+    // Not in work, because that folder is cleaned
+    dir: path.join(app.getPath('userData'), 'autosave'),
+    server: () => serverModule,
+    recent,
+    dialogs: {
+        open: () => chooseFile('Open project', PROJECT_TYPE),
+        locate: name => chooseFile(`Locate ${name}`, VIDEO_TYPES()),
+        save: async (defaultPath) => {
+            const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, { title: 'Save project', defaultPath, filters: PROJECT_TYPE });
+            return canceled ? null : filePath;
+        },
+    },
+    askNetwork: async (place) => {
+        const { response } = await dialog.showMessageBox(mainWindow, {
+            type: 'question', buttons: ['Connect', 'Do not connect'], defaultId: 1, cancelId: 1, title: 'VideoForge',
+            message: `This project uses a video on another computer: ${place}`,
+            detail: 'Windows may send your user name to that computer. Connect only if you know it.',
+        });
+        return response === 0;
+    },
+    onProblem: text => mainWindow?.webContents.send('autosave-problem', text),
+});
 let appUrl = null;       // set when the server is ready
 let splashDone = false;  // the splash played to the end or was skipped
 let splashWindow = null;
@@ -76,6 +108,7 @@ async function startApp() {
         });
         appUrl = url;
         createWindow(); // stays hidden until the splash is done
+        for (const change of ['display-removed', 'display-metrics-changed']) screen.on(change, () => setTimeout(keepOnScreen, 500)); // Windows moves it first
     } catch (err) {
         console.error(err);
         dialog.showErrorBox('VideoForge could not start', err.message);
@@ -119,7 +152,7 @@ function showSplash() {
             splashWindow.show();
             resolve();
         });
-        splashWindow.loadFile(path.join(__dirname, 'public', 'splash', 'splash.html'), { query: { version: app.getVersion() } })
+        splashWindow.loadFile(path.join(__dirname, 'public', 'splash', 'splash.html'), { query: { version: `${app.getVersion()} ${releaseName}` } })
             .catch((err) => {
                 console.error(err);
                 resolve();
@@ -136,7 +169,8 @@ function endSplash() {
 /** Swap the splash for the app, once the splash is done and the app is painted. */
 function showApp() {
     if (!splashDone || !appPainted) return;
-    mainWindow.show();
+    mainWindow.maximize(); // shows it too, above the taskbar
+    mainWindow.focus();
     splashWindow?.destroy();
 }
 
@@ -170,7 +204,27 @@ function registerIpc() {
     handle('import-file', importFile);
     handle('list-recent', () => recent.list());
     handle('open-recent', (key) => importFile(recent.pathOf(key)));
+    handle('open-recent-project', (key) => projects.read(recent.pathOf(key)));
     handle('clear-recent', () => recent.clear());
+
+    // Projects. The page gets a ticket for a file that was read, and no paths, see project-session.js
+    handle('choose-project', projects.openDialog);
+    handle('read-project', projects.read);
+    handle('load-project', projects.load);
+    handle('save-project', projects.save);
+    handle('close-project', projects.close);
+    handle('locate-video', projects.locate);
+    handle('project-changed', projects.update);
+    handle('autosave-now', projects.flush);
+    // The page started. If it did before, its unsaved work is now like the work of a crash.
+    handle('what-is-left', async () => {
+        projects.leave();
+        return { ...projects.listRecovery(), parts: await serverModule.unfinished.list() };
+    });
+    handle('recover', projects.recover);
+    handle('discard-recovery', projects.discardRecovery);
+    handle('remove-parts', (ids) => serverModule.unfinished.remove(ids));
+    handle('keep-parts', (ids) => serverModule.unfinished.keep(ids));
 
     // The page names an export by its id, never by a path
     const exportPath = (id) => {
@@ -234,12 +288,27 @@ function focusWindow(window) {
     window.focus();
 }
 
+/** A monitor was turned off or got smaller: bring the window back to one that is there. */
+function keepOnScreen() {
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || mainWindow.isMaximized()) return; // Windows keeps a maximised one there
+    const { x, y, width } = mainWindow.getBounds();
+    const canBeMoved = screen.getAllDisplays().some(({ workArea: area }) => x + width > area.x + 100 && x < area.x + area.width - 100 && y >= area.y - 20 && y < area.y + area.height - 40);
+    if (canBeMoved) return; // its title can be reached
+    const { workArea } = screen.getPrimaryDisplay();
+    mainWindow.setBounds({ x: workArea.x, y: workArea.y, width: Math.min(width, workArea.width), height: Math.min(mainWindow.getBounds().height, workArea.height) });
+}
+
+/** The window that the restore button gives: in the middle of the screen, with some room around it. */
+function restoredBounds() {
+    const { workArea: area } = screen.getPrimaryDisplay();
+    const [width, height] = [Math.min(1440, Math.max(960, Math.round(area.width * 0.85))), Math.min(940, Math.max(620, Math.round(area.height * 0.88)))];
+    return { width, height, x: Math.max(area.x, area.x + Math.round((area.width - width) / 2)), y: Math.max(area.y, area.y + Math.round((area.height - height) / 2)) };
+}
+
 function createWindow() {
     appPainted = false;
     mainWindow = new BrowserWindow({
-        width: 1440,
-        height: 900,
-        useContentSize: true,
+        ...restoredBounds(),
         minWidth: 960,
         minHeight: 620,
         title: 'VideoForge',
@@ -256,6 +325,7 @@ function createWindow() {
     });
 
     nameWindow(mainWindow);
+    mainWindow.on('unmaximize', () => setTimeout(keepOnScreen, 100)); // its monitor may be gone by now
 
     // Remove the extra native Electron top navbar (VideoForge has its own HTML UI navbar)
     mainWindow.setMenu(null);
@@ -282,16 +352,34 @@ function createWindow() {
         quitApp();
     });
 
+    // Windows shuts down or logs off, and gives us only a moment. The work is offered at the next start.
+    mainWindow.on('query-session-end', () => projects.flush());
+    mainWindow.on('session-end', () => {
+        projects.flush();
+        readyToQuit = true;
+        processes.killAll();
+    });
+
+    // The page crashed. The new one offers the unsaved work.
+    mainWindow.webContents.on('render-process-gone', (event, { reason }) => {
+        if (reason === 'clean-exit' || quitting) return;
+        console.error(`The page stopped: ${reason}`);
+        projects.flush();
+        mainWindow.reload();
+    });
+
     mainWindow.on('closed', () => {
         mainWindow = null;
     });
 }
 
-/** Ask in the app itself. Resolves to true or false, or to null if the page does not react. */
+/**
+ * Ask in the app itself, about unsaved work and running exports. The page does not ask if there
+ * is nothing to lose. Resolves to true or false, or to null if the page does not react.
+ */
 function askInPage(count) {
     if (!mainWindow?.isVisible()) return null;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
+    projects.flush();
     const page = mainWindow.webContents;
     return new Promise((resolve) => {
         const end = (answer) => {
@@ -303,7 +391,10 @@ function askInPage(count) {
         };
         const gone = () => end(null);
         const timer = setTimeout(gone, 2000);
-        page.ipc.once('quit-shown', () => clearTimeout(timer));
+        page.ipc.once('quit-shown', (event, asks) => {
+            clearTimeout(timer);
+            if (asks) focusWindow(mainWindow);
+        });
         page.ipc.once('quit-answer', (event, answer) => end(answer === true));
         page.on('render-process-gone', gone);
         page.send('quit-question', count);
@@ -330,16 +421,16 @@ async function quitApp() {
     quitting = true;
 
     const count = serverModule ? serverModule.activeJobs().length : 0;
-    if (count > 0) {
-        const quit = await askInPage(count) ?? await askInSystemDialog(count);
-        if (!quit) {
-            quitting = false;
-            return;
-        }
+    // If the page does not react, its unsaved work is in the autosave and is offered at the next start
+    const quit = await askInPage(count) ?? (count === 0 || await askInSystemDialog(count));
+    if (!quit) {
+        quitting = false;
+        return;
     }
 
     // Do not hang forever if a process refuses to stop
     if (serverModule) await Promise.race([serverModule.shutdown(), new Promise(resolve => setTimeout(resolve, 10000))]);
+    processes.killAll();
     readyToQuit = true;
     app.quit();
 }

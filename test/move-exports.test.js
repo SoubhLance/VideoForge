@@ -1,4 +1,5 @@
 /** What the installer does with the exports of v1.0, with the real script. */
+require('./guard');
 const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('child_process');

@@ -1,4 +1,5 @@
 /** Starts the real server in a temp folder and talks to it over HTTP. */
+require('./guard'); // first, before anything of the app is loaded
 const childProcess = require('child_process');
 const { execFileSync } = childProcess;
 const fs = require('fs');
@@ -6,6 +7,10 @@ const os = require('os');
 const path = require('path');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videoforge-real-'));
+const exportDir = path.join(root, 'exports');
+const workDir = path.join(root, 'work');
+// Before any other file is loaded: some keep these folders in a constant, and tests clean them
+require('../paths').configure({ exportDir, workDir });
 
 // The bundled FFmpeg comes first, so the tests also run on a PC without FFmpeg
 process.env.PATH = path.join(__dirname, '..', 'tools') + path.delimiter + process.env.PATH;
@@ -14,13 +19,23 @@ process.env.PATH = path.join(__dirname, '..', 'tools') + path.delimiter + proces
 // This must happen before the server is loaded.
 const spawned = [];
 const realSpawn = childProcess.spawn;
+let isLossless = false; // H.264 without any loss, to compare pictures exactly
+const encodeLossless = (value) => { isLossless = value; };
 let brokenEncoders = [];
 let previewStart = null; // stands in for the FFmpeg of the preview
 const breakPreview = (start) => { previewStart = start; };
+let readSpeed = 0; // of FFmpeg when it reads the clips of an edited video, in times the speed of playing. 0: no limit
+const readSlowly = (speed = 0) => { readSpeed = speed; };
+let hangs = () => false; // programs that start, but never do anything. Or it returns a script that runs instead
+const hangWhen = (check = () => false) => { hangs = check; };
 const breakEncoder = (...names) => { brokenEncoders = names; };
 childProcess.spawn = (command, args, options) => {
+    if (readSpeed && args.some(arg => /picture\.txt$/.test(arg))) args = args.flatMap(arg => (arg === '-i' ? ['-readrate', `${readSpeed}`, arg] : [arg]));
+    if (isLossless && args.includes('libx264')) args = args.map((arg, i) => (args[i - 1] === '-crf' ? '0' : arg));
     if (previewStart && args.at(-1) === 'pipe:1') return previewStart(realSpawn, options);
-    const child = path.basename(command).startsWith('realesrgan')
+    const instead = hangs(path.basename(command), args);
+    const child = instead ? realSpawn(process.execPath, ['-e', instead === true ? 'setInterval(() => {}, 1000)' : instead], options)
+        : path.basename(command).startsWith('realesrgan')
         ? realSpawn(process.execPath, [path.join(__dirname, 'fake-realesrgan.js'), ...args], options)
         : realSpawn(command, args.some(arg => brokenEncoders.includes(arg)) ? ['-broken'] : args, options);
     spawned.push(child);
@@ -48,9 +63,6 @@ async function startServer({ token = null, ai = false } = {}) {
     process.env.PORTABLE_EXECUTABLE_DIR = root; // searched first for tools/
     const toolsDir = path.join(root, 'tools');
     if (ai) installFakeAI(toolsDir);
-    const exportDir = path.join(root, 'exports');
-    const workDir = path.join(root, 'work');
-    require('../paths').configure({ exportDir, workDir });
     const app = require('../server');
     const instance = await app.start(0, { token });
     instance.keepAliveTimeout = 0; // making a clip can block longer than the 5 seconds a connection may rest
@@ -84,26 +96,36 @@ async function startServer({ token = null, ai = false } = {}) {
         },
         /** Wait for the startup checks. */
         async ready() {
-            for (;;) {
+            for (const end = Date.now() + 120000; Date.now() < end;) {
                 const status = await api('/api/ai-status');
                 if (!status.checking && status.encoders) return status;
                 await new Promise(r => setTimeout(r, 50));
             }
+            throw new Error('The startup checks did not end');
         },
         convert: (id, options) => api('/api/convert', { id, ...options }),
-        async waitFor(id, states, timeoutMs = 30000) {
+        /** The limit is only there to end a test that hangs, so it is long enough for a slow PC. */
+        async waitFor(id, states, timeoutMs = 180000) {
             for (const end = Date.now() + timeoutMs; Date.now() < end;) {
                 const job = app.jobs.get(id);
                 if (states.includes(job.status)) return job;
                 await new Promise(r => setTimeout(r, 20));
             }
-            throw new Error(`Timed out: ${app.jobs.get(id).status}`);
+            const { status, stage } = app.jobs.get(id);
+            throw new Error(`Timed out: ${status}, ${stage}`);
         },
         async close() {
             await app.shutdown();
             fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
         },
     };
+}
+
+/** Skips a test that needs an NVIDIA card, and says so. The workflow accepts no other reason. status: see ready() */
+function skipWithoutNvidia(t, { encoders }) {
+    if (encoders.includes('NVENC H.264')) return false;
+    t.skip('needs an NVIDIA GPU');
+    return true;
 }
 
 /** Change the time of one packet. It is stored as 33 bits of a 90 kHz clock in 5 bytes. */
@@ -122,4 +144,4 @@ function breakPacketTime(data, streamId, from, seconds) {
     }
 }
 
-module.exports = { breakPacketTime, startServer, probe, isRunning, root, breakEncoder, breakPreview };
+module.exports = { breakPacketTime, skipWithoutNvidia, startServer, probe, isRunning, root, breakEncoder, breakPreview, hangWhen, readSlowly, encodeLossless };
