@@ -37,6 +37,9 @@ const panels = (() => {
     /** Media can be open by itself, see openMedia(). */
     const mediaIsExtra = () => view.open && view.media === undefined && !L.isOpen(chosen, 'media');
     const withMedia = () => (mediaIsExtra() ? L.open(chosen, 'media') : chosen);
+    /** Export settings must stay in front there. Media or Effects may be open too. Both together are Editing. */
+    const isSimple = (layout) => L.PLACES.every(name => (name === 'left' ? layout.places.left.panels.length < 2
+        : `${layout.places[name].panels.filter(id => id !== 'properties')}` === `${L.PRESETS.simple.layout.places[name].panels}`));
     /** Properties belong to the layers and effects: without any, nobody sees the panel. With the first one it opens by itself, beside the export settings. */
     function withProperties(layout) {
         if (!editor.hasProperties) return L.isOpen(layout, 'properties') ? L.close(layout, 'properties') : layout;
@@ -44,7 +47,8 @@ const panels = (() => {
         const beside = L.placeOf(layout, 'settings');
         if (!beside || view.properties) return L.open(layout, 'properties');
         const next = L.move(layout, 'properties', beside).layout;
-        const group = next.places[beside];
+        const isQuiet = isSimple(layout) && !editor.hasClipSettings && !editor.chosenJoin; // only a tab to click
+        const group = { ...next.places[beside], ...(isQuiet ? { active: layout.places[beside].active } : {}) };
         return { ...next, places: { ...next.places, [beside]: { ...group, panels: ['properties', ...group.panels.filter(id => id !== 'properties')] } } };
     }
 
@@ -400,5 +404,5 @@ const panels = (() => {
     /** Bring a panel in front of its tabs, if it is open. */
     function bring(id) { if (L.isOpen(shown, id) && !L.isShown(shown, id)) change(L.show(shown, id)); }
 
-    return { load, render, bring, menu, toggle, choose, isVisible: (id) => panelOf(id).checkVisibility(), get layout() { return shown; } };
+    return { load, render, bring, menu, toggle, choose, isVisible: (id) => panelOf(id).checkVisibility(), get layout() { return shown; }, get isSimple() { return isSimple(shown); } };
 })();

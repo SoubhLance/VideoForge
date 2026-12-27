@@ -430,7 +430,9 @@ test('a selected clip of the main video always has Properties, and they stay unt
     const { editor } = await openEditor();
     assert.equal(editor.hasProperties, false);
     editor.select(editor.clips[0].id);
-    assert.equal(editor.hasProperties, true);
+    assert.deepEqual([editor.hasProperties, editor.hasClipSettings], [true, false]); // Export settings stay in front in Simple
+    editor.apply(VideoForgeProject.addEffect(editor.project, editor.selected, 'warm'));
+    assert.equal(editor.hasClipSettings, true);
     editor.select(null);
     assert.equal(editor.hasProperties, true);
     editor.close();

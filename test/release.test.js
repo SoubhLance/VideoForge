@@ -68,6 +68,12 @@ test('a video that is really a list of other files is refused', async () => {
     assert.equal(isFileList(write('empty.mp4', '')), false);
 });
 
+test('the debug runtime of Microsoft, which may not be passed on, stays out of the builds', () => {
+    const { filter } = require('../package.json').build.extraResources.find(({ from }) => from === 'tools');
+    assert.deepEqual(filter.filter(name => name.startsWith('vcomp')), ['vcomp140.dll']);
+    assert.ok(!filter.some(name => /^\*|dll\*|\*\.dll/.test(name)));
+});
+
 test('Licenses has every part of the app, and the packages that are really used', async () => {
     const { TARGET, shippedPackages, make } = require('../make-licenses');
     assert.equal(fs.readFileSync(TARGET, 'utf8').replace(/\r\n/g, '\n'), make(), 'run "npm run licenses"');

@@ -59,6 +59,8 @@ const editor = {
     get layered() { return Boolean(this.project) && !VideoForgeProject.isPlain(this.project); },
     /** There is something that the Properties panel can change. */
     get hasProperties() { return this.layered || this.pickedMain || Boolean(this.project?.joins || this.chosenJoin || this.project?.layers.some(({ items }) => items.some(({ effects }) => effects))); },
+    /** Properties of the selected clip have more than its name: it has effects, or there are layers. */
+    get hasClipSettings() { return this.layered || Boolean(this.chosen?.item.effects); },
     /** { layer, index, item, media } of the selected clip, or null. */
     get chosen() { return this.project ? VideoForgeProject.find(this.project, this.selected) : null; },
     /** The join that the user works on, see borderOf() in project.js, or null. */
@@ -743,7 +745,7 @@ const editor = {
         const isMain = Boolean(this.chosen?.layer.main);
         if (isMain) this.pickedMain = true;
         if (isNew) this.onChange();
-        if (isMain) panels.bring('properties');
+        if (isMain && (this.hasClipSettings || !panels.isSimple)) panels.bring('properties');
     },
 
     // ─── Between clips ──────────────────────────────────────────────

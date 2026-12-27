@@ -36,8 +36,8 @@ VideoForge is now a video editor. It still opens old VCD, DVD and camcorder file
 
 | File | What it is | Size | SHA-256 |
 |---|---|---|---|
-| `VideoForge.Setup.2.0.0.exe` | Installer | 228.0 MB | `87272850a647aac223e12bc628bee7fa28f41fe6994328f8d306110e6c235b2f` |
-| `VideoForge.2.0.0.exe` | Portable, runs without installing | 211.4 MB | `7f64d0006a636bc479bdcc53c2729f952205daebbe4f03c965464df46e0c32da` |
+| `VideoForge.Setup.2.0.0.exe` | Installer | 228.0 MB | `f31969ea15a166baa5b0ddd9e6977d8dbdb566a82bbeebec13c682c608fad2a5` |
+| `VideoForge.2.0.0.exe` | Portable, runs without installing | 211.4 MB | `15932f8a81d989f92906a59a074456e249cfa8e8b4306bffea7fd954a71f1f08` |
 
 Check a download in PowerShell with `Get-FileHash "VideoForge.Setup.2.0.0.exe"`.
 
