@@ -7,6 +7,7 @@ const { TOKEN_HEADER } = require('./security');
 const { createRecent } = require('./recent');
 const processes = require('./processes');
 const { createProjects } = require('./project-session');
+const { releaseName } = require('./package.json');
 
 // Who we are, before anything uses it. The ID must be the appId in package.json, because
 // Windows matches the window, the shortcuts and the notifications by it.
@@ -151,7 +152,7 @@ function showSplash() {
             splashWindow.show();
             resolve();
         });
-        splashWindow.loadFile(path.join(__dirname, 'public', 'splash', 'splash.html'), { query: { version: app.getVersion() } })
+        splashWindow.loadFile(path.join(__dirname, 'public', 'splash', 'splash.html'), { query: { version: `${app.getVersion()} ${releaseName}` } })
             .catch((err) => {
                 console.error(err);
                 resolve();

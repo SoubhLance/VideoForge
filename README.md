@@ -1,4 +1,4 @@
-# 🎬 VideoForge
+# 🎬 VideoForge 2.2.4 Dawn
 
 **A free video editor and converter for Windows that opens old videos and works offline.**
 
@@ -6,7 +6,7 @@
 
 Developed by **[Soubhik Sadhu](https://github.com/SoubhLance)**
 
-![Version](https://img.shields.io/badge/version-2.0.0-orange)
+![Version](https://img.shields.io/badge/version-2.2.4-orange)
 ![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?logo=node.js&logoColor=white)
 ![FFmpeg](https://img.shields.io/badge/FFmpeg-9.0-007808?logo=ffmpeg&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -124,11 +124,11 @@ Real-ESRGAN NCNN Vulkan requires a Vulkan-compatible GPU. Without one, the AI op
 
 ## Install on Windows
 
-1. Download `VideoForge.Setup.2.0.0.exe` from the [releases page](https://github.com/SoubhLance/VideoForge/releases). There is also `VideoForge.2.0.0.exe`, the portable version: it runs without installing, but it starts more slowly and shows no Windows notifications.
+1. Download `VideoForge.Setup.2.2.4.exe` from the [releases page](https://github.com/SoubhLance/VideoForge/releases). There is also `VideoForge.2.2.4.exe`, the portable version: it runs without installing, but it starts more slowly and shows no Windows notifications.
 2. Optional: check the file. Run this in PowerShell in the download folder, and compare the result with the SHA-256 on the releases page:
 
    ```powershell
-   Get-FileHash "VideoForge.Setup.2.0.0.exe"
+   Get-FileHash "VideoForge.Setup.2.2.4.exe"
    ```
 3. Start the installer, choose a folder and finish. FFmpeg and the AI models are included, so nothing else is needed.
 4. Open **VideoForge** from the Start menu or the desktop. The first start can take up to a minute, because Windows checks new programs.
@@ -139,7 +139,7 @@ To remove it, use **Settings > Apps > Installed apps**. Your exported videos sta
 
 **First copy everything out of the `outputs` folder of version 1.0.** While version 1.0 runs, it deletes files in there that are older than one hour, and removing it deletes the rest.
 
-Then install 2.0 over the old version. The installer moves what is still in `outputs` to `Videos\VideoForge` before it removes the old version, and never overwrites a file: a second `clip.mp4` becomes `clip_1.mp4`. If a video cannot be moved, the installer stops and the old version stays.
+Then install 2.2.4 over the old version. The installer moves what is still in `outputs` to `Videos\VideoForge` before it removes the old version, and never overwrites a file: a second `clip.mp4` becomes `clip_1.mp4`. If a video cannot be moved, the installer stops and the old version stays.
 
 ### If Windows blocks VideoForge
 
@@ -429,7 +429,7 @@ DAT and VOB files (VCD/DVD) are auto-detected and decoded as raw video/audio str
 
 ## Roadmap
 
-- [x] Electron + NSIS packaged installer for Windows (`VideoForge.Setup.2.0.0.exe`)
+- [x] Electron + NSIS packaged installer for Windows (`VideoForge.Setup.2.2.4.exe`)
 - [ ] macOS (untested, the build can be started by hand on GitHub)
 - [ ] Linux AppImage / Deb packaging (Coming Soon)
 - [ ] Batch conversion queue improvements

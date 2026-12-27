@@ -72,15 +72,15 @@ test('recent files have keys, and the page never sees a path', async () => {
 });
 
 test('the version comes from package.json, and the lockfile agrees', async () => {
-    assert.equal(version, '2.0.0');
+    assert.equal(version, '2.2.4');
     const lock = require('../package-lock.json');
     assert.deepEqual([lock.version, lock.packages[''].version], [version, version]);
     const page = await (await get('/')).text();
-    assert.ok(page.includes(`Version ${version}, ${releaseName}`));
+    assert.ok(page.includes(`Version ${version} ${releaseName}`));
     assert.ok(!page.includes('%VERSION%'));
     assert.match(require('../package.json').build.nsis.artifactName, /\$\{version\}/);
     for (const file of ['afterPack.js', 'main.js', 'server.js', 'public/index.html', 'public/app.js']) {
-        assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), /(?<![\d.])[12]\.0\.0\b/, file);
+        assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), /(?<![\d.])(?:[12]\.0\.0|2\.2\.4)\b/, file);
     }
 });
 
@@ -88,7 +88,7 @@ test('About has all licenses, and system info has no names or folders', async ()
     const licenses = await (await get('/api/licenses')).text();
     for (const text of ['Copyright (c) 2026 Soubhik Sadhu', 'FFmpeg', 'Real-ESRGAN', 'SIL OPEN FONT LICENSE']) assert.ok(licenses.includes(text), text);
     const info = await (await get('/api/system-info')).text();
-    assert.ok(info.startsWith(`VideoForge ${version}, ${releaseName}`));
+    assert.ok(info.startsWith(`VideoForge ${version} ${releaseName}`));
     for (const name of [os.userInfo().username, os.hostname(), os.homedir()]) assert.ok(!info.includes(name));
     assert.equal((await fetch(`${server.base}/api/system-info`)).status, 403);
 });

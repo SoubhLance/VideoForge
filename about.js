@@ -50,7 +50,7 @@ async function licenses(ffmpegPath) {
 async function systemInfo(ffmpegPath, { gpu, warning, encoders }) {
     const ffmpeg = (await ask(ffmpegPath, ['-version'])).match(/^ffmpeg version (\S+)/);
     return [
-        `VideoForge ${version}, ${releaseName}`,
+        `VideoForge ${version} ${releaseName}`,
         `System: ${os.version()} ${os.release()} ${os.arch()}`,
         `Processor: ${os.cpus()[0]?.model.trim()}, ${os.cpus().length} threads`,
         `Memory: ${Math.round(os.totalmem() / 1024 ** 3)} GB`,
