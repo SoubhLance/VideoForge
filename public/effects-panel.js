@@ -6,6 +6,7 @@
 const effectsPanel = {
     TYPE: 'application/x-videoforge-effect', // of an effect that is dragged to a clip
     HINTS: {
+        joins: '', // see joins.js
         repair: 'Point at one to try it. Press + to keep it, or drag it onto a clip.',
         looks: 'Point at a look to try it. Press + to keep it. A clip has one look at a time.',
     },
@@ -57,6 +58,13 @@ const effectsPanel = {
         return at && VideoForgeProject.find(editor.project, at.item.id);
     },
 
+    show(group) {
+        this.group = group;
+        pressOne('effectGroups', 'group', group);
+        this.render();
+        joins.render();
+    },
+
     has: (kind, clip) => Boolean(clip?.item.effects?.some(effect => effect.kind === kind)),
 
     try(kind) {
@@ -66,6 +74,7 @@ const effectsPanel = {
     },
 
     renderHint() {
+        if (this.group === 'joins') return;
         const { KINDS } = VideoForgeEffects;
         const clip = editor.effectClip;
         let text = this.HINTS[this.group];
@@ -218,9 +227,7 @@ $('tlView').addEventListener('drop', (e) => {
 $('effectGroups').addEventListener('click', (e) => {
     const { group } = e.target.closest('button')?.dataset || {};
     if (!group) return;
-    effectsPanel.group = group;
-    pressOne('effectGroups', 'group', group);
-    effectsPanel.render();
+    effectsPanel.show(group);
 });
 effectsPanel.make();
 

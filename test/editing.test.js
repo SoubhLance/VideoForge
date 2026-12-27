@@ -205,7 +205,7 @@ test('a project that does not fit the video is refused', async () => {
     const project = projectOf(info);
     const cut = P.trim(project, 'i3', 'in', 100).project;
     const media = (more) => ({ ...cut, media: [{ ...cut.media[0], ...more }] });
-    await assert.rejects(server.convert(id, { project: { ...cut, version: 9 } }), /newer VideoForge/);
+    await assert.rejects(server.convert(id, { project: { ...cut, version: 10 } }), /newer VideoForge/);
     await assert.rejects(server.convert(id, { project: 'x' }), /not a project/);
     await assert.rejects(server.convert(id, { project: media({ frames: 501 }) }), /counted in another way/);
     await assert.rejects(server.convert(id, { project: media({ numbering: '1/other' }) }), /counted in another way/);

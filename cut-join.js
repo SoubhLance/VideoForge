@@ -4,6 +4,8 @@
  * One FFmpeg after the other reads its clips and gives them the same size, shape, frame rate and
  * colours. They write straight into the input of one encoder: Node only passes the open pipe on, so
  * no picture goes through it. With 50 clips there are still only two programs at a time.
+ * Only what happens between the clips is made in Node, see join-mixer.js. The readers do not know about it: they
+ * send every kept picture once, and the ones that overlap are put together after that.
  *
  * Which picture is shown at which place is decided in public/project.js, see placeClips(). The
  * player asks the same function, so preview and export always agree.
@@ -19,24 +21,29 @@ const { saveSound, soundInput } = require('./cut-sound');
 const { encoderOptions } = require('./encoders');
 const { viewFilters } = require('./crop');
 const { steadyFilters, colourFilters } = require('./effect-export');
+const { mixesOf, createMixer } = require('./join-mixer');
 const { REPORT_EVERY, lengthOf, anyOf, readings, pictureInput, firstFrame, readKept, expectedFrames, keptDamage, layerReaders } = require('./cut-export');
 
 /*
  * join: { parts: see placedParts() in project.js, files: Map of media id → { file: { inputPath, inputExt }, map, studies: see project.js },
  *         size: { width, height } of the result, picture: 'fit', 'fill' or 'stretch', fps, sound: { sampleRate, layout, channels } or null }
  */
-const totalOf = ({ parts }) => parts.reduce((sum, { length }) => sum + length, 0);
+const totalOf = ({ parts }) => { const last = parts.at(-1); return last ? last.start + last.length : 0; };
+/** How many pictures the readers send. More than the result has if clips overlap. */
+const sentOf = ({ parts }) => parts.reduce((sum, { length }) => sum + length, 0);
 
-/** Parts of one file that follow each other, go forward in it and look the same share one reading. Their times run on without a gap. */
+/** Parts of one file that follow each other, go forward in it and look the same share one reading. Their times run on without a gap. at: counted in the pictures that are sent. */
 function piecesOf(parts) {
     const pieces = [];
+    let at = 0;
     for (const part of parts) {
-        const { mediaId, in: from, out, start, length, shift, step } = part;
+        const { mediaId, in: from, out, length, shift, step } = part;
         const last = pieces.at(-1);
         if (last && last.mediaId === mediaId && from >= last.clips.at(-1).out && project.sameView(last.view, part)) {
             last.clips.push({ in: from, out });
             last.length += length;
-        } else pieces.push({ mediaId, clips: [{ in: from, out }], start, length, shift, step, view: project.viewOf(part) });
+        } else pieces.push({ mediaId, clips: [{ in: from, out }], at, length, shift, step, view: project.viewOf(part) });
+        at += length;
     }
     return pieces;
 }
@@ -106,7 +113,7 @@ async function joinSound(job, { parts, files, fps, sound }, { ffmpegPath, dir, w
 }
 
 /** Let one reading after the other write into the encoder. Stops when the encoder ends. */
-async function readInto(writer, job, join, pieces, layers, { ffmpegPath, dir, filters: { perClip = [], after = [] } = {} }, onRead) {
+async function readInto(writer, job, join, pieces, layers, mixer, { ffmpegPath, dir, filters: { perClip = [], after = [] } = {} }, onRead) {
     let ended = false;
     writer.done.then(() => { ended = true; });
     writer.proc.stdin.on('error', () => {}); // its exit code says why
@@ -118,13 +125,13 @@ async function readInto(writer, job, join, pieces, layers, { ffmpegPath, dir, fi
             filters: { perClip, lead: (clips, own) => steadyFilters(piece.view, studies, clips, own), after: evenPictures(join, piece, map.source, after, folder) }, every: REPORT_EVERY, alone: true, dir: folder,
         });
         const reader = run(job, ffmpegPath, ['-hide_banner', '-nostats', '-v', 'level+info', '-nostdin', '-progress', 'pipe:2', ...inputs, ...outputs, ...graph,
-            '-map', '[v]', '-fps_mode', 'passthrough', '-c:v', 'rawvideo', '-f', 'rawvideo', 'pipe:1'], { stdio: ['ignore', layers ? 'pipe' : writer.proc.stdin, 'pipe'] });
+            '-map', '[v]', '-fps_mode', 'passthrough', '-c:v', 'rawvideo', '-f', 'rawvideo', 'pipe:1'], { stdio: ['ignore', layers || mixer ? 'pipe' : writer.proc.stdin, 'pipe'] });
         let sent = 0;
         reader.proc.stderr.on('data', (data) => {
             for (const [, n] of String(data).matchAll(/^frame=\s*(\d+)/gm)) sent = Number(n);
             onRead(data);
         });
-        const drawn = layers ? layers.pump(reader.proc.stdout, writer) : Promise.resolve();
+        const drawn = layers ? layers.pump(reader.proc.stdout, writer, mixer) : mixer ? mixer.pump(job, reader.proc.stdout, writer) : Promise.resolve();
         drawn.catch(() => stop(reader));
         const code = await Promise.race([reader.done, writer.done.then(() => 'ended')]);
         if (!ended) await drawn;
@@ -136,8 +143,10 @@ async function readInto(writer, job, join, pieces, layers, { ffmpegPath, dir, fi
     writer.proc.stdin.end();
 }
 
-/** Where the main video is seen in the result, for layer-export.js. */
-const boxesOf = (join) => piecesOf(join.parts).map(({ mediaId, start, length, view }) => ({ start, length, box: placeOf(join, join.files.get(mediaId).map.source, view) }));
+/** Where the main video is seen in the result, for layer-export.js. join: only of a part that overlaps with the one in front of it. */
+const boxesOf = (join) => join.parts.map(({ mediaId, start, length, join: own, ...part }) => ({
+    start, length, box: placeOf(join, join.files.get(mediaId).map.source, project.viewOf(part)), ...(own?.overlap && { join: own }),
+}));
 
 /** An export without AI. The options are those of exportCut(). filters.last: for the finished picture. join.isHidden: only the layers are seen. */
 async function exportJoin(job, join, options) {
@@ -152,6 +161,9 @@ async function exportJoin(job, join, options) {
     const layers = hasPicture && options.layersFor ? options.layersFor({ width, height, matrix: coloursOf(join).matrix, range: 'tv' }, boxesOf(join)) : null;
     const titles = layers?.titles(join.fps); // the encoder can do these itself
     await layers?.prepare();
+    const mixes = hasPicture && !join.isHidden ? mixesOf(join.parts) : [];
+    const mixerOf = () => (mixes.length ? createMixer(join.size, mixes, dir) : null);
+    mixerOf()?.check();
     const work = pieces.reduce((sum, { mediaId, clips }) => sum + clips.at(-1).out - firstFrame(join.files.get(mediaId).map, clips[0]), 0); // frames to read
     const rate = parseRate(join.fps);
     const expected = hasPicture ? expectedFrames(format, rate, total) : null;
@@ -191,12 +203,13 @@ async function exportJoin(job, join, options) {
             report();
         });
         if (hasPicture) {
+            const mixer = mixerOf();
             try {
                 if (join.isHidden) {
                     writer.proc.stdin.on('error', () => {}); // its exit code says why
                     await layers.pumpBlack(writer, total);
                     writer.proc.stdin.end();
-                } else await readInto(writer, job, join, pieces, titles ? null : layers, options, (data) => {
+                } else await readInto(writer, job, join, pieces, titles ? null : layers, mixer, options, (data) => {
                     read += (String(data).split('pts_time:').length - 1) * REPORT_EVERY;
                     watch.progress('read', {});
                     report();
@@ -205,6 +218,7 @@ async function exportJoin(job, join, options) {
                 await stop(writer);
                 throw err;
             } finally {
+                await mixer?.close();
                 await layers?.restart();
             }
         }
@@ -236,10 +250,11 @@ async function aiJoin(job, join, options) {
         return { ...piece, segment: { source, view: piece.view, fit, plain: files.size > 1 && own.displayWidth >= fit.width && own.displayHeight >= fit.height } };
     });
     const bars = new Map(); // the light grain must not lie on the black bars
-    for (const { start, length, segment: { fit } } of pieces) {
+    for (const { at, length, segment: { fit } } of pieces) {
         const key = [fit.width, fit.height, fit.x, fit.y].join();
-        if (fit.width < size.width || fit.height < size.height) bars.set(key, { fit, when: [...(bars.get(key)?.when || []), `between(n,${start},${start + length - 1})`] });
+        if (fit.width < size.width || fit.height < size.height) bars.set(key, { fit, when: [...(bars.get(key)?.when || []), `between(n,${at},${at + length - 1})`] });
     }
+    const mixes = mixesOf(parts);
     async function* readers(onStart) {
         for (const [i, piece] of pieces.entries()) {
             const { file, map, studies } = files.get(piece.mediaId);
@@ -253,8 +268,9 @@ async function aiJoin(job, join, options) {
         }
     }
     return {
-        source: { fps, ...size }, size, dir: options.dir, total: totalOf(join), read: pieces.reduce((sum, { clips }) => sum + lengthOf(clips), 0),
+        source: { fps, ...size }, size, dir: options.dir, total: sentOf(join), overlap: sentOf(join) - totalOf(join), read: pieces.reduce((sum, { clips }) => sum + lengthOf(clips), 0),
         sound: sound && soundInput(mixed?.format || join.sound, sound), readers, boxes: boxesOf(join), layersFor: options.layersFor, layerReaders: layerReaders(job, options),
+        mixer: mixes.length ? createMixer(size, mixes, options.dir) : null,
         damaged: parts.flatMap((part) => {
             const at = secondsAt(parseRate(fps), part.start);
             return keptDamage(files.get(part.mediaId).map, [part]).map(({ from, to }) => ({ from: at + from, to: at + to }));

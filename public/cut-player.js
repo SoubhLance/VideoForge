@@ -11,16 +11,21 @@
  * { part: { x, y, width, height } as shares of the picture, turn }, or null for all of it. fx: what its effects do, or
  * null, and steady: the study that one of them needs. See effect-painter.js.
  *
+ * Where two clips overlap in a dissolve or a slide, both players run, and the picture is made of both. The clip that ends
+ * leads, and the other one takes over from it. What is seen there is decided by blendAt() in project.js, like in the export.
+ *
  * Other layers are drawn together with each picture, see layer-player.js. If they have a sound of their
- * own, sound-player.js plays everything that is heard. Then the players here are silent and follow its clock.
+ * own, or if something happens between two clips, sound-player.js plays everything that is heard. Then the players here are silent and follow its clock.
  */
 class CutPlayer {
     static SOUND_END = 0.012; // seconds without sound before a cut
+    static LEAD = 0.06;       // seconds before an overlap in which the next clip already starts to run
     static SLEEP_MS = 5000;   // an open sound device keeps the PC awake, so let go of it after this
 
     /** events: onFrame(position), onPlaying(true or false), onEnd(), onProblem(source) */
     constructor(canvas, events) {
-        Object.assign(this, { canvas, events, parts: [], total: 0, position: 0, playing: false });
+        Object.assign(this, { canvas, events, parts: [], joins: [], total: 0, position: 0, playing: false });
+        this.stats = { joined: 0, alone: 0, apart: 0 }; // pictures in overlaps, those without the second clip, and how far it was off at most. For tests
         this.turn = 0;       // a new number makes everything that still runs give up
         this.wanted = null;  // { source, frame } to show next
         this.looking = null; // promise while frames are being looked up
@@ -41,7 +46,7 @@ class CutPlayer {
             const gain = this.sound.createGain();
             gain.gain.value = 0;
             this.sound.createMediaElementSource(video).connect(gain).connect(this.output);
-            const slot = { video, gain, part: null, source: null, from: -1, ready: null };
+            const slot = { video, gain, part: null, source: null, from: -1, ready: null, live: null };
             video.addEventListener('error', () => { if (video.getAttribute('src')) this.fail(slot.source); });
             return slot;
         });
@@ -76,6 +81,7 @@ class CutPlayer {
     /** What to play: the parts of placedParts() in project.js, each with its source. */
     setParts(parts) {
         this.parts = parts;
+        this.joins = parts.flatMap((part, index) => (part.join ? [{ ...part.join, index, start: part.start - (part.join.overlap ? 0 : part.join.side) }] : []));
         const last = parts.at(-1);
         this.total = last ? last.start + last.length : 0;
         this.position = Math.max(0, Math.min(this.position, this.total - 1));
@@ -92,7 +98,18 @@ class CutPlayer {
     /** The time of the timeline at a place, in seconds. */
     secondsAt(position) { return position * this.fps.den / this.fps.num; }
 
-    partAt(position) { return this.parts.findIndex(part => position < part.start + part.length); }
+    /** The part that is seen most at a place. In an overlap that is the second one from its middle on. */
+    partAt(position) { return this.parts.findIndex((part, i) => position < part.start + part.length - Math.floor((this.parts[i + 1]?.join?.overlap || 0) / 2)); }
+
+    /** What happens between two clips at a place: { kind, length, start, index: of the second part }, or null. */
+    joinAt(position) { return this.joins.find(({ start, length }) => position >= start && position < start + length) || null; }
+
+    /** All that is seen of the main video at a place: [{ part, source, frame }], two in an overlap. */
+    seenAt(position) {
+        const join = this.joinAt(position);
+        const indexes = join?.overlap ? [join.index - 1, join.index] : [this.partAt(position)];
+        return indexes.map(i => this.parts[i]).filter(Boolean).map(part => ({ part, source: part.source, frame: Math.min(part.source.frames - 1, part.frameOf(position)) }));
+    }
 
     /** The picture at a place of the timeline: { source, frame }. What lies after the end of a file cannot be shown. */
     sourceAt(position = this.position) {
@@ -117,7 +134,10 @@ class CutPlayer {
         this.events.onPlaying(false);
     }
 
-    quiet({ video, gain }) {
+    quiet(slot) {
+        const { video, gain } = slot;
+        slot.live?.picture.close();
+        slot.live = null;
         video.pause();
         if (video.playbackRate !== 1) video.playbackRate = 1;
         gain.gain.cancelScheduledValues(0);
@@ -145,29 +165,72 @@ class CutPlayer {
         pen.restore();
     }
 
-    /** place: of the timeline, to draw the layers too. frame: its number in the file. Returns false if a layer is not ready, then nothing changes. */
-    draw(picture, { fit, view, fx = null, steady = null }, place = null, frame = 0) {
+    /** Where a picture is in the result. */
+    static fitOf({ picture: { displayWidth: width, displayHeight: height }, source: { fit } }) { return fit || { size: { width, height }, x: 0, y: 0, width, height }; }
+
+    /** Draw one clip with its effects. by: moved to the right. from, to: only between these places from left to right. */
+    paintClip(pen, one, place, by = 0, from = 0, to = this.canvas.width) {
+        const { picture, source: { view, fx = null, steady = null }, frame, part } = one;
+        const { x, y, width, height } = CutPlayer.fitOf(one);
+        const { trial } = this;
+        // In an overlap, only one of the clips has the effect that is tried
+        const isTried = trial && place !== null && place >= trial.start && place < trial.end && (!part || (trial.start >= part.start && trial.end <= part.start + part.length));
+        const effect = isTried ? { ...trial, frame } : { fx, steady, frame };
+        const line = this.split !== null && effect.fx ? Math.max(from, Math.min(to, this.canvas.width * this.split)) : from;
+        for (const [left, right, look] of [[from, line, null], [line, to, effect]]) {
+            if (right <= left) continue;
+            pen.save();
+            if (left > 0 || right < this.canvas.width) {
+                pen.beginPath();
+                pen.rect(left, 0, right - left, this.canvas.height);
+                pen.clip();
+            }
+            CutPlayer.paint(pen, picture, view, x + by, y, width, height, look);
+            pen.restore();
+        }
+    }
+
+    /** Two clips at once, or one that gets dark. */
+    paintJoin(pen, [first, second], join, place, layers) {
+        const { width, height } = this.canvas;
+        const { share, shift, light } = VideoForgeProject.blendAt(join, place - join.start, width);
+        if (light !== undefined) {
+            const { x, y, width: wide, height: high } = CutPlayer.fitOf(first);
+            this.paintClip(pen, first, place);
+            pen.fillStyle = `rgb(0 0 0 / ${1 - light})`;
+            pen.fillRect(x, y, wide, high);
+        } else if (shift !== undefined) {
+            this.paintClip(pen, first, place, -shift, 0, width - shift);
+            this.paintClip(pen, second, place, width - shift, width - shift, width);
+        } else {
+            this.paintClip(pen, first, place);
+            this.scratch ??= new OffscreenCanvas(1, 1).getContext('2d', { alpha: false });
+            const { canvas } = this.scratch;
+            if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
+            else this.scratch.clearRect(0, 0, width, height);
+            this.layers.draw(this.scratch, layers, true);
+            this.paintClip(this.scratch, second, place);
+            pen.globalAlpha = share;
+            pen.drawImage(canvas, 0, 0);
+            pen.globalAlpha = 1;
+        }
+    }
+
+    /**
+     * list: what is seen, [{ picture, source, frame: its number in the file, part }], see seenAt(). place: of the timeline, to draw the
+     * layers and joins too. Returns false if a layer is not ready, then nothing changes.
+     */
+    draw(list, place = null) {
         const layers = place === null ? [] : this.layers.pictures(place);
         if (!layers) return false;
-        const { displayWidth, displayHeight } = picture;
-        const { size, x, y, width, height } = fit || { size: { width: displayWidth, height: displayHeight }, x: 0, y: 0, width: displayWidth, height: displayHeight };
+        const { size } = CutPlayer.fitOf(list[0]);
         if (this.canvas.width !== size.width || this.canvas.height !== size.height) Object.assign(this.canvas, size);
         const hidden = this.hidden && place !== null;
-        if (fit || hidden) this.picture.clearRect(0, 0, size.width, size.height); // black, because the canvas has no alpha
+        const join = place === null ? null : this.joinAt(place);
+        if (list[0].source.fit || hidden) this.picture.clearRect(0, 0, size.width, size.height); // black, because the canvas has no alpha
         this.layers.draw(this.picture, layers, true);
-        if (!hidden) {
-            const { trial } = this;
-            const effect = trial && place !== null && place >= trial.start && place < trial.end ? { ...trial, frame } : { fx, steady, frame };
-            CutPlayer.paint(this.picture, picture, view, x, y, width, height, effect);
-            if (this.split !== null && effect.fx) {
-                this.picture.save();
-                this.picture.beginPath();
-                this.picture.rect(0, 0, size.width * this.split, size.height);
-                this.picture.clip();
-                CutPlayer.paint(this.picture, picture, view, x, y, width, height);
-                this.picture.restore();
-            }
-        }
+        if (!hidden && join && list.length === (join.overlap ? 2 : 1)) this.paintJoin(this.picture, list, join, place, layers);
+        else if (!hidden) this.paintClip(this.picture, list[0], place);
         this.layers.draw(this.picture, layers, false);
         return true;
     }
@@ -209,27 +272,41 @@ class CutPlayer {
         })();
     }
 
-    /** Show a frame of a source. While one is being looked up, only the newest wish is kept. place: see draw(). */
-    look(source, frame, place = null) {
+    /** A player for each picture of seenAt(). One that has the file already is taken again, so nothing is opened twice. */
+    slotsFor(list) {
+        if (!this.joins.length) return [this.slots[0]];
+        const free = [...this.slots];
+        const take = (slot) => free.splice(free.indexOf(slot), 1)[0];
+        const having = list.map(({ source, frame }) => { const slot = free.find(one => one.source?.url === source.url && one.from === frame); return slot && take(slot); });
+        const same = having.map((slot, i) => { const found = slot || free.find(one => one.source?.url === list[i].source.url); return found && (slot || take(found)); });
+        return same.map(slot => slot || free.shift());
+    }
+
+    /** Show a frame of a source. While one is being looked up, only the newest wish is kept. */
+    look(source, frame) { return this.lookFor([{ source, frame }], null); }
+
+    /** list: see seenAt(). place: see draw(). */
+    lookFor(list, place) {
         if (this.playing) this.stop();
-        this.wanted = { source, frame, place };
+        this.wanted = { list, place };
         const { turn } = this;
         this.looking ??= (async () => {
-            const slot = this.slots[0];
             while (this.wanted !== null) {
                 const next = this.wanted;
                 const layers = next.place === null ? null : this.layers.show(next.place);
-                const right = await this.cue(slot, null, next.source, next.frame);
+                const slots = this.slotsFor(next.list);
+                const found = await Promise.all(next.list.map(({ source, frame }, i) => this.cue(slots[i], null, source, frame)));
                 await layers;
                 if (turn !== this.turn) return;
-                if (right) {
-                    const { picture } = CutPlayer.grab(slot.video, slot.source);
-                    this.draw(picture, next.source, next.place, next.frame);
-                    picture.close();
+                const wrong = found.indexOf(false);
+                if (wrong < 0) {
+                    const seen = next.list.map((one, i) => ({ ...one, picture: CutPlayer.grab(slots[i].video, slots[i].source).picture }));
+                    this.draw(seen, next.place);
+                    for (const { picture } of seen) picture.close();
                 }
                 if (this.wanted !== next) continue;
                 this.wanted = null;
-                if (!right) this.fail(next.source);
+                if (wrong >= 0) this.fail(next.list[wrong].source);
             }
             this.looking = null;
         })();
@@ -240,8 +317,7 @@ class CutPlayer {
     show(position) {
         this.position = Math.max(0, Math.min(Math.round(position), this.total - 1));
         if (!this.total) return null;
-        const { source, frame } = this.sourceAt();
-        return this.look(source, frame, this.position);
+        return this.lookFor(this.seenAt(this.position), this.position);
     }
 
     // ─── Playing ────────────────────────────────────────────────────
@@ -254,18 +330,20 @@ class CutPlayer {
         this.events.onPlaying(true);
         await this.sound.resume();
         if (turn !== this.turn) return;
-        const here = this.partAt(this.position);
+        const seen = this.seenAt(this.position);
+        const here = this.parts.indexOf(seen[0]?.part);
         const index = this.nextPart(here);
         if (index < 0) {
             this.stop();
             this.events.onEnd();
             return;
         }
-        const slot = this.slots[0];
+        const [slot = this.slots[0], second] = this.slotsFor(seen);
         const part = this.parts[index];
         const place = index === here ? this.position : part.start;
-        const cued = this.cue(slot, part, part.source, index === here ? this.sourceAt().frame : part.frameOf(part.start));
-        await Promise.all([cued, this.layers.show(place), this.hearing === 'mixed' && this.mixer.prepare(this.secondsAt(place))]);
+        const cued = this.cue(slot, part, part.source, index === here ? seen[0].frame : part.frameOf(part.start));
+        const both = index === here && second && this.cue(second, seen[1].part, seen[1].source, seen[1].frame);
+        await Promise.all([cued, both, this.layers.show(place), this.hearing === 'mixed' && this.mixer.prepare(this.secondsAt(place))]);
         if (turn !== this.turn) return;
         if (!await cued) return this.fail(part.source);
         await this.layers.start(place);
@@ -274,13 +352,48 @@ class CutPlayer {
         this.run(slot, index);
     }
 
-    /** Play one part with a player that waits at its start, then go on with the next one. */
+    /** Stay in step with the mixed sound. If the video had to wait for data, the sound goes back to it, but only for the clip that leads. */
+    followSound({ video, part, source }, { mediaTime, expectedDisplayTime }, leads = true) {
+        if (!this.mixer.playing) return;
+        const shown = this.secondsAt(part.start) - part.early + mediaTime - part.in * source.den / source.num;
+        const late = this.mixer.time + Math.max(0, expectedDisplayTime - performance.now()) / 1000 - shown;
+        if (leads) this.late = late;
+        if (leads && Math.abs(late) > 0.5) return this.mixer.start(shown);
+        const rate = Math.abs(late) < 0.012 ? 1 : Math.max(0.9, Math.min(1.25, 1 + late * 2));
+        if (Math.abs(video.playbackRate - rate) > 0.01) video.playbackRate = rate;
+    }
+
+    /** Let the next clip run while the one in front of it still leads. slot.live has its newest picture. */
+    async runBeside(slot) {
+        const { turn } = this;
+        if (slot.live || !await slot.ready || turn !== this.turn || slot.live) return;
+        const { video, source, part, from } = slot;
+        slot.live = { picture: CutPlayer.grab(video, source).picture, frame: from };
+        slot.from = -1;
+        const onPicture = (now, times) => {
+            if (!slot.live || turn !== this.turn) return;
+            const { picture, frame } = CutPlayer.grab(video, source);
+            this.followSound(slot, times, false);
+            if (frame > slot.live.frame && frame < part.out) {
+                slot.live.picture.close();
+                slot.live = { picture, frame };
+            } else picture.close();
+            video.requestVideoFrameCallback(onPicture);
+        };
+        video.requestVideoFrameCallback(onPicture);
+        video.play().catch(() => {}); // stopped again at once
+    }
+
+    /** Play one part with a player that waits at its start, or that runs already, then go on with the next one. */
     run(slot, index) {
         const { turn } = this;
         const { part, source, video, gain, from } = slot;
         const following = this.nextPart(index + 1);
         const next = this.parts[following];
         const other = this.slots.find(one => one !== slot);
+        const overlaps = following === index + 1 && Boolean(next?.join?.overlap);
+        const runsFrom = overlaps ? next.start - Math.ceil(CutPlayer.LEAD * this.fps.num / this.fps.den) : Infinity;
+        const earliest = part.join?.overlap ? this.parts[index - 1].start + this.parts[index - 1].length : 0; // the other clip is gone, so its places are over
         const end = Math.min(part.out, source.frames) * source.den / source.num;
         let timer = null;
         let last = from; // the newest frame on the canvas
@@ -288,9 +401,17 @@ class CutPlayer {
 
         const show = (frame, picture) => {
             last = frame;
-            this.position = Math.min(part.placeOf(frame), part.start + part.length - 1);
+            this.position = Math.max(earliest, Math.min(part.placeOf(frame), part.start + part.length - 1));
             this.layers.follow(this.position);
-            this.draw(picture, source, this.position, frame);
+            const list = [{ picture, source, frame, part }];
+            if (this.position >= runsFrom) this.runBeside(other);
+            if (overlaps && this.position >= next.start) {
+                const { live } = other;
+                if (live) list.push({ ...live, source: next.source, part: next });
+                this.stats[live ? 'joined' : 'alone']++;
+                if (live) this.stats.apart = Math.max(this.stats.apart, Math.abs(next.frameOf(this.position) - live.frame));
+            }
+            this.draw(list, this.position);
             this.events.onFrame(this.position);
         };
         /** Planned ahead on the clock of the sound, so a busy page cannot make it late. */
@@ -302,16 +423,6 @@ class CutPlayer {
             gain.gain.setValueAtTime(1, now);
             gain.gain.setValueAtTime(1, Math.max(now, at - 0.002));
             gain.gain.linearRampToValueAtTime(0, at);
-        };
-        /** Stay in step with the mixed sound. If the video had to wait for data, the sound goes back to it. */
-        const followSound = (mediaTime, expectedDisplayTime) => {
-            if (!this.mixer.playing) return;
-            const shown = this.secondsAt(part.start) - part.early + mediaTime - part.in * source.den / source.num;
-            const late = this.mixer.time + Math.max(0, expectedDisplayTime - performance.now()) / 1000 - shown;
-            this.late = late;
-            if (Math.abs(late) > 0.5) return this.mixer.start(shown);
-            const rate = Math.abs(late) < 0.012 ? 1 : Math.max(0.9, Math.min(1.25, 1 + late * 2));
-            if (Math.abs(video.playbackRate - rate) > 0.01) video.playbackRate = rate;
         };
         const leave = async () => {
             if (left || turn !== this.turn) return;
@@ -337,7 +448,7 @@ class CutPlayer {
         const onPicture = (now, { expectedDisplayTime, mediaTime }) => {
             if (left || turn !== this.turn) return;
             const { picture, frame } = CutPlayer.grab(video, source);
-            followSound(mediaTime, expectedDisplayTime);
+            this.followSound(slot, { mediaTime, expectedDisplayTime });
             // With a lower rate in the result, some pictures are left out there. So they are here.
             const inside = frame >= part.in && frame < part.out && part.placeOf(frame) < part.placeOf(frame + 1);
             if (inside && frame > last) show(frame, picture);
@@ -349,14 +460,16 @@ class CutPlayer {
             video.requestVideoFrameCallback(onPicture);
         };
 
-        const { picture } = CutPlayer.grab(video, source); // checked by cue()
-        show(from, picture);
+        if (next) this.cue(other, next, next.source, next.frameOf(Math.max(next.start, overlaps ? this.position : 0)));
+        const { live } = slot;
+        slot.live = null; // this one leads now
+        const picture = live?.picture || CutPlayer.grab(video, source).picture; // checked by cue()
+        show(live ? live.frame : from, picture);
         picture.close();
         slot.from = -1;
         planSilence();
         timer = setTimeout(leaveOnTime, (end - video.currentTime) * 1000);
         video.requestVideoFrameCallback(onPicture);
-        video.play().catch(() => {}); // stopped again at once
-        if (next) this.cue(other, next, next.source, next.frameOf(next.start));
+        if (!live) video.play().catch(() => {}); // stopped again at once
     }
 }

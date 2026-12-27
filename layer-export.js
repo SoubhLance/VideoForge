@@ -23,6 +23,7 @@ const { steadyFilters, colourFilters } = require('./effect-export');
 const { pictureInput } = require('./cut-export');
 const { seenSize } = require('./cut-join');
 const { createTexts, planesOf } = require('./text-export');
+const { takeFrom, send, pump } = require('./join-mixer');
 const { blurFilters, maskOf, blurInto } = require('./blur');
 
 // live: clips that are read at the same time. titles: texts, shapes and blur boxes that FFmpeg puts on the video itself. Changed by the tests
@@ -140,30 +141,38 @@ function copyBox(from, to, frame, { x, y, width, height }) {
     for (const plane of [0, 1]) copy(size + plane * size / 4, frame.width / 2, box.left / 2, box.top / 2, wide / 2, high / 2);
 }
 
-// ─── Pictures in a pipe ─────────────────────────────────────────────
 /**
- * Returns take(bytes): the next bytes of a stream, or null at its end. Fewer than wanted if it ends in the middle.
- * It listens all the time. A new listener would be called at once for a part of a picture, and Node would
- * be too busy with that to read the rest.
+ * Two clips overlap, and something lies behind them. own: both of them mixed, with black where nothing of them is seen.
+ * target: what lies behind. boxes: where each clip is, blend: see blendAt() in project.js.
  */
-function takeFrom(stream) {
-    let wake = () => {};
-    for (const name of ['readable', 'end', 'close', 'error']) stream.on(name, () => wake());
-    return async (bytes) => {
-        for (;;) {
-            const more = new Promise((resolve) => { wake = resolve; });
-            const data = stream.read(bytes);
-            if (data) return data;
-            if (stream.readableEnded || stream.destroyed) return null;
-            await more;
+function copyMixed(own, target, frame, [first, second], { share, shift }) {
+    const { width, height } = frame;
+    const inside = ({ x, y, width: wide, height: high }) => ({ left: Math.max(0, x), top: Math.max(0, y), right: Math.min(width, x + wide), bottom: Math.min(height, y + high) });
+    const [a, b] = [inside(first), inside(second)];
+    if (shift !== undefined) {
+        const copy = (left, { top, bottom }, right) => { if (right > left) copyBox(own, target, frame, { x: left, y: top, width: right - left, height: bottom - top }); };
+        copy(Math.max(0, a.left - shift), a, a.right - shift);
+        copy(b.left + width - shift, b, Math.min(width, b.right + width - shift));
+        return;
+    }
+    const size = width * height;
+    for (const [from, half, black] of [[0, 1, 16], [size, 2, 128], [size * 5 / 4, 2, 128]]) {
+        const across = width / half;
+        for (let y = 0, i = from; y < height / half; y++) {
+            const [inA, inB] = [a, b].map(({ top, bottom }) => y * half >= top && y * half < bottom);
+            for (let x = 0; x < across; x++, i++) {
+                const open = (inA && x * half >= a.left && x * half < a.right ? 0 : 1 - share) + (inB && x * half >= b.left && x * half < b.right ? 0 : share);
+                target[i] = open ? Math.max(0, Math.min(255, Math.round(own[i] + open * (target[i] - black)))) : own[i];
+            }
         }
-    };
+    }
 }
 
 // ─── The clips on top ───────────────────────────────────────────────
 /**
  * Clips that share one reading: they follow each other in a layer and in the file, and look the same.
- * layered: { project, files: Map of media id → { file, map } }. mainBoxes: [{ start, length, box }], where the main video is seen.
+ * layered: { project, files: Map of media id → { file, map } }. mainBoxes: [{ start, length, box, join }], where the main video is seen.
+ * join: how a clip overlaps with the one in front of it, see boxesOf() in cut-join.js.
  */
 function piecesOf({ project: edit, files }, frame, mainBoxes, isMainHidden) {
     const total = project.totalFrames(edit);
@@ -354,7 +363,9 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
         const giveBack = () => {
             drawTexts();
             while (boxes.length > 1 && place >= boxes[0].start + boxes[0].length) boxes.shift();
-            copyBox(own, target, frame, boxes[0].box);
+            const [box, next] = boxes;
+            if (next?.join && place >= next.start) copyMixed(own, target, frame, [box.box, next.box], project.blendAt(next.join, place - next.start, frame.width));
+            else copyBox(own, target, frame, box.box);
             own = null;
         };
         for (const piece of all) {
@@ -378,13 +389,6 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
         place++;
         for (const piece of all) if (!piece.parts && place === piece.end) texts.forget(piece);
         for (const piece of [...open]) if (place >= piece.end) await closePiece(piece);
-    }
-
-    /** Write a picture. Resolves to false if the encoder has ended. */
-    async function send(writer, picture) {
-        const { stdin } = writer.proc;
-        if (!stdin.write(picture)) await Promise.race([new Promise(resolve => stdin.once('drain', resolve)), writer.done]);
-        return writer.proc.exitCode === null && !stdin.destroyed;
     }
 
     /**
@@ -419,18 +423,8 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
         count: pieces.length,
         enlarged: pieces.reduce((sum, piece) => sum + (piece.isSmall ? piece.frames : 0), 0), // frames that need AI
         prepare: () => (ready ||= prepare()),
-        /** Take the pictures of the main video from a stream, and send them with all layers to the encoder. Resolves to their number. */
-        async pump(stream, writer) {
-            const take = takeFrom(stream);
-            for (let count = 0; ; count++) {
-                const picture = await take(frameBytes);
-                control.throwIfCancelled(job);
-                if (!picture) return count;
-                if (picture.length !== frameBytes) throw new Error(`Reading the video failed: ${picture.length} of ${frameBytes} bytes were found.`);
-                await drawNext(picture);
-                if (!await send(writer, picture)) return count;
-            }
-        },
+        /** Take the pictures of the main video from a stream, and send them with all layers to the encoder. mixer: see join-mixer.js. Resolves to their number. */
+        pump: (stream, writer, mixer = null) => pump(job, stream, writer, frameBytes, { mixer, draw: drawNext }),
         /** The main video is hidden: draw on black. */
         async pumpBlack(writer, total) {
             for (let count = 0; count < total; count++) {

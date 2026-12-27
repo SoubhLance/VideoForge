@@ -45,21 +45,25 @@ const timeline = {
         return editor.finished ? this.total : editor.seconds(editor.position);
     },
 
-    /** [{ id, start, length, from }]: from is where it starts in the file. */
+    /**
+     * [{ id, start, length, from, whole, skip }]: from is where it starts in the file. Where two clips overlap, each has its half here.
+     * whole: with all of the overlaps. skip: what the clip in front of it covers. All in seconds.
+     */
     list() {
-        if (!editor.project) return player.duration ? [{ id: 'file', start: 0, length: player.duration, from: 0 }] : [];
+        if (!editor.project) return player.duration ? [{ id: 'file', start: 0, length: player.duration, whole: player.duration, skip: 0, from: 0 }] : [];
         const placed = VideoForgeProject.layout(editor.project).clips;
         // The start of a clip follows the pointer while it is moved. The gap closes at the end of the drag.
         let gap = 0;
         return editor.clips.map((item, i) => {
             if (this.drag?.trim?.id === item.id && this.drag.trim.edge === 'in') gap = Math.max(0, item.inFrame - this.drag.trim.first);
-            const { start, length } = placed[i].clip === item ? placed[i] : { start: 0, length: 0 };
+            const { start, length, from, to } = placed[i].clip === item ? placed[i] : { start: 0, length: 0, from: 0, to: 0 };
+            const skip = editor.seconds(from - start);
             const media = editor.project.media.find(({ id }) => id === item.mediaId);
             const [num, den = 1] = media.fps.split('/').map(Number);
             const rate = num / den; // frames of the file in a second
             if (gap) gap = (item.id === this.drag.trim.id ? item.inFrame - this.drag.trim.first : 0) / rate || gap;
             return {
-                id: item.id, item, media, rate, file: editor.fileOf(item.mediaId), start: editor.seconds(start) + gap, length: editor.seconds(length), from: item.inFrame / rate,
+                id: item.id, item, media, rate, file: editor.fileOf(item.mediaId), start: editor.seconds(from) + gap, length: editor.seconds(to - from), whole: editor.seconds(length), skip, from: item.inFrame / rate + skip,
             };
         });
     },
@@ -72,7 +76,7 @@ const timeline = {
             const [num, den = 1] = media.fps.split('/').map(Number);
             const rate = num / den;
             if (!lists.has(layer.id)) lists.set(layer.id, []);
-            lists.get(layer.id).push({ id: item.id, item, media, layer, rate, file: editor.fileOf(item.mediaId), start: editor.seconds(start), length: editor.seconds(length), from: item.inFrame / rate });
+            lists.get(layer.id).push({ id: item.id, item, media, layer, rate, file: editor.fileOf(item.mediaId), start: editor.seconds(start), length: editor.seconds(length), whole: editor.seconds(length), skip: 0, from: item.inFrame / rate });
         }
         return lists;
     },
@@ -154,8 +158,9 @@ const timeline = {
         const locked = layer?.locked ? `The layer ${layer.name} is locked. Unlock it first.` : '';
         $('splitBtn').disabled = empty || Boolean(locked);
         $('splitBtn').title = locked || 'Split at the playhead (S)';
-        $('deleteBtn').disabled = !selected || Boolean(locked);
-        $('deleteBtn').title = !selected ? 'Click a clip first' : locked || 'Delete the clip (Delete)';
+        const join = editor.chosenJoin?.join;
+        $('deleteBtn').disabled = (!selected && !join) || Boolean(locked);
+        $('deleteBtn').title = join && !locked ? 'Make this a plain cut (Delete)' : !selected ? 'Click a clip first' : locked || 'Delete the clip (Delete)';
         const noCrop = ready && !editor.cropping ? cropper.problem() : '';
         $('cropBtn').disabled = Boolean(noCrop);
         $('cropBtn').title = noCrop || 'Crop or turn the clip (C)';
@@ -206,6 +211,7 @@ const timeline = {
         for (const layer of editor.layered ? editor.project.layers : []) if (!layer.main) this.renderClips(lists.get(layer.id) || [], this.rows.get(layer.id).lane, gone, wanted);
         this.renderClips(list, $('lane'), gone, wanted);
         this.removeClips(gone);
+        if (this.shownFor !== null) joins.renderButtons(list); // not while the page is still loading
         pictures.want(wanted);
         this.renderHandles(list);
         this.renderRuler();
@@ -253,7 +259,7 @@ const timeline = {
             node.classList.toggle('selected', isSelected);
             node.classList.toggle('short', width < 130); // only the name fits
             node.classList.toggle('narrow', width < 80);
-            const length = formatClock(clip.length);
+            const length = formatClock(clip.whole);
             if (editor.project) {
                 node.setAttribute('aria-pressed', isSelected);
                 node.setAttribute('aria-label', `Clip ${i + 1} of ${list.length}${clip.layer ? ` in the layer ${clip.layer.name}` : ''}, ${VideoForgeProject.nameOf(clip.item, clip.media)}, ${length}`);
@@ -337,8 +343,8 @@ const timeline = {
             const step = pictures.step(onePicture);
             const tile = step / rate * this.scale;
             const { inFrame, outFrame } = clip.item;
-            const x = (frame) => (frame - inFrame) / rate * this.scale;
-            const first = Math.floor((inFrame + Math.max(0, (viewStart - left) / this.scale * rate)) / step) * step;
+            const x = (frame) => ((frame - inFrame) / rate - clip.skip) * this.scale;
+            const first = Math.floor((inFrame + (clip.skip + Math.max(0, (viewStart - left) / this.scale)) * rate) / step) * step;
             for (let frame = first; frame < Math.min(outFrame, clip.media.frames) && left + x(frame) < viewEnd; frame += step) {
                 const start = Math.max(frame, inFrame); // never a picture from in front of the clip
                 const { crop, turn } = clip.item;
@@ -394,7 +400,7 @@ const timeline = {
             const frame = edge === 'in' ? clip.item.inFrame : clip.item.outFrame;
             handle.setAttribute('aria-valuemax', clip.media.frames);
             handle.setAttribute('aria-valuenow', frame);
-            handle.setAttribute('aria-valuetext', `${formatClock(frame / clip.rate)} in the file, frame ${edge === 'in' ? frame + 1 : frame}. The clip is ${formatClock(clip.length)} long.`);
+            handle.setAttribute('aria-valuetext', `${formatClock(frame / clip.rate)} in the file, frame ${edge === 'in' ? frame + 1 : frame}. The clip is ${formatClock(clip.whole)} long.`);
         }
     },
 
@@ -461,8 +467,9 @@ const timeline = {
     // ─── Layers ─────────────────────────────────────────────────────
     /** What the player says about the layers now, or an empty text. */
     layerNote() {
+        if (!editor.layered && editor.copyingSounds) return 'Reading the sound for the joins. Until then, it does not fade across.';
         if (!editor.layered || !editor.cut?.layers) return '';
-        if (editor.copyingSounds) return 'Reading the sound of the layers. Until then, only the main video is heard.';
+        if (editor.copyingSounds && VideoForgeProject.heardSounds(editor.project).some(({ main }) => !main)) return 'Reading the sound of the layers. Until then, only the main video is heard.';
         if (editor.playing && editor.cut.layers.tooMany) return `Only the ${LayerPlayer.MOST} layers in front are shown here. The export has all of them.`;
         if (editor.playing && editor.cut.layers.level) return 'The layers play in lower quality, to keep up. The export is not affected.';
         return '';
@@ -1065,6 +1072,7 @@ editor.onChange = () => {
     timeline.changed();
     properties.render();
     effectsPanel.render();
+    joins.render();
     beforeAfter.render();
     cropper.render();
     projectChanged();

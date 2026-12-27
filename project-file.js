@@ -14,7 +14,7 @@ const projects = require('./public/project');
 const { writeSafely } = require('./storage');
 
 const ENDING = '.vforge';
-const VERSION = 8; // 1: one video. 2: no ratio and picture. 3: only the main layer. 4: no crop. 5: no text. 6: no shapes. 7: no effects. Still opened, and only written again when the user saves
+const VERSION = 9; // 1: one video. 2: no ratio and picture. 3: only the main layer. 4: no crop. 5: no text. 6: no shapes. 7: no effects. 8: no joins. Still opened, and only written again when the user saves
 const MAX_BYTES = 20 * 1024 * 1024; // the largest project has about 2 MB, and Steady needs half of one for 40 minutes
 const SETTINGS = {
     format: ['mp4', 'avi', 'mkv', 'mov', 'webm', 'flv', '3gp', 'mpeg', 'gif', 'mp3', 'wav', 'aac', 'flac'],
@@ -24,7 +24,7 @@ const SETTINGS = {
 };
 const FIELDS = {
     file: ['app', 'type', 'version', 'project', 'settings', 'outputName'],
-    project: ['version', 'nextId', 'output', 'media', 'layers', 'studies'],
+    project: ['version', 'nextId', 'output', 'media', 'layers', 'studies', 'joins'],
     output: ['width', 'height', 'fps', 'pickedSize', 'pickedFps', 'ratio', 'picture'],
     media: ['id', 'path', 'relative', 'name', 'kind', 'duration', 'width', 'height', 'fps', 'frames', 'numbering', 'hasSound', 'size', 'modified',
         'displayWidth', 'displayHeight', 'sampleRate', 'channels', 'layout', 'hdr'],
@@ -83,7 +83,7 @@ function check(data, extensions) {
     if ((Number.isInteger(versions[0]) && versions[0] > VERSION) || (Number.isInteger(versions[1]) && versions[1] > projects.VERSION)) {
         throw new ProjectError('This project was made with a newer VideoForge. Please update the app to open it. The file was not changed.');
     }
-    if (![1, 2, 3, 4, 5, 6, 7, VERSION].includes(versions[0])) throw new ProjectError('The version of this project file is not valid.');
+    if (![1, 2, 3, 4, 5, 6, 7, 8, VERSION].includes(versions[0])) throw new ProjectError('The version of this project file is not valid.');
     onlyKnown(data, FIELDS.file, 'its content');
     const { settings, outputName } = data;
     let { project } = data;

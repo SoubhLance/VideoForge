@@ -23,6 +23,7 @@ const layerExport = require('./layer-export');
 const layerSound = require('./layer-sound');
 const { prepareSound } = require('./sound-copy');
 const projects = require('./public/project');
+const effects = require('./public/effects');
 const about = require('./about');
 const textExport = require('./text-export');
 const unfinished = require('./unfinished');
@@ -604,7 +605,7 @@ function readProject(project, job, files, target = null) {
         if (other) return { status: 400, error: other };
     }
     if (projects.isJoin(project)) return { ...readJoin(project, media => getOrCreateJob(files?.[media.id]), target), layers };
-    if (target && (projects.isFramed(project, target) || projects.mainLayer(project).hidden)) return { ...readJoin(project, jobOf, target), layers };
+    if (projects.hasJoins(project) || (target && (projects.isFramed(project, target) || projects.mainLayer(project).hidden))) return { ...readJoin(project, jobOf, target), layers };
     const clips = projects.keptParts(project);
     const media = project.media.find(({ id }) => id === clips[0].mediaId);
     const map = job.edit?.map;
@@ -669,8 +670,9 @@ function readJoin(project, jobOf, target) {
     return {
         clips: null, frames: projects.totalFrames(known),
         join: {
-            isHidden: Boolean(target) && projects.mainLayer(known).hidden,
+            isHidden: Boolean(target) && projects.mainLayer(known).hidden, frames: projects.totalFrames(known),
             size: projects.frameSize(known, target || {}), picture, fps, sound: projects.soundFor(known), parts: projects.placedParts(known),
+            sounds: projects.hasJoins(known) ? projects.heardSounds(known) : null, // they are heard at the same time there
             files: new Map([...found].map(([id, { inputPath, inputExt, originalName, edit }]) => [id, { file: { inputPath, inputExt, originalName }, map: edit.map, studies: projects.studiesOf(known, id) }])),
         },
     };
@@ -888,7 +890,7 @@ let comparison = null; // the last result: { id, key, before, after, from, to }
 
 // The reply is one JSON object per line: { state: 'waiting' }, { progress }, then { key, from, to } or { error }
 app.post('/api/compare', async (req, res) => {
-    const { id, at, upscaleMode, aiModel, look = 'sharp', deinterlace, denoise, joinSize = null, picture = 'fit', crop = null, turn = 0 } = req.body;
+    const { id, at, upscaleMode, aiModel, look = 'sharp', deinterlace, denoise, joinSize = null, picture = 'fit', crop = null, turn = 0, effects: wanted = [], studies = [], frame: number = 0 } = req.body;
     const job = getOrCreateJob(id);
     if (!job) return res.status(404).json({ error: 'File not found' });
     if (!Number.isFinite(at) || at < 0) return res.status(400).json({ error: 'Invalid time' });
@@ -898,6 +900,10 @@ app.post('/api/compare', async (req, res) => {
     if (!isSize || !projects.PICTURES.includes(picture) || (!joinSize && !VALID_RESOLUTIONS.includes(resolution))) return res.status(400).json({ error: `Invalid resolution '${resolution}'` });
     const view = !crop && !turn ? {} : job.edit?.map && joinSize && readView(job.edit.map, crop, turn);
     if (!view) return res.status(400).json({ error: 'Invalid crop' });
+    const isRight = Array.isArray(wanted) && Array.isArray(studies) && studies.length <= 1000 && Number.isInteger(number) && number >= 0 && (!wanted.length || joinSize);
+    if (!isRight || (wanted.length && effects.problemOf(wanted)) || studies.some(study => !study || effects.problemOfStudy(study))) return res.status(400).json({ error: 'Invalid effects' });
+    const fx = effects.active(wanted, studies);
+    if (fx) view.fx = fx;
     const problem = aiProblem(upscaleMode, aiModel, look);
     if (problem) return res.status(problem.status).json({ error: problem.error });
 
@@ -911,7 +917,7 @@ app.post('/api/compare', async (req, res) => {
             const pictures = await onGpu(res, task => {
                 send({ progress: 0 });
                 return aiUpscaler.upscaleFrame(task, job, {
-                    ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, look, scale: AI_SCALES[upscaleMode], resolution, deinterlace, denoise, at, frame, picture, view
+                    ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, look, scale: AI_SCALES[upscaleMode], resolution, deinterlace, denoise, at, frame, picture, view, studies, number
                 }, progress => send({ progress }));
             }, () => send({ state: 'waiting' }));
             comparison = { id, key, ...pictures };
@@ -1461,6 +1467,8 @@ async function runJoin(job, join, options) {
     const { size } = join;
     await withCutDir(job, options, async (basic) => {
         const common = { ...basic, ...layerOptions(job, layers, basic, options) };
+        const { sounds, sound, files, fps, frames: total } = join;
+        if (sounds) common.mixed ??= { format: sound, make: () => layerSound.mixSound(job, { sounds, files, fps, total, sound }, basic) };
         if (useAI && join.isHidden) { // only clips on top can need the AI
             const { layersFor } = common;
             const enlarge = aiUpscaler.createEnlarger(job, {

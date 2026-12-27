@@ -1,5 +1,5 @@
 /**
- * layer-sound.js - The sound of an export with layers.
+ * layer-sound.js - The sound of an export with layers, or with joins between its clips.
  *
  * Every clip is read once and saved behind the one before it in a single file of plain samples. Then
  * the result is added up from that file, one second at a time, with public/mix.js. So the memory and
@@ -77,7 +77,7 @@ async function mixSound(job, { sounds, files, fps, total, sound }, { ffmpegPath,
                     if (!bytesRead) throw new Error('The sound of a layer is not complete.');
                     done += bytesRead;
                 }
-                mix.add(sum, data, { channels, rate, at: start - from, first: start - clip.at, length: clip.whole, volume: clip.volume, fadeIn: clip.fadeIn, fadeOut: clip.fadeOut });
+                mix.add(sum, data, { channels, rate, at: start - from, first: start - clip.at, length: clip.whole, volume: clip.volume, fadeIn: clip.fadeIn, fadeOut: clip.fadeOut, joinIn: clip.joinIn, joinOut: clip.joinOut });
             }
             active = active.filter(clip => clip.at + clip.length > to);
             await write(limiter.push(sum));

@@ -19,6 +19,9 @@
  *          degrees to the right. Without them, all of the picture is seen. seen() is the only place that knows its new shape.
  *          A video can also have effects: a list, see effects.js. What a study found is not in the clip but in
  *          studies: [{ mediaId, kind, in, out, ... }] of the project. Those are facts about a file, so they are no step for undo.
+ * Join:    joins: [{ from, to, kind, length }] of the project, only if there are any: what happens where the clip "from" of the main
+ *          layer ends and "to" begins, see JOINS. length: what the user wants, in thousandths of a second. fitJoins() decides what
+ *          there is room for, and settle() drops a join when its clips do not meet any more. Everything else is a plain cut.
  *          A text has no mediaId. It has the settings of TEXT and STYLE, and counts thousandths of a second like a sound.
  *          How it looks is only decided in text.js, for the player and the export.
  *          A shape and a drawing are made like a text: see STYLES_OF. Strokes of a drawing are [x, y, x, y, ...], from 0 to
@@ -31,9 +34,12 @@
 const VideoForgeProject = (() => {
     const { FONTS } = typeof module === 'undefined' ? VideoForgeFonts : require('./fonts');
     const effectsOf = typeof module === 'undefined' ? VideoForgeEffects : require('./effects');
-    const VERSION = 8; // 1: one video, without the facts from displayWidth on. 2: without ratio and picture. 3: only the main layer. 4: without crop and turn. 5: without text. 6: without shapes and drawings. 7: without effects
+    const VERSION = 9; // 1: one video, without the facts from displayWidth on. 2: without ratio and picture. 3: only the main layer. 4: without crop and turn. 5: without text. 6: without shapes and drawings. 7: without effects. 8: without joins
     const RATIOS = { original: null, '16:9': 16 / 9, '1:1': 1, '9:16': 9 / 16, '2.35:1': 2.35 };
     const PICTURES = ['fit', 'fill', 'stretch'];
+    /** Between two clips. overlaps: both are seen at the same time, so the video gets shorter. */
+    const JOINS = { dissolve: { name: 'Dissolve', overlaps: true }, black: { name: 'Fade to black', overlaps: false }, slide: { name: 'Slide', overlaps: true } };
+    const JOIN_LENGTH = [100, 2000, 500]; // smallest, largest, at the start
     const MAX_SIDE = 16384; // what the encoders can do
     const LAYER_TYPES = ['video', 'text', 'shape', 'drawing', 'sound'];
     const SOUND_FPS = '1000/1';
@@ -190,13 +196,13 @@ const VideoForgeProject = (() => {
      * Places clips end to end on the frames of the output. clips: [{ mediaId, inFrame, outFrame }].
      * Each frame of the output shows the source at the middle of its time, and that time is counted
      * exactly from the start of the timeline. So many joins never add up to an error, and a split
-     * alone changes nothing. Adds to every clip:
+     * alone changes nothing. overlaps: how many frames of the output each clip begins before the one in front of it ends. Adds to every clip:
      * start, length: in frames of the output. frameOf(place): the frame of the source that is shown there.
      * placeOf(frame): the first place of a frame of the source.
      * shift, step: frame n of the clip is first shown at start + ceil((shift + n * step[0]) / step[1])
      * early: seconds from the exact start of the clip to its first frame in the output
      */
-    function placeClips(project, clips, outputFps) {
+    function placeClips(project, clips, outputFps, overlaps = []) {
         const output = placesOf(outputFps);
         const rates = new Map([...new Set(clips.map(({ mediaId }) => mediaId))].map(id => [id, placesOf((id === undefined ? DRAWN.text : project.media.find(media => media.id === id)).fps)]));
         let base = output.num;
@@ -205,9 +211,10 @@ const VideoForgeProject = (() => {
         const half = base * output.den / (2n * output.num);
         const placeAt = (time) => Number(upTo(time - half, 2n * half));
         let time = 0n;
-        const placed = clips.map((clip) => {
+        const placed = clips.map((clip, i) => {
             const { num, den } = rates.get(clip.mediaId);
             const step = base * den / num;
+            if (overlaps[i]) time -= BigInt(overlaps[i]) * 2n * half; // whole frames, so no clip gets another length
             const from = time;
             const start = placeAt(from);
             time += BigInt(lengthOf(clip)) * step;
@@ -225,20 +232,97 @@ const VideoForgeProject = (() => {
         return { clips: placed, total: placeAt(time) };
     }
 
-    const layouts = new WeakMap();
-    /** The main layer on the frames of the output: { clips: see placeClips(), total }. */
-    function layout(project) {
-        if (!layouts.has(project)) layouts.set(project, placeClips(project, mainLayer(project).items, project.output.fps));
-        return layouts.get(project);
+    /** What each of the two clips gives to a join of this length, in frames of the output. The two sides of a fade follow each other. */
+    function sideOf({ kind, length }, fps) {
+        const { num, den } = parseFps(fps);
+        const frames = Math.max(1, Math.round(length * num / (1000 * den)));
+        return JOINS[kind].overlaps ? frames : Math.max(1, Math.round(frames / 2));
     }
 
-    /** What the main layer shows at a frame of the timeline: { item, frame } in the source, or null after the end. */
+    /**
+     * How long the joins can really be. lengths: of the clips, in frames of the output. A clip has only the frames that the user kept, for
+     * the joins at both of its ends, and at least one frame is seen without any. A join without enough room is a plain cut.
+     * Returns [{ index: of the second clip, join, side: see sideOf(), wanted: the side it should have, limit: the clip that is too short, or null }]
+     */
+    function fitJoins(items, lengths, joins, fps) {
+        const byClip = new Map(joins.map(join => [join.to, join]));
+        const all = items.map(({ id }, i) => { const join = byClip.get(id); return i && join?.from === items[i - 1].id ? join : null; });
+        const wanted = all.map(join => (join ? sideOf(join, fps) : 0));
+        const least = all.map(join => (join ? sideOf({ ...join, length: JOIN_LENGTH[0] }, fps) : 0));
+        const wish = [...wanted];
+        for (;;) {
+            const got = [...wish];
+            const limits = [];
+            const limit = (i, side, clip) => { if (side < got[i]) [got[i], limits[i]] = [side, items[clip]]; };
+            items.forEach((_, clip) => {
+                const room = lengths[clip] - 1;
+                const [head, tail] = [wish[clip], wish[clip + 1] || 0];
+                if (head + tail <= room) return;
+                const first = Math.min(head, Math.max(Math.floor(room / 2), room - tail)); // half for each, or what the other one leaves
+                if (head) limit(clip, first, clip);
+                if (tail) limit(clip + 1, Math.min(tail, room - first), clip);
+            });
+            let isRight = true;
+            for (let i = 1; i < wish.length; i++) {
+                if (!wish[i] || got[i] >= least[i]) continue;
+                wish[i] = 0;
+                isRight = false;
+                i++; // the next one may have enough room now
+            }
+            if (isRight) return all.flatMap((join, index) => (got[index] ? [{ index, join, side: got[index], wanted: wanted[index], limit: limits[index] || null }] : []));
+        }
+    }
+
+    const layouts = new WeakMap();
+    /**
+     * The main layer on the frames of the output: { clips, total, joins }. clips: see placeClips(), and also from and to: between them, a
+     * clip is the one that the user sees and edits. In an overlap both have pictures, and the border is in the middle.
+     * joins: see fitJoins(), and also { kind, start, length: in frames of the output, middle: the border, overlap: how much shorter the video is }
+     */
+    function layout(project) {
+        if (layouts.has(project)) return layouts.get(project);
+        const { items } = mainLayer(project);
+        const { fps } = project.output;
+        let { clips, total } = placeClips(project, items, fps);
+        const joins = project.joins?.length ? fitJoins(items, clips.map(({ length }) => length), project.joins, fps) : [];
+        const overlaps = [];
+        for (const { index, join, side } of joins) if (JOINS[join.kind].overlaps) overlaps[index] = side;
+        if (overlaps.length) ({ clips, total } = placeClips(project, items, fps, overlaps));
+        const borders = clips.map(({ start }, i) => start + Math.ceil((overlaps[i] || 0) / 2));
+        const result = {
+            total, clips: clips.map((clip, i) => ({ ...clip, from: borders[i], to: borders[i + 1] ?? total })),
+            joins: joins.map((one) => {
+                const { index, join: { kind }, side } = one;
+                const overlap = overlaps[index] || 0;
+                return { ...one, kind, overlap, start: clips[index].start - (overlap ? 0 : side), length: overlap || 2 * side, middle: borders[index] };
+            }),
+        };
+        layouts.set(project, result);
+        return result;
+    }
+
+    /** Does anything happen between the clips? */
+    const hasJoins = (project) => layout(project).joins.length > 0;
+
+    /**
+     * What is seen at picture n of a join, for the player and the export. dissolve: { share: of the second clip, 0 to 1 }.
+     * slide: { shift: how many pixels both clips are moved to the left, an even number }. black: { light: of the only clip, 0 to 1 }
+     */
+    function blendAt({ kind, length }, n, width = 0) {
+        const share = (n + 0.5) / length;
+        if (kind === 'dissolve') return { share };
+        if (kind === 'slide') return { shift: 2 * Math.round(share * share * (3 - 2 * share) * width / 2) };
+        const side = length / 2;
+        return { light: (n < side ? side - 1 - n : n - side) / side };
+    }
+
+    /** What the main layer shows at a frame of the timeline: { item, frame } in the source, or null after the end. In an overlap it is the clip that is seen more. */
     function frameAt(project, place) {
-        const found = layout(project).clips.find(({ start, length }) => place >= start && place < start + length);
+        const found = layout(project).clips.find(({ from, to }) => place >= from && place < to);
         return found ? { item: found.clip, frame: found.frameOf(place) } : null;
     }
 
-    /** Where a clip is on the timeline: { start, length, frameOf, placeOf } */
+    /** Where a clip is on the timeline: { start, length, from, to, frameOf, placeOf }, see layout() */
     const placeOfItem = (project, itemId) => layout(project).clips.find(({ clip }) => clip.id === itemId) || null;
 
     // ─── The other layers ───────────────────────────────────────────
@@ -292,12 +376,15 @@ const VideoForgeProject = (() => {
 
     /**
      * Every sound of the result: [{ mediaId, in, out, start, length, early, volume: 0 to 1, fadeIn, fadeOut: in seconds, main }].
-     * start and length are frames of the output, and the fades belong to the whole clip.
+     * start and length are frames of the output, and the fades belong to the whole clip. joinIn, joinOut: seconds of the joins at its ends.
      */
     function heardSounds(project) {
         const main = mainLayer(project);
-        const own = main.muted ? [] : placedParts(project).filter(({ mediaId }) => project.media.find(({ id }) => id === mediaId).hasSound)
-            .map(({ mediaId, in: from, out, start, length, early }) => ({ mediaId, in: from, out, start, length, early, volume: 1, fadeIn: 0, fadeOut: 0, main: true }));
+        const { num, den } = parseFps(project.output.fps);
+        const own = main.muted ? [] : placedParts(project).map(({ mediaId, in: from, out, start, length, early, join }, i, parts) => ({
+            mediaId, in: from, out, start, length, early, volume: 1, fadeIn: 0, fadeOut: 0, main: true,
+            ...(join && { joinIn: join.side * den / num }), ...(parts[i + 1]?.join && { joinOut: parts[i + 1].join.side * den / num }),
+        })).filter(({ mediaId }) => project.media.find(({ id }) => id === mediaId).hasSound);
         const others = placedLayers(project).filter(({ layer, item, media, start }) => !layer.muted && item.volume > 0 && media.hasSound && start < totalFrames(project))
             .map(({ item, start, length, early }) => ({
                 mediaId: item.mediaId, in: item.inFrame, out: item.outFrame, start, length, early,
@@ -451,7 +538,7 @@ const VideoForgeProject = (() => {
         const { ratio, picture } = project.output;
         const used = usedMedia(project);
         if (used.length !== 1) return false;
-        if (isCropped(project) || hasEffects(project)) return true;
+        if (isCropped(project) || hasEffects(project) || hasJoins(project)) return true;
         if (ratio === 'original' && picture === 'fit') return false;
         const [size, usual] = [frameSize(project, target), frameSize({ ...project, output: { ...project.output, ratio: 'original' } }, target)];
         return JSON.stringify(place(size, used[0], picture)) !== JSON.stringify(place(usual, used[0]));
@@ -487,9 +574,17 @@ const VideoForgeProject = (() => {
     }
 
     // ─── Make a project ─────────────────────────────────────────────
+    /** Without the joins whose clips do not meet any more. */
+    function withJoins({ joins, ...project }, isKept) {
+        const { items } = mainLayer(project);
+        const next = new Map(items.map(({ id }, i) => [id, items[i + 1]?.id]));
+        const kept = (joins || []).filter(join => next.has(join.from) && next.get(join.from) === join.to && (!isKept || isKept(join)));
+        return kept.length ? { ...project, joins: kept } : project;
+    }
+
     /** The only place that works out the output, and start, in and out of every clip. */
     function settle(project) {
-        const next = { ...project, output: outputFor(project) };
+        const next = { ...(project.joins ? withJoins(project) : project), output: outputFor(project) };
         const { clips } = layout(next);
         const timed = (item, start) => {
             const media = mediaOf(next, item);
@@ -529,7 +624,7 @@ const VideoForgeProject = (() => {
 
     /** A project of an older version, with what it did not know yet. */
     function upgrade(project) {
-        if (![1, 2, 3, 4, 5, 6, 7].includes(project.version)) return project;
+        if (![1, 2, 3, 4, 5, 6, 7, 8].includes(project.version)) return project;
         const picked = project.version === 1 ? { pickedSize: '', pickedFps: '' } : {};
         const shape = project.version >= 3 ? {} : { ratio: 'original', picture: 'fit' };
         const media = project.media.map(one => (project.version === 1 || one.kind === 'sound' ? asMedia(one, one.id) : one));
@@ -575,7 +670,9 @@ const VideoForgeProject = (() => {
             if (layer.type === 'sound') parts[0].fadeOut = parts[1].fadeIn = 0; // a fade belongs to the ends
         }
         const items = [...layer.items.slice(0, index), ...parts, ...layer.items.slice(index + 1)];
-        return { project: { ...replaceLayer(project, layer, { ...layer, items }), nextId: project.nextId + 1 }, problem: null };
+        // The join at its end belongs to the second part now
+        const joined = project.joins ? { ...project, joins: project.joins.map(join => (join.from === itemId ? { ...join, from: parts[1].id } : join)) } : project;
+        return { project: { ...replaceLayer(joined, layer, { ...layer, items }), nextId: project.nextId + 1 }, problem: null };
     }
 
     /** Take a clip out. In the main layer the clips after it move up. Another layer goes with its last clip. */
@@ -1028,6 +1125,73 @@ const VideoForgeProject = (() => {
         return kept.length ? { ...rest, studies: kept } : rest;
     }
 
+    // ─── Between two clips ──────────────────────────────────────────
+    /** The place where a clip meets the one in front of it: { index, from, to: the clips, join: what the user wants, used: see layout(), names } or null. */
+    function borderOf(project, itemId) {
+        const { items } = mainLayer(project);
+        const index = items.findIndex(({ id }) => id === itemId);
+        if (index < 1) return null;
+        const [from, to] = [items[index - 1], items[index]];
+        return {
+            index, from, to, names: [from, to].map(item => mediaOf(project, item).name),
+            join: (project.joins || []).find(join => join.to === to.id) || null, used: layout(project).joins.find(one => one.index === index) || null,
+        };
+    }
+
+    /** Change what happens in front of a clip. kind: of JOINS, or null for a plain cut. length: in thousandths of a second. */
+    function setJoin(project, itemId, { kind, length }) {
+        const border = borderOf(project, itemId);
+        const { locked, name } = mainLayer(project);
+        if (!border) return refuse(project, 'Two clips have to meet here.');
+        if (locked) return refuse(project, `The layer ${name} is locked.`);
+        const old = border.join;
+        const wanted = kind === undefined ? old?.kind : kind;
+        if (wanted === undefined || (wanted !== null && !Object.hasOwn(JOINS, wanted)) || (length !== undefined && !Number.isFinite(length))) return refuse(project, 'This cannot be done between two clips.');
+        const others = (project.joins || []).filter(join => join !== old);
+        if (wanted === null) return old ? { project: settle({ ...project, joins: others }), problem: null } : refuse(project, null);
+        const bright = [border.from, border.to].map(item => mediaOf(project, item)).find(({ hdr }) => hdr);
+        if (bright) return refuse(project, `${bright.name} is an HDR video. This version can only make plain cuts there.`);
+        const [least, most, usual] = JOIN_LENGTH;
+        const changed = { from: border.from.id, to: itemId, kind: wanted, length: Math.round(Math.max(least, Math.min(most, length ?? old?.length ?? usual))) };
+        if (old && JSON.stringify(changed) === JSON.stringify(old)) return refuse(project, null);
+        const next = settle({ ...project, joins: [...others, changed] });
+        if (borderOf(next, itemId).used) return { project: next, problem: null };
+        const { clips } = layout(project);
+        const short = clips[border.index].length < clips[border.index - 1].length ? 1 : 0;
+        return refuse(project, `There is no room for this here. The clip of ${border.names[short]} is too short.`);
+    }
+
+    /** Use the join in front of a clip everywhere. Returns also count: the joins that changed, and left: where it was not possible. */
+    function copyJoin(project, itemId) {
+        const source = borderOf(project, itemId)?.join;
+        let next = project;
+        let [count, left] = [0, 0];
+        for (const { id } of mainLayer(project).items.slice(1)) {
+            if (id === itemId) continue;
+            const { project: changed, problem } = setJoin(next, id, source ? { kind: source.kind, length: source.length } : { kind: null });
+            if (problem) left++;
+            if (changed !== next) count++;
+            next = changed;
+        }
+        return { project: next, problem: null, count, left };
+    }
+
+    /**
+     * What an edit did to the joins besides what was asked: [{ what: 'shorter', 'full': no room any more, or 'apart', kind, names, used }]. Not for a
+     * clip that is gone. changed: the join that the user has just changed, see borderOf().
+     */
+    function joinChanges(before, after, changed = null) {
+        return layout(before).joins.flatMap((old) => {
+            const { names, join, from } = borderOf(before, old.join.to);
+            if (join.to === changed || !find(after, join.to) || !find(after, join.from)) return [];
+            const now = borderOf(after, join.to);
+            if (now?.used) return now.join.kind === join.kind && now.join.length === join.length && now.used.side < old.side ? [{ what: 'shorter', kind: join.kind, names, used: now.used }] : [];
+            const isRest = (item) => item.mediaId === from.mediaId && item.outFrame === from.outFrame && item.inFrame === find(after, join.from).item.outFrame; // it was split
+            const isSame = now && (now.from.id === join.from || isRest(now.from));
+            return [{ what: isSame ? 'full' : 'apart', kind: join.kind, names, used: null }];
+        });
+    }
+
     // ─── Several files ──────────────────────────────────────────────
     /** Put a whole video in the main layer. index: its place, the end if there is none. */
     function insert(project, mediaId, index = Infinity) {
@@ -1112,7 +1276,9 @@ const VideoForgeProject = (() => {
     const drag = (history, project) => ({ ...history, present: project, dragStart: history.dragStart || history.present });
 
     /** Finish an edit. A whole drag is one step, and an edit that changed nothing is none. */
-    function commit(history, project = history.present) {
+    function commit(history, edited = history.present) {
+        // A drag can take away the room of a join and give it back. When it ends, a join without room is a plain cut.
+        const project = edited.joins ? withJoins(edited, ({ to }) => borderOf(edited, to).used) : edited;
         const before = history.dragStart || history.present;
         if (project === before || JSON.stringify(project) === JSON.stringify(before)) return { ...history, present: before, dragStart: null };
         return { past: [...history.past, before], present: project, future: [], dragStart: null };
@@ -1134,17 +1300,20 @@ const VideoForgeProject = (() => {
 
     // ─── Export ─────────────────────────────────────────────────────
     /**
-     * What the export keeps: [{ mediaId, in, out }] in frames of the source, with crop, turn and fx if there are any. Parts that touch
+     * What the export keeps: [{ mediaId, in, out }] in frames of the source, with crop, turn and fx if there are any, and with join: what
+     * happens in front of it, { kind, side, length, overlap } of layout(). Parts that touch
      * there, like after a split with nothing removed, are one part. So a split alone never
      * changes the picture, not even with filters that look at neighbouring frames.
      */
     function keptParts(project) {
         const parts = [];
-        for (const item of mainLayer(project).items) {
+        const joins = new Map(project.joins ? layout(project).joins.map(({ index, kind, side, length, overlap }) => [index, { kind, side, length, overlap }]) : []);
+        for (const [i, item] of mainLayer(project).items.entries()) {
             const { mediaId, inFrame, outFrame } = item;
             const last = parts.at(-1);
             const look = lookOf(project, item);
-            if (last && last.mediaId === mediaId && last.out === inFrame && sameView(last, look)) last.out = outFrame;
+            if (joins.has(i)) parts.push({ mediaId, in: inFrame, out: outFrame, ...look, join: joins.get(i) });
+            else if (last && last.mediaId === mediaId && last.out === inFrame && sameView(last, look)) last.out = outFrame;
             else parts.push({ mediaId, in: inFrame, out: outFrame, ...look });
         }
         return parts;
@@ -1156,7 +1325,7 @@ const VideoForgeProject = (() => {
      */
     function placedParts(project) {
         const parts = keptParts(project);
-        const placed = placeClips(project, parts.map(part => ({ mediaId: part.mediaId, inFrame: part.in, outFrame: part.out })), project.output.fps);
+        const placed = placeClips(project, parts.map(part => ({ mediaId: part.mediaId, inFrame: part.in, outFrame: part.out })), project.output.fps, parts.map(({ join }) => join?.overlap || 0));
         return placed.clips.map(({ clip, ...place }, i) => ({ ...parts[i], ...place }));
     }
 
@@ -1204,6 +1373,7 @@ const VideoForgeProject = (() => {
         const { width, height } = frameSize(project, target || {});
         if (target && Math.max(width, height) > MAX_SIDE) return `The result would be ${width} × ${height}, which is too large. Choose a Resolution under More options.`;
         const hdr = usedMedia(project).find(media => media.hdr);
+        if (hdr && hasJoins(project)) return `${hdr.name} is an HDR video. This version can only make plain cuts between its clips.`;
         if (hdr && !isJoin(project)) return `${hdr.name} is an HDR video. This version cannot crop it or change its ratio or picture. ${isCropped(project) ? 'Reset the crop' : 'Choose Original and Fit'}.`;
         if (hdr) return `${hdr.name} is an HDR video. This version cannot join HDR with other videos. Export it on its own.`;
         const short = placedParts(project).find(({ length }) => !length);
@@ -1257,6 +1427,12 @@ const VideoForgeProject = (() => {
             const problem = media.some(({ id, kind }) => id === mediaId && kind === 'video') ? effectsOf.problemOfStudy(study) : 'What was found out about a video is not valid.';
             if (problem) return problem;
         }
+        const { joins = [] } = project;
+        const main = layers.find(layer => layer.main).items;
+        const places = new Map(main.map(({ id }, i) => [id, main[i + 1]?.id]));
+        const isJoinRight = (join) => isObject(join) && Object.keys(join).sort().join() === 'from,kind,length,to' && Object.hasOwn(JOINS, join.kind) && Number.isInteger(join.length)
+            && join.length >= JOIN_LENGTH[0] && join.length <= JOIN_LENGTH[1] && isText(join.to) && places.get(join.from) === join.to;
+        if (!Array.isArray(joins) || !joins.every(isJoinRight) || new Set(joins.map(({ to }) => to)).size !== joins.length) return 'What happens between two clips of the project is not valid.';
         const items = layers.flatMap(layer => layer.items);
         if (items.length > MAX_ITEMS) return `A project can have at most ${MAX_ITEMS} clips.`;
         if (!isUnique(items)) return 'Two clips in the project have the same id.';
@@ -1286,6 +1462,7 @@ const VideoForgeProject = (() => {
 
     return {
         VERSION, RATIOS, PICTURES, LAYER_TYPES, LOOKS, PAINTS, ALIGNS, STYLES, TEXT_KEYS, MAX_TEXT, SOUND_FPS, SHAPES, SPAN, STYLES_OF, paint, isBlur, shownTexts, shownDrawn, shownBlurs, placeBlur, underBlur, addText, addShape, addStroke, setStyle, nameOf, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, placedLayers, endOf, pastEnd, shownLayers, heardSounds, isLayered, isPlain,
+        JOINS, JOIN_LENGTH, hasJoins, blendAt, borderOf, setJoin, copyJoin, joinChanges,
         studiesOf, lookOf, hasEffects, whyNoEffects, addEffect, removeEffect, setEffect, copyEffects, missingStudies, addStudy, tidy,
         seen, isCut, viewOf, sameView, turnRect, fitCrop, roomyCrop, shareOf, setCrop: withBlurs(setCrop), shapes, isCropped, placeLayer, smallLayers, allUsed, moveTo, addLayer, setLook: withBlurs(setLook, false), setLayer, moveLayer, whyKeepMedia, totalFrames, duration, find, frameAt, layout, placeOfItem,
         create, upgrade, trim, split, remove: withBlurs(remove), move: withBlurs(move), insert: withBlurs(insert), showOnly, removeMedia, pickOutput: withBlurs(pickOutput),

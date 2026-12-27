@@ -30,7 +30,7 @@ async function openEditor(answers = [READY], info = { video: {} }) {
     const timeline = { moved() {}, grown() {}, reveal() {}, said() {} };
     const player = { edited: null, playing: () => false, time: () => 0, unload() {} };
     const page = vm.createContext({
-        VideoForgeProject, CutPlayer: StandInPlayer, VideoForgeText: { keep() {}, isLoaded: () => true }, textPanel: { type() {}, render() {} }, panels: { bring() {}, render() {} }, player, timeline, setTimeout, $: () => ({ hidden: true }),
+        VideoForgeProject, CutPlayer: StandInPlayer, VideoForgeText: { keep() {}, isLoaded: () => true }, textPanel: { type() {}, render() {} }, panels: { bring() {}, render() {} }, player, timeline, setTimeout, $: () => ({ hidden: true }), effectsPanel: { group: 'joins', show() {} }, queueMicrotask,
         video: { pause() {}, addEventListener() {} }, showToast: text => toasts.push(text),
         getJson: async (url, body) => {
             sent.push([url, body]);
@@ -412,4 +412,71 @@ test('a preset keeps the look of AI upscale', () => {
         assert.ok(presets.length > 0);
         assert.equal(options.look, look);
     }
+});
+
+test('joins between clips are steps, the playhead stays on them, and the user hears when one gets shorter', async () => {
+    const { editor, toasts } = await openEditor();
+    const joins = () => VideoForgeProject.layout(editor.project).joins.map(({ kind, side }) => [kind, side]);
+    const steps = () => editor.history.past.length;
+    editor.seek(400);
+    editor.split();
+    editor.seek(700);
+    editor.split();
+    const [, second, third] = editor.clips;
+    editor.selectJoin(second.id);
+    assert.deepEqual([editor.selected, editor.chosenJoin.index, editor.position, editor.hasProperties], [null, 1, 400, true]);
+    editor.setJoin(second.id, { kind: 'dissolve', length: 1000 });
+    assert.deepEqual([joins(), editor.frames, editor.position, steps()], [[['dissolve', 25]], 975, 388, 3]);
+
+    // All values of the slider are one step
+    for (const length of [1200, 1600, 2000]) assert.ok(editor.tryJoinLength(length, false));
+    assert.deepEqual([joins(), editor.frames, steps()], [[['dissolve', 50]], 950, 3]);
+    editor.endChange();
+    assert.equal(steps(), 4);
+    editor.undo();
+    assert.equal(editor.frames, 975);
+    editor.redo();
+
+    editor.joinForAll();
+    assert.deepEqual([joins(), toasts.at(-1)], [[['dissolve', 50], ['dissolve', 50]], 'Used on every join']);
+
+    // Play this join stops after it
+    editor.playJoin();
+    assert.deepEqual([editor.playing, editor.position, editor.stopAt], [true, 325, 425]);
+    editor.pause();
+
+    // Less room: both are told, in the step of the trim
+    const before = steps();
+    editor.startTrim(second.id, 'out');
+    editor.moveTrim(second.inFrame + 61);
+    editor.endTrim();
+    assert.deepEqual([joins(), steps()], [[['dissolve', 30], ['dissolve', 30]], before + 1]);
+    assert.match(toasts.at(-1), /^2 joins got shorter/);
+    editor.undo();
+    assert.deepEqual(joins(), [['dissolve', 50], ['dissolve', 50]]);
+
+    // Without the clip in the middle, others meet
+    editor.select(second.id);
+    assert.equal(editor.chosenJoin, null);
+    editor.remove();
+    assert.deepEqual(joins(), []);
+    editor.undo();
+    editor.selectJoin(third.id);
+    editor.remove(); // the Delete key makes it a plain cut
+    assert.deepEqual([joins(), editor.clips.length], [[['dissolve', 50]], 3]);
+});
+
+test('with a join the copies of the sound are used, and a blur box at it is said', async () => {
+    const { editor, toasts, sent } = await openEditor();
+    editor.seek(500);
+    editor.split();
+    editor.setJoin(editor.clips[1].id, { kind: 'black' });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(sent.some(([url]) => url.endsWith('/sound')));
+    assert.deepEqual([editor.cut.layers.hearing, editor.cut.layers.sounds.length, editor.frames], ['mixed', 2, 1000]);
+    editor.apply(VideoForgeProject.addShape(editor.project, 'blur', {}, 600));
+    editor.setJoin(editor.clips[1].id, { kind: 'slide' });
+    assert.match(toasts.at(-1), /blur boxes stay where they are/);
+    editor.setJoin(editor.clips[1].id, { kind: null });
+    assert.equal(editor.project.joins, undefined);
 });

@@ -158,7 +158,7 @@ test('a project file keeps effects and studies, and one of version 7 or with som
     assert.equal(old.version, P.VERSION);
     assert.throws(() => opened(project, (data) => { data.project.layers[0].items[0].effects[0].kind = 'glitter'; }), /does not know the effect glitter/);
     assert.throws(() => opened(project, (data) => { data.project.studies[1].path = 'x'; }), /not valid/);
-    assert.throws(() => opened(project, (data) => { data.project.version = 9; }), /newer/);
+    assert.throws(() => opened(project, (data) => { data.project.version = P.VERSION + 1; }), /newer/);
     // The frames were counted in another way: the studies are done again
     const { project: counted } = P.renumber(project, 'm1', { ...FACTS, frames: 900, numbering: 'n2' });
     assert.equal(P.validate(counted), null);

@@ -14,7 +14,7 @@ const os = require('os');
 const path = require('path');
 const ffmpeg = require('fluent-ffmpeg');
 const { place, seen, isCut, roomyCrop } = require('./public/project');
-const { colourFilters } = require('./effect-export');
+const { steadyFilters, colourFilters } = require('./effect-export');
 const { roomFilters, trimFilters } = require('./crop');
 const control = require('./job-control');
 const paths = require('./paths');
@@ -419,7 +419,7 @@ const soundFilter = ({ steadyClock }) => (steadyClock
     ? `a${skipWrongTimes('select', 0)},aresample=async=1:first_pts=0:min_hard_comp=0.03`
     : 'aresample=async=1:first_pts=0');
 
-function startReader(job, ffmpegPath, source, { deinterlace, denoise, view }, damage, { seek = 0, frames = 0 } = {}) {
+function startReader(job, ffmpegPath, source, { deinterlace, denoise, view, steady = [] }, damage, { seek = 0, frames = 0 } = {}) {
     const start = source.steadyClock ? seek.toFixed(3) : 0; // time of the first frame
     const filters = [
         source.steadyClock && skipWrongTimes('select', start),
@@ -428,7 +428,7 @@ function startReader(job, ffmpegPath, source, { deinterlace, denoise, view }, da
         denoise && 'hqdn3d=2:1.5:3:3',
         // Fills gaps by repeating a frame, so the picture never runs ahead of the sound
         `fps=${source.fps}:start_time=${start}`,
-        ...roomFilters(source, view),
+        ...steady, ...roomFilters(source, view),
         `scale=in_color_matrix=${source.matrix}:flags=lanczos+accurate_rnd+full_chroma_int`,
         'format=rgb24',
     ].filter(Boolean);
@@ -623,6 +623,7 @@ async function pickEncoder({ ffmpegPath, format, settings, gpuEncoders }, { widt
 }
 
 function startWriter(job, options, source, encoder, { picture, frame }, layers = null) {
+    const mixer = options.cut?.mixer; // what happens between the clips, see join-mixer.js
     const { ffmpegPath, format, settings, partPath, cut } = options;
     const filters = [
         `scale=${picture.width}:${picture.height}:flags=lanczos+accurate_rnd:out_color_matrix=bt709:out_range=tv`,
@@ -640,7 +641,7 @@ function startWriter(job, options, source, encoder, { picture, frame }, layers =
         '-map', '1:a:0', '-c:a', settings.acodec, ...(format === '3gp' ? [] : ['-b:a', settings.audioBitrate]),
         ...(cut ? [] : ['-af', soundFilter(source)]),
     ] : [];
-    const writer = layers ? startLayeredWriter(job, options, source, encoder, frame, chain, audio, layers) : run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-progress', 'pipe:1', ...(cut ? [] : clockArgs(source)),
+    const writer = layers || mixer ? startLayeredWriter(job, options, source, encoder, frame, chain, audio, layers) : run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-progress', 'pipe:1', ...(cut ? [] : clockArgs(source)),
         '-f', 'image2pipe', '-c:v', 'png', '-framerate', source.fps, '-i', 'pipe:0',
         ...(cut ? cut.sound || [] : [...source.dropOtherSound, ...sourceArgs(job)]),
         '-map', '0:v:0', ...chain, '-c:v', encoder, ...encoderOptions(encoder, format, settings),
@@ -661,7 +662,7 @@ function startWriter(job, options, source, encoder, { picture, frame }, layers =
 }
 
 /**
- * With something on top there are two programs: one makes the finished pictures of the main video, as without
+ * With something on top or between the clips there are two programs: one makes the finished pictures of the main video, as without
  * layers, and the other one encodes them after the layers were drawn into them. It looks like one program.
  */
 function startLayeredWriter(job, { ffmpegPath, format, settings, partPath, cut }, source, encoder, { width, height }, chain, audio, layers) {
@@ -678,7 +679,8 @@ function startLayeredWriter(job, { ffmpegPath, format, settings, partPath, cut }
     };
     both.done = (async () => {
         try {
-            await layers.pump(maker.proc.stdout, writer);
+            const { mixer } = cut;
+            await (layers ? layers.pump(maker.proc.stdout, writer, mixer) : mixer.pump(job, maker.proc.stdout, writer));
             const code = writer.proc.exitCode ?? await maker.done;
             if (code !== 0) throw new Error(`Encoding failed: ${lastLine(both.output) || `exit code ${code}`}`);
             writer.proc.stdin.end();
@@ -926,6 +928,7 @@ async function processVideoWithAI(job, options) {
             job.stage = 'Preparing the layers';
             await layers.prepare();
         }
+        cut?.mixer?.check();
         const writer = startWriter(job, options, source, encoder, size, layers);
         session.processes.push(writer);
         writer.progress.on('data', () => watch.progress('written', writer.written));
@@ -967,7 +970,7 @@ async function processVideoWithAI(job, options) {
         job.stage = 'Finishing the video';
         job.speed = job.eta = null;
         await writing;
-        await finishWriter(writer, state.finished - onTop, encoder);
+        await finishWriter(writer, state.finished - onTop - (cut?.overlap || 0), encoder);
         job.damaged = cut ? cut.damaged : damage.ranges;
     } catch (err) {
         throw job.cancelRequested ? new control.CancelledError() : err;
@@ -977,6 +980,7 @@ async function processVideoWithAI(job, options) {
         session.closed = true;
         await layers?.close();
         await Promise.all(session.processes.map(stop));
+        await options.cut?.mixer?.close();
         await next?.catch(() => {}); // it may still be saving a frame
         removeFolder(dir);
     }
@@ -1046,7 +1050,8 @@ async function toJpeg(job, ffmpegPath, input, output, { width, height }, grain =
 /**
  * The frame at options.at, before and after, made like an export makes it.
  * task is cancelled like a job. options: { ai, ffmpegPath, model, look, scale, resolution, deinterlace, denoise, at,
- * frame: { width, height } of a result with its own shape, picture: see place() in project.js, view: crop and turn of the clip }
+ * frame: { width, height } of a result with its own shape, picture: see place() in project.js, view: of the clip, see viewOf() there,
+ * studies, number: of the frame, if the view has effects }
  * Returns JPEGs: { before, after, from: { width, height }, to: { width, height } }
  */
 async function upscaleFrame(task, target, options, onProgress = () => {}) {
@@ -1074,7 +1079,8 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
         const from = { width: shown.displayWidth, height: shown.displayHeight };
         const to = frame || outputSize(source, options.scale, options.resolution).picture;
         const placeIn = (size) => ({ source, view, fit: place(size, { displayWidth: from.width, displayHeight: from.height }, picture) });
-        const original = await readFrame(source, { view }, 'original');
+        const steady = steadyFilters(view, options.studies, [{ in: options.number, out: options.number + 1 }], dir);
+        const original = await readFrame(source, { view, steady }, 'original');
         let small = from;
         if (frame) { // the same part of the picture, at the size it has in the file
             const factor = from.width / placeIn(frame).fit.width;
@@ -1085,7 +1091,7 @@ async function upscaleFrame(task, target, options, onProgress = () => {}) {
         }
         const before = await toJpeg(job, options.ffmpegPath, fileOf(original, frame ? 'outDir' : 'inDir'), path.join(dir, 'before.jpg'), small);
 
-        const chunk = await readFrame(source, options, 'cleaned');
+        const chunk = await readFrame(source, { ...options, steady }, 'cleaned');
         if (frame) chunk.segment = placeIn(frame);
         keepPlain(chunk, look);
         await upscaleChunk(job, options.ai, model, options.scale, chunk, {

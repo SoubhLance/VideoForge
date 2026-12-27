@@ -62,6 +62,7 @@
                     <div class="scales" id="effectGroups" role="group" aria-label="Kind of effect">
                         <button type="button" data-group="repair" aria-pressed="true">Repair</button>
                         <button type="button" data-group="looks" aria-pressed="false">Looks</button>
+                        <button type="button" data-group="joins" aria-pressed="false">Between clips</button>
                     </div>
                 </div>
                 <div class="media-scroll">
@@ -265,6 +266,23 @@
                 <div class="place-head"></div>
         <section class="properties" id="propertiesPanel" data-panel="properties" aria-label="Properties" hidden>
             <p class="mute" id="propEmpty">Click a clip in the timeline to see its properties.</p>
+            <div class="prop-join" id="propJoin" hidden>
+                <h2>Between two clips</h2>
+                <p class="small mute" id="joinNames"></p>
+                <div class="prop-locked" id="joinLocked" hidden><span>This layer is locked.</span><button type="button" class="btn" id="joinUnlock">Unlock</button></div>
+                <fieldset id="joinFields">
+                    <div class="join-kinds" id="joinKinds" role="group" aria-label="What happens between the clips">
+                        <button type="button" data-kind="plain">Plain cut</button><button type="button" data-kind="dissolve">Dissolve</button><button type="button" data-kind="black">Fade to black</button><button type="button" data-kind="slide">Slide</button>
+                    </div>
+                    <div class="join-more">
+                        <label class="prop-volume" id="joinLengthRow"><span>Length</span><input type="range" id="joinLength" min="0.1" max="2" step="0.1"><span class="num" id="joinSeconds"></span></label>
+                        <p class="small mute" id="joinInfo"></p>
+                        <p class="small join-short" id="joinShort" role="status" hidden></p>
+                    </div>
+                </fieldset>
+                <button type="button" class="btn join-play" id="joinPlay"><svg class="icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5l12 7-12 7z"></path></svg>Play this join</button>
+                <button type="button" class="btn" id="joinForAll">Use on every join</button>
+            </div>
             <div id="propBody" hidden>
                 <div class="prop-head">
                     <b id="propName" tabindex="-1"></b>
@@ -471,6 +489,7 @@
     <script src="media.js"></script>
     <script src="studies.js"></script>
     <script src="effects-panel.js"></script>
+    <script src="joins.js"></script>
     <script src="viewer.js"></script>
     <script src="properties.js"></script>
     <script src="paint-panel.js"></script>

@@ -11,19 +11,21 @@ const VideoForgeMix = (() => {
     const BACK = 0.15;   // about the time until it is as loud as before
 
     /**
-     * sound: { volume, fadeIn, fadeOut: in seconds }, length: of the whole clip in samples.
-     * The volume at a sample of the clip, 0 to 1.
+     * sound: { volume, fadeIn, fadeOut, joinIn, joinOut: in seconds }, length: of the whole clip in samples.
+     * The volume at a sample of the clip, 0 to 1. joinIn and joinOut are the joins with the clips beside it. There, the power of both
+     * sounds together stays the same, so it is as loud as before and after. A fade to black dips between them.
      */
-    function gainAt({ volume = 1, fadeIn = 0, fadeOut = 0 }, length, rate, n) {
+    const soft = (seconds, rate, n) => (seconds ? Math.sin(Math.PI / 2 * Math.max(0, Math.min(1, (n + 0.5) / (seconds * rate)))) : 1);
+    function gainAt({ volume = 1, fadeIn = 0, fadeOut = 0, joinIn = 0, joinOut = 0 }, length, rate, n) {
         const up = fadeIn ? Math.min(1, n / (fadeIn * rate)) : 1;
         const down = fadeOut ? Math.min(1, (length - 1 - n) / (fadeOut * rate)) : 1;
-        return volume * Math.max(0, up) * Math.max(0, down);
+        return volume * Math.max(0, up) * Math.max(0, down) * soft(joinIn, rate, n) * soft(joinOut, rate, length - 1 - n);
     }
 
     /** Add samples to a sum. at: where in the sum. first: the number of the first sample in its clip. All counts are for one channel. */
     function add(sum, samples, { channels, rate, at = 0, first = 0, length = Infinity, ...sound }) {
         const count = Math.min(samples.length / channels, sum.length / channels - at);
-        const isSteady = !sound.fadeIn && !sound.fadeOut;
+        const isSteady = !sound.fadeIn && !sound.fadeOut && !sound.joinIn && !sound.joinOut;
         const steady = sound.volume ?? 1;
         for (let i = 0, from = 0, to = at * channels; i < count; i++) {
             const gain = isSteady ? steady : gainAt(sound, length, rate, first + i);

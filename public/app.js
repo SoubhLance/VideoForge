@@ -367,7 +367,8 @@ $('compareBtn').addEventListener('click', () => {
     }
     stopEstimates(); // they would keep the GPU busy
     const { width, height } = editor.joined || editor.framed ? finalSize() : {};
-    compare.start({ ...aiRequest(), ...(width ? { joinSize: `${width}x${height}`, picture: editor.project.output.picture, ...editor.shown().item } : {}) }, upscaleName()).finally(planEstimates);
+    const { file: shown, seconds, item, ...effects } = width ? editor.shown() : {};
+    compare.start({ ...aiRequest(), ...(width ? { joinSize: `${width}x${height}`, picture: editor.project.output.picture, ...item, ...effects } : {}) }, upscaleName()).finally(planEstimates);
 });
 
 // ─── Time estimates ─────────────────────────────────────────────────
@@ -1139,6 +1140,7 @@ function openGuide() {
     const texts = {
         'How do I cut a video?': 'Click a clip in the timeline and drag its ends, or move the playhead and press Split. Delete removes the selected clip and closes the gap. Drag a clip to give it another place. Undo brings everything back, and the original file is never changed.',
         'How do I join videos?': 'Import another video. It waits in Media, which you can turn on and off under View. Press + to add it to the end of the timeline, or drag it to a place. The first clip sets the size and the frame rate. Clips with another shape get black bars, and clips without sound are silent.',
+        'How do I blend two clips?': 'Click the button where two clips meet and choose Dissolve, Fade to black or Slide in Properties. Or drag one there from Effects, Between clips. The sound fades across too. Dissolve and Slide let the clips overlap, so the video gets a little shorter. Layers keep their time. Use on every join does the same everywhere, and Plain cut or Delete takes it away.',
         'How do I put a video or music on top?': 'Move the playhead to the place and press Add layer. Each layer has a row of its own, and the first row is in front. Drag a clip to another time, drag its ends to trim it, and drag the name of a layer up or down to change what is in front. The eye hides, the speaker mutes and the lock protects a layer. Properties has the place, size, opacity and volume. A video on top starts muted. What goes on after the end of the main video is not exported.',
         'How do I add a title?': 'Move the playhead and press Text beside the picture. The new title lasts 5 seconds, and you can type at once. Press Enter for another line. Properties has six looks, the fonts, the colours, an outline, a shadow and a background. Drag the title in the picture to move it, or a corner to resize it. In the timeline, drag its ends to change when it is seen. Letters that the chosen font does not have come from another font of the app, also Bengali and Hindi.',
         'How do I draw on the video?': 'The tools are beside the picture. Shape has a box, a circle and an arrow: choose one and drag in the picture. With the pen you draw freely, and lines that follow each other become one drawing. Press Escape or Select when you are done. All of them can be moved, resized, coloured, locked and trimmed like a title.',

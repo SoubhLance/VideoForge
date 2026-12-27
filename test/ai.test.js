@@ -7,6 +7,7 @@ const path = require('path');
 const { startServer, probe, root, breakEncoder, breakPacketTime } = require('./helpers');
 const { makeClip, readFrames } = require('./counter-clips');
 const P = require('../public/project');
+const { packMoves } = require('../public/effects');
 
 let server, ai;
 before(async () => {
@@ -539,6 +540,31 @@ test('compare gives the same frame before and after, and makes it once', async (
     assert.equal((await fetch(`${server.base}/api/compare/${id}/after?key=${encodeURIComponent(key)}`)).status, 404);
     assert.ok(!fs.existsSync(path.join(server.workDir, 'temp', `compare_${id}`)));
     for (const bad of [{ at: -1 }, { at: '1' }, { upscaleMode: '8x' }, { aiModel: 'x' }, { resolution: 'x' }]) assert.equal((await compareFrame(id, bad)).status, 400);
+});
+
+test('compare shows the effects of the clip, before and after', async () => {
+    const { id } = server.app.importFile(server.makeClip({ seconds: 2 }));
+    const steady = { kind: 'steady', on: true, strength: 100, in: 0, out: 50 };
+    const effects = [{ kind: 'bw', on: true, strength: 100 }, steady];
+    const studies = [{ kind: 'steady', in: 0, out: 50, path: packMoves(Array.from({ length: 50 }, (_, i) => [i === 25 ? 8 : 0, 0, 0])), width: 320, height: 240, fps: 25 }];
+    const seen = { joinSize: '640x480', effects, studies, frame: 25 };
+    const pictures = [];
+    for (const options of [{ joinSize: '640x480' }, seen, { ...seen, effects: effects.slice(0, 1) }]) {
+        const { key, error } = (await linesOf(await compareFrame(id, { ...options, at: 1.02 }))).at(-1);
+        assert.ok(key, error);
+        pictures.push(await Promise.all(['before', 'after'].map(async (side) => {
+            const file = path.join(root, `effect-${side}.jpg`);
+            fs.writeFileSync(file, Buffer.from(await (await fetch(`${server.base}/api/compare/${id}/${side}?key=${encodeURIComponent(key)}`)).arrayBuffer()));
+            return spawnSync('ffmpeg', ['-v', 'error', '-i', file, '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'], { maxBuffer: 1e8 }).stdout;
+        })));
+    }
+    const colour = data => data.reduce((sum, _, i) => sum + (i % 3 ? 0 : Math.abs(data[i] - data[i + 1]) + Math.abs(data[i + 1] - data[i + 2])), 0) / data.length;
+    for (const side of [0, 1]) {
+        assert.ok(colour(pictures[0][side]) > 10);
+        assert.ok(colour(pictures[1][side]) < 1, `${colour(pictures[1][side])}`);
+        assert.ok(!pictures[1][side].equals(pictures[2][side]), 'Steady changes the picture');
+    }
+    for (const bad of [{ effects: [{ kind: 'x' }] }, { effects: null }, { studies: [{}] }, { frame: -1 }, { joinSize: null }]) assert.equal((await compareFrame(id, { ...seen, ...bad })).status, 400);
 });
 
 test('compare waits for an AI export, and can be cancelled while it waits', async () => {

@@ -12,6 +12,8 @@ const editor = {
     history: null,
     opening: false,   // a project was opened, and its videos are not counted yet
     selected: null,   // id of a clip
+    joinId: null,     // of the second clip of the chosen join. A selected clip hides it.
+    stopAt: null,     // where Play this join ends
     trimming: null,   // { id, edge } while an end of a clip is moved
     moving: false,    // while a clip is dragged to another place
     changing: null,   // { byKeys, typing } while a layer clip is dragged, one of its settings follows the pointer, or a text is typed
@@ -54,9 +56,11 @@ const editor = {
     /** There is something besides the main video, so the timeline shows its layers. */
     get layered() { return Boolean(this.project) && !VideoForgeProject.isPlain(this.project); },
     /** There is something that the Properties panel can change. */
-    get hasProperties() { return this.layered || Boolean(this.project?.layers.some(({ items }) => items.some(({ effects }) => effects))); },
+    get hasProperties() { return this.layered || Boolean(this.project?.joins || this.chosenJoin || this.project?.layers.some(({ items }) => items.some(({ effects }) => effects))); },
     /** { layer, index, item, media } of the selected clip, or null. */
     get chosen() { return this.project ? VideoForgeProject.find(this.project, this.selected) : null; },
+    /** The join that the user works on, see borderOf() in project.js, or null. */
+    get chosenJoin() { return this.project && !this.selected && this.joinId ? VideoForgeProject.borderOf(this.project, this.joinId) : null; },
     /** Is a file in the timeline, in any layer? */
     uses(file) { return this.main === file || (!this.main && this.allUsed.includes(file)); },
     get joined() { return Boolean(this.project) && VideoForgeProject.isJoin(this.project); },
@@ -310,9 +314,14 @@ const editor = {
         const wasPlaying = player.playing();
         video.pause();
         this.cut ??= new CutPlayer($('cutView'), {
-            onFrame: () => { this.finished = false; this.onMove(); },
+            onFrame: () => {
+                this.finished = false;
+                if (this.stopAt !== null && this.playing && this.position >= this.stopAt) queueMicrotask(() => this.pause());
+                this.onMove();
+            },
             onPlaying: (playing) => {
                 player.showPlaying(playing);
+                if (!playing) this.stopAt = null;
                 if (this.cut.layers?.level) this.onChange(); // a note is only shown while it plays
             },
             onEnd: () => { this.finished = true; this.onMove(); },
@@ -379,7 +388,7 @@ const editor = {
     /** Only effects of the main video changed, maybe while it plays: the next picture has them. Returns false if the parts are others now. */
     showEffects() {
         const parts = VideoForgeProject.placedParts(this.project);
-        const plain = (list) => JSON.stringify(list.map(({ mediaId, in: from, out, start, length, crop, turn }) => [mediaId, from, out, start, length, crop, turn]));
+        const plain = (list) => JSON.stringify(list.map(({ mediaId, in: from, out, start, length, crop, turn, join }) => [mediaId, from, out, start, length, crop, turn, join]));
         if (plain(parts) !== plain(this.cut.parts)) return false;
         parts.forEach(({ mediaId, fx = null }, i) => Object.assign(this.cut.parts[i].source, { fx, steady: this.steadyOf(mediaId, fx) }));
         return true;
@@ -520,8 +529,8 @@ const editor = {
     },
     toldFonts: new Set(),
 
-    /** Is anything heard besides the main video? Then the player adds up copies of all sounds. */
-    get hearsLayers() { return Boolean(this.project) && VideoForgeProject.heardSounds(this.project).some(({ main }) => !main); },
+    /** Is anything heard besides the main video, or do its clips fade across? Then the player adds up copies of all sounds. */
+    get hearsLayers() { return Boolean(this.project) && (VideoForgeProject.hasJoins(this.project) || VideoForgeProject.heardSounds(this.project).some(({ main }) => !main)); },
     /** The player still waits for a copy. Until then only the main video is heard. */
     get copyingSounds() { return this.hearsLayers && VideoForgeProject.heardSounds(this.project).some(({ mediaId }) => ['waiting', 'running'].includes(this.fileOf(mediaId)?.copied)); },
 
@@ -619,10 +628,14 @@ const editor = {
         this.seek(this.position + frames);
     },
 
-    /** The picture at the playhead: { file, seconds }. The middle of the frame. */
+    /** The picture at the playhead: { file, item: its crop and turn, seconds: the middle of the frame }. With effects also { effects, studies, frame }. */
     shown() {
         const { source, frame } = this.cut.sourceAt();
-        return { file: this.fileOf(source.key), item: source.item, seconds: (frame + 0.5) * source.den / source.num };
+        const { effects } = VideoForgeProject.frameAt(this.project, this.position)?.item || {};
+        return {
+            file: this.fileOf(source.key), item: source.item, seconds: (frame + 0.5) * source.den / source.num,
+            ...(effects && { effects, studies: VideoForgeProject.studiesOf(this.project, source.key).map(({ mediaId, ...study }) => study), frame }),
+        };
     },
     sourceTime() { return this.empty ? 0 : this.shown().seconds; },
 
@@ -662,18 +675,39 @@ const editor = {
     },
 
     /** Do an edit of project.js as one step. Says why if it is not possible. */
-    apply(edit, position) {
+    apply(edit, position, joinId = null) {
+        const { project: before } = this;
         const { project, problem, check } = edit;
         if (problem) showToast(problem);
         if (project === this.project) return false;
         this.change(VideoForgeProject.commit(this.history, project), position);
-        if (check) this.askForCheck();
-        this.tellPastEnd();
+        this.tell(before, check, joinId);
         return true;
     },
 
-    /** Nobody but the user knows what a blur box has to hide. */
-    askForCheck() { showToast('A blur box lies on several clips that moved differently. Please check that it still hides everything it should.', false, 9000); },
+    /** Say all that an edit did besides what was asked. joinId: of the join that the user changed. */
+    tell(before, check = false, joinId = null) {
+        const texts = [...(check ? ['A blur box lies on several clips that moved differently. Please check that it still hides everything it should.'] : []), ...this.joinTexts(before, joinId), this.pastEnd()].filter(Boolean);
+        if (texts.length) showToast(texts.join(' '), false, check || texts.length > 1 ? 9000 : 6000);
+    },
+
+    joinTexts(before, joinId) {
+        const texts = [];
+        const changes = VideoForgeProject.joinChanges(before, this.project, joinId);
+        const [{ what, names, used, kind } = {}] = changes;
+        const name = { dissolve: 'dissolve', black: 'fade to black', slide: 'slide' }[kind];
+        if (changes.length > 1) texts.push(`${changes.length} joins got shorter or are plain cuts now, because their clips have less room or do not meet any more.`);
+        else if (what === 'shorter') texts.push(`The ${name} between ${names.join(' and ')} takes ${this.seconds(used.length).toFixed(1)} s now, because a clip has less room.`);
+        else if (what === 'full') texts.push(`There is no room for the ${name} between ${names.join(' and ')} any more. It is a plain cut now.`);
+        else if (what === 'apart') texts.push(`${names.join(' and ')} do not meet any more, so their ${name} is gone.`);
+        // Blur boxes keep their time. Only the user knows what they have to hide.
+        const lengthOf = project => VideoForgeProject.layout(project).joins.reduce((sum, { overlap }) => sum + overlap, 0);
+        const first = Math.min(...[before, this.project].flatMap(project => VideoForgeProject.layout(project).joins.map(({ start }) => start)));
+        if (lengthOf(before) !== lengthOf(this.project) && VideoForgeProject.shownBlurs(this.project).some(({ start, length }) => start + length > first)) {
+            texts.push('Clips moved in time, but blur boxes stay where they are. Please check that they still hide everything they should.');
+        }
+        return texts;
+    },
 
     /** Editing needs the numbered frames. Says so if they are not there yet. */
     canEdit() {
@@ -695,10 +729,70 @@ const editor = {
     },
 
     select(id) {
-        if (this.selected === id || this.cropping) return;
+        if ((this.selected === id && !this.joinId) || this.cropping) return;
         this.endTyping();
         this.selected = id;
+        this.joinId = null;
         this.onChange();
+    },
+
+    // ─── Between clips ──────────────────────────────────────────────
+    /** The middle of a join, or where the two clips meet. id: of the second clip. */
+    middleOf(id, project = this.project) { return VideoForgeProject.placeOfItem(project, id).from; },
+
+    /** Choose the place where two clips meet. id: of the second one. */
+    selectJoin(id) {
+        if (!this.canEdit() || !VideoForgeProject.borderOf(this.project, id)) return;
+        this.pause();
+        this.selected = null;
+        this.joinId = id;
+        this.seek(this.middleOf(id));
+        if (effectsPanel.group !== 'joins') effectsPanel.show('joins');
+        this.onChange();
+        panels.bring('properties');
+    },
+
+    /** changes: { kind: null for a plain cut, length: in thousandths of a second } */
+    setJoin(id, changes) {
+        if (!this.canEdit()) return;
+        this.pause();
+        const edit = VideoForgeProject.setJoin(this.project, id, changes);
+        const isKept = this.apply(edit, edit.project === this.project ? undefined : this.middleOf(id, edit.project), id);
+        if (isKept || !edit.problem) this.selectJoin(id);
+    },
+
+    /** The slider: the length follows it, and all of it is one step. Returns false if it cannot be changed. */
+    tryJoinLength(length, byKeys) {
+        const { to } = this.chosenJoin || {};
+        if (!to) return false;
+        if (this.playing) this.pause();
+        if (this.changing?.joinId !== to.id && !this.startChange(to.id, byKeys)) return false;
+        this.changing.joinId = to.id;
+        this.tryChange(project => VideoForgeProject.setJoin(project, to.id, { length }), { joinId: to.id });
+        return true;
+    },
+
+    joinForAll() {
+        if (!this.canEdit() || !this.chosenJoin) return;
+        const { to, join } = this.chosenJoin;
+        const { count, left, ...edit } = VideoForgeProject.copyJoin(this.project, to.id);
+        const more = left ? ` ${left === 1 ? 'One join has' : `${left} joins have`} no room for it and stayed as before.` : '';
+        if (edit.project !== this.project) this.apply(edit, this.middleOf(to.id, edit.project), to.id);
+        showToast(`${count || !left ? join ? 'Used on every join' : 'Every join is a plain cut now' : 'Nothing changed'}${more && `.${more}`}`, false, more ? 6000 : 3000);
+    },
+
+    /** Play the chosen join, from a second in front of it to a second after it. */
+    playJoin() {
+        const border = this.chosenJoin;
+        if (!border || !this.canEdit()) return;
+        this.pause();
+        const middle = this.middleOf(border.to.id);
+        const { start, length } = border.used || { start: middle, length: 0 };
+        const around = Math.round(this.fps());
+        this.cut.position = Math.max(0, start - around);
+        this.finished = false;
+        this.cut.play();
+        this.stopAt = Math.min(this.frames - 1, start + length + around);
     },
 
     /** Put a file from Media in the timeline. index: its place, the end if there is none. */
@@ -736,11 +830,12 @@ const editor = {
 
     remove() {
         if (!this.canEdit()) return;
+        if (this.chosenJoin?.join) return this.setJoin(this.joinId, { kind: null });
         if (!this.selected) return showToast(this.empty ? 'There is nothing to delete.' : 'Click a clip first, then delete it.');
         const at = this.position;
         if (!this.chosen.layer.main) return this.apply(VideoForgeProject.remove(this.project, this.selected), at);
-        const { start, length } = VideoForgeProject.placeOfItem(this.project, this.selected);
-        this.apply(VideoForgeProject.remove(this.project, this.selected), at < start ? at : Math.max(start, at - length));
+        const { from, to } = VideoForgeProject.placeOfItem(this.project, this.selected);
+        this.apply(VideoForgeProject.remove(this.project, this.selected), at < from ? at : Math.max(from, at - (to - from)));
     },
 
     /** Put a clip at another place. The playhead stays on the picture that it shows. */
@@ -796,12 +891,13 @@ const editor = {
         if (this.moveLayer(chosen.layer.id, place)) timeline.said(`${chosen.layer.name}, layer ${place + 1} of ${this.project.layers.length}`);
     },
 
-    /** Say it once when an edit makes something lie after the end of the main video. */
-    tellPastEnd() {
+    /** Said once when an edit makes something lie after the end of the main video. */
+    pastEnd() {
         const { frames } = this;
         const count = frames ? VideoForgeProject.pastEnd(this.project).length : 0;
-        if (count > (this.toldPastEnd ?? 0)) showToast(`${count === 1 ? 'A layer goes' : `${count} layer clips go`} on after the end of the main video. That part is not exported.`, false, 5000);
+        const isNew = count > (this.toldPastEnd ?? 0);
         this.toldPastEnd = count;
+        return isNew ? `${count === 1 ? 'A layer goes' : `${count} layer clips go`} on after the end of the main video. That part is not exported.` : '';
     },
 
     // ─── Texts ──────────────────────────────────────────────────────
@@ -865,16 +961,16 @@ const editor = {
     },
 
     /** edit: gets the project from the start of the drag. isPlace: the clip moves in time, so its picture comes at the end. */
-    tryChange(edit, { isPlace = false, isStep = false } = {}) {
+    tryChange(edit, { isPlace = false, isStep = false, joinId = null } = {}) {
         const { project, problem, check } = edit(isStep ? this.project : this.changing.start);
         if (problem) showToast(problem);
         this.changing.check = Boolean(check) || (isStep && this.changing.check);
         if (project === this.project) return;
         this.history = VideoForgeProject.drag(this.history, project);
         if (!isPlace && player.edited) {
-            this.showEffects();
-            this.setLayers();
-            if (!this.playing && this.frames) this.cut.show(this.position);
+            if (this.showEffects() || !joinId) this.setLayers();
+            else this.setParts();
+            if (!this.playing && this.frames) this.cut.show(joinId ? this.middleOf(joinId) : this.position);
         }
         if (this.changing.isQuiet) properties.renderBox();
         else this.onChange();
@@ -882,7 +978,7 @@ const editor = {
 
     endChange(keep = true) {
         if (!this.changing) return;
-        const { start, typing, id, check, before: selected } = this.changing;
+        const { start, typing, id, check, joinId, before: selected } = this.changing;
         const typed = typing && keep && VideoForgeProject.find(this.project, id);
         if (typed && !typed.item.text.trim()) { // nobody wants a text without words, and it is not worth a step of its own
             if (VideoForgeProject.find(start, id)) this.tryChange(project => VideoForgeProject.remove(project, id), { isStep: true });
@@ -893,9 +989,8 @@ const editor = {
         const history = keep ? VideoForgeProject.commit(this.history) : VideoForgeProject.cancelDrag(this.history);
         this.history = { ...history, present: before }; // so change() sees all of the difference
         if (selected && !VideoForgeProject.find(history.present, id)) this.selected = selected; // nothing new was kept
-        this.change(history);
-        if (keep) this.tellPastEnd();
-        if (keep && check) this.askForCheck();
+        this.change(history, joinId ? this.middleOf(joinId, history.present) : undefined);
+        if (keep) this.tell(start, check, joinId);
     },
 
     /** Move the selected clip of a layer by frames of the timeline. Holding the key is one step. */
@@ -953,6 +1048,7 @@ const editor = {
     },
 
     endTrim(keep = true) {
+        const before = this.history?.dragStart || this.project;
         if (!this.trimming) return;
         const { id, edge } = this.trimming;
         const { position } = this;
@@ -964,12 +1060,12 @@ const editor = {
         if (!layer.main) {
             this.cut.show(position);
             this.onChange();
-            if (keep) this.tellPastEnd();
+            if (keep) this.tell(before);
             return;
         }
-        const { start, length } = VideoForgeProject.placeOfItem(this.project, item.id);
-        this.cut.show(!keep ? position : edge === 'in' ? start : start + Math.max(1, length) - 1);
+        const { from, to } = VideoForgeProject.placeOfItem(this.project, item.id);
+        this.cut.show(!keep ? position : edge === 'in' ? from : Math.max(from, to - 1));
         this.onChange();
-        if (keep) this.tellPastEnd();
+        if (keep) this.tell(before);
     },
 };
