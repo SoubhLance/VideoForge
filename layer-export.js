@@ -25,9 +25,10 @@ const { seenSize } = require('./cut-join');
 const { createTexts, planesOf } = require('./text-export');
 const { takeFrom, send, pump } = require('./join-mixer');
 const { blurFilters, maskOf, blurInto } = require('./blur');
+const images = require('./image-copy');
 
-// live: clips that are read at the same time. titles: texts, shapes and blur boxes that FFmpeg puts on the video itself. Changed by the tests
-const limits = { live: 8, reserveBytes: 2e9, titles: 32 };
+// live: clips that are read at the same time. images: the same for photos. titles: texts, shapes and blur boxes that FFmpeg puts on the video itself. Changed by the tests
+const limits = { live: 8, images: 4, reserveBytes: 2e9, titles: 32 };
 const MAX_TITLE_BYTES = 400e6; // of their pictures, which stay in memory
 const OPEN_BEFORE = 50; // frames before its first picture, so a program has time to start
 const REPORT_EVERY = 25;
@@ -92,6 +93,34 @@ function shapeOf(frame, box, matrix, extra = []) {
     return { left, top, width, height, filters, light: spansOf(light, width), colour: spansOf(colour, width / 2) };
 }
 
+/**
+ * A picture that is not solid everywhere. Its colours lie on black, and alpha says how solid it is, made with the same filters.
+ * Returns what draw() needs: { picture, light, colour }.
+ */
+function seeThrough(picture, alpha, { width, height, light, colour }) {
+    const own = width * height;
+    const result = Buffer.from(picture);
+    const solid = new Float32Array(own); // 0 to 1
+    for (let i = 0; i < own; i++) solid[i] = Math.max(0, Math.min(1, (alpha[i] - 16) / 219));
+    const lightMask = new Uint8Array(own);
+    const colourMask = new Uint8Array(own / 4);
+    const plain = (value, black, part) => Math.max(0, Math.min(255, Math.round(black + (value - black) / part)));
+    for (let i = 0; i < own; i++) {
+        if (!solid[i]) continue;
+        lightMask[i] = Math.round(light.mask[i] * solid[i]);
+        result[i] = plain(picture[i], 16, solid[i]);
+    }
+    for (let row = 0; row < height; row += 2) for (let column = 0; column < width; column += 2) {
+        const at = row * width + column;
+        const i = row / 2 * width / 2 + column / 2;
+        const part = (solid[at] + solid[at + 1] + solid[at + width] + solid[at + width + 1]) / 4;
+        if (!part) continue;
+        colourMask[i] = Math.round(colour.mask[i] * part);
+        for (const from of [own, own * 5 / 4]) result[from + i] = plain(picture[from + i], 128, part);
+    }
+    return { picture: result, light: spansOf(lightMask, width), colour: spansOf(colourMask, width / 2) };
+}
+
 /** What is drawn in every row: { mask, rows: [{ row, from, to, solid: [from, to] which is copied as it is }] } */
 function spansOf(mask, width) {
     const rows = [];
@@ -101,7 +130,8 @@ function spansOf(mask, width) {
         if (from < 0) continue;
         const to = line.findLastIndex(value => value > 0) + 1;
         const solid = line.indexOf(255);
-        rows.push({ row, from, to, solid: solid < 0 ? [to, to] : [solid, line.lastIndexOf(255) + 1] });
+        const hole = solid < 0 ? -1 : line.subarray(solid).findIndex(value => value < 255); // what comes after it is mixed too
+        rows.push({ row, from, to, solid: solid < 0 ? [to, to] : [solid, hole < 0 ? width : solid + hole] });
     }
     return { mask, rows };
 }
@@ -196,7 +226,7 @@ function piecesOf({ project: edit, files }, frame, mainBoxes, isMainHidden) {
         else pieces.push({ key, box, view, order, isBehind, parts: [part], ...files.get(media.id) });
         layer = clip.layer;
     }
-    return pieces.map(piece => ({ ...piece, start: piece.parts[0].start, end: piece.parts.at(-1).end, frames: piece.parts.reduce((sum, part) => sum + part.out - part.in, 0) }))
+    return pieces.map(piece => ({ ...piece, start: piece.parts[0].start, end: piece.parts.at(-1).end, frames: piece.map.source.isImage ? 1 : piece.parts.reduce((sum, part) => sum + part.out - part.in, 0) }))
         .sort((a, b) => b.order - a.order || a.start - b.start); // the one in front is drawn last
 }
 
@@ -221,7 +251,8 @@ function textsOf({ project: edit, texts: pictures }, frame, isMainHidden) {
 function chooseSaved(pieces) {
     const live = [];
     const saved = [];
-    for (const piece of [...pieces].sort((a, b) => b.bytes * b.frames - a.bytes * a.frames)) {
+    for (const piece of pieces.filter(({ map }) => !map?.source.isImage).sort( // a picture is read once, at its start
+        (a, b) => b.bytes * b.frames - a.bytes * a.frames)) {
         const [from, to] = [piece.start - OPEN_BEFORE, piece.end];
         const others = live.filter(other => other.start - OPEN_BEFORE < to && other.end > from);
         const most = Math.max(0, ...[from, ...others.map(({ start }) => Math.max(from, start - OPEN_BEFORE))].map(at => others.filter(other => other.start - OPEN_BEFORE <= at && other.end > at).length));
@@ -247,6 +278,7 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
     const boxes = [...mainBoxes].sort((a, b) => a.start - b.start);
     let place = 0;
     let opened = 0;
+    let loading = []; // images whose programs may still run
     let ready = null;
 
     for (const [i, piece] of pieces.entries()) {
@@ -256,6 +288,7 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
         piece.bytes = piece.shape.width * piece.shape.height * 3 / 2;
         piece.dir = path.join(dir, `layer${i}`);
         piece.at = -1; // number of the picture it has now
+        piece.isImage = Boolean(piece.map.source.isImage);
     }
 
     /** Start the program that sends the pictures of a piece. */
@@ -269,6 +302,20 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
         let signs = 0;
         reader.proc.stderr.on('data', () => watch.progress(`layer ${piece.dir}`, ++signs));
         return reader;
+    }
+
+    /** Start the program that sends a picture once, or only how solid it is. The effects come before it is resized, like in the player. */
+    function startImage(piece, isAlpha = false) {
+        const { file, map: { source }, view } = piece;
+        const { filters } = isAlpha && piece.isSmall ? shapeOf(frame, piece.box, 'bt709') : piece.shape;
+        const lines = !source.hasAlpha ? [`[0:v:0]${['format=gbrp', ...after, ...viewFilters(view), ...colourFilters(view, piece.dir), ...filters].join(',')}[v]`]
+            : isAlpha ? [`[0:v:0]${['format=gbrap', ...viewFilters(view), 'alphaextract', 'format=gbrp', ...filters].join(',')}[v]`]
+                : [`[0:v:0]${['format=gbrap', ...viewFilters(view)].join(',')},split[c][a]`, `[c]${['format=gbrp', ...after, ...colourFilters(view, piece.dir), 'format=gbrp'].join(',')}[seen]`, '[a]alphaextract,format=gbrp[solid]', `[seen][solid]${[images.ON_BLACK, ...filters].join(',')}[v]`];
+        fs.mkdirSync(piece.dir, { recursive: true });
+        const graph = path.join(piece.dir, isAlpha ? 'solid.txt' : 'picture.txt');
+        fs.writeFileSync(graph, lines.join(';\n'));
+        return run(job, ffmpegPath, ['-hide_banner', '-nostats', '-v', 'level+error', '-nostdin', ...images.inputArgs(file.inputPath), '-/filter_complex', graph, '-map', '[v]', '-frames:v', '1', '-c:v', 'rawvideo', '-f', 'rawvideo', 'pipe:1'],
+            { stdio: ['ignore', 'pipe', 'pipe'] });
     }
 
     const failed = (reader, code) => new Error(`Reading a layer failed: ${reader.startError?.message || lastError(reader.output) || `exit code ${code}`}`);
@@ -300,8 +347,12 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
     function openPiece(piece) {
         open.add(piece);
         if (piece.saved) piece.disk = fs.promises.open(piece.saved, 'r');
-        else piece.reader = piece.isSmall ? enlarge.start(piece, 'pipe:1') : startReader(piece, 'pipe:1');
+        else piece.reader = piece.isSmall ? enlarge.start(piece, 'pipe:1') : piece.isImage ? startImage(piece) : startReader(piece, 'pipe:1');
         if (piece.reader) piece.take = takeFrom(piece.reader.proc.stdout); // its exit code says why it failed
+        if (piece.isImage && piece.map.source.hasAlpha) {
+            piece.solid = startImage(piece, true);
+            piece.takeSolid = takeFrom(piece.solid.proc.stdout);
+        }
     }
 
     async function closePiece(piece) {
@@ -312,8 +363,9 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
             await (await disk).close(); // the file stays, because another encoder may need it again
         }
         piece.reader?.proc.stdout.removeAllListeners('readable').resume(); // it only ends when nothing is left in its pipe
-        if (piece.reader) await stop(piece.reader);
-        piece.picture = piece.reader = null;
+        piece.solid?.proc.stdout.removeAllListeners('readable').resume();
+        for (const reader of [piece.reader, piece.solid]) if (reader) await stop(reader);
+        piece.picture = piece.reader = piece.solid = piece.seen = null;
     }
 
     /** The picture of a piece at a place of the result, or null where it has none. */
@@ -325,6 +377,10 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
             return false;
         });
         if (place < part.start) return null;
+        if (piece.isImage) {
+            await loadImage(piece);
+            return piece.picture;
+        }
         const wanted = before + part.frameOf(place) - part.in;
         if (piece.disk) {
             if (piece.at === wanted) return piece.picture;
@@ -351,9 +407,30 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
         return piece.picture;
     }
 
+    /** Wait for the only picture of an image. */
+    async function loadImage(piece) {
+        if (piece.at === 0 || !open.has(piece)) return;
+        const take = async (from, reader) => {
+            const data = await from(piece.bytes);
+            if (data?.length === piece.bytes) return data;
+            const code = await reader.done;
+            control.throwIfCancelled(job);
+            throw failed(reader, code);
+        };
+        piece.picture = await take(piece.take, piece.reader);
+        if (piece.solid) {
+            piece.seen = seeThrough(piece.picture, await take(piece.takeSolid, piece.solid), piece.shape);
+            piece.picture = piece.seen.picture;
+        }
+        piece.at = 0;
+    }
+
     /** Draw everything that is seen at the next place into the picture. */
     async function drawNext(target) {
-        for (; opened < sorted.length && sorted[opened].start <= place + OPEN_BEFORE; opened++) openPiece(sorted[opened]);
+        for (; opened < sorted.length && sorted[opened].start <= place + OPEN_BEFORE; opened++) {
+            openPiece(sorted[opened]);
+            if (sorted[opened].isImage && loading.push(sorted[opened]) > limits.images) await loadImage(loading.shift()); // large photos need a lot of memory
+        }
         let own = null; // the main video, while something is drawn behind it
         let waiting = []; // texts with nothing between them are drawn together
         const drawTexts = () => {
@@ -380,7 +457,7 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
             } else if (isText) waiting.push(piece);
             else if (picture) {
                 drawTexts();
-                draw(target, frame, picture, piece.shape);
+                draw(target, frame, picture, piece.seen ? { ...piece.shape, ...piece.seen } : piece.shape);
             }
         }
         if (own) giveBack();
@@ -441,6 +518,7 @@ function createLayers(job, layered, frame, mainBoxes, { ffmpegPath, dir, watch =
             await this.close();
             for (const piece of pieces) piece.at = -1;
             place = opened = 0;
+            loading = [];
             boxes.splice(0, boxes.length, ...[...mainBoxes].sort((a, b) => a.start - b.start));
         },
     };

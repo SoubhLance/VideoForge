@@ -148,7 +148,8 @@ const player = {
         wakeSound();
         Object.assign(this, { id, info, duration: Number(info.duration) || 0 });
         video.hidden = !info.video;
-        if (info.preview === 'direct') video.src = `/api/stream/${id}`;
+        if (info.isImage) video.hidden = true; // the editor shows it at once
+        else if (info.preview === 'direct') video.src = `/api/stream/${id}`;
         else this.stream = new StreamSource(id, info);
         showPreviewMessage(info.video ? '' : 'This file has sound only.');
         $('playBtn').disabled = false;

@@ -102,10 +102,10 @@ test('the players behind the picture can never be seen, whatever the zoom', () =
     const place = name => ({ append: (...nodes) => places.push(...nodes.map(({ tag }) => [name, tag])), before: (...nodes) => places.push(...nodes.map(({ tag }) => [name, tag])) });
     const sound = { gain: {}, connect: () => sound };
     class AudioContext { destination = {}; createGain() { return sound; } createMediaElementSource() { return sound; } }
-    const page = vm.createContext({ $: place, AudioContext, SoundPlayer: class {}, el: tag => ({ tag, setAttribute() {}, addEventListener() {} }) });
+    const page = vm.createContext({ $: place, AudioContext, EventTarget, SoundPlayer: class {}, el: tag => ({ tag, setAttribute() {}, addEventListener() {} }) });
     const canvas = { ...place('canvas'), getContext: () => ({}) };
     page.canvas = canvas;
-    vm.runInContext(`${read('layer-player.js')}\n${read('cut-player.js')}\nnew CutPlayer(canvas, {}).layers.take({ url: 'a' });`, page);
+    vm.runInContext(`${read('still.js')}\n${read('layer-player.js')}\n${read('cut-player.js')}\nStillVideo.get = () => new Promise(() => {});\nconst { layers } = new CutPlayer(canvas, {});\nlayers.take({ url: 'a', source: {} });\nlayers.take({ url: 'b', source: { isStill: true } }); // a photo needs no player in the page`, page);
     assert.deepEqual(places, Array(3).fill(['players', 'video']));
     assert.match(read('cropper.js'), /\$\('players'\)\.append\(this\.video\)/);
 

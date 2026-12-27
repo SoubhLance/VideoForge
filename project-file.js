@@ -12,9 +12,10 @@ const fs = require('fs');
 const path = require('path');
 const projects = require('./public/project');
 const { writeSafely } = require('./storage');
+const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.bmp'];
 
 const ENDING = '.vforge';
-const VERSION = 9; // 1: one video. 2: no ratio and picture. 3: only the main layer. 4: no crop. 5: no text. 6: no shapes. 7: no effects. 8: no joins. Still opened, and only written again when the user saves
+const VERSION = 10; // 1: one video. 2: no ratio and picture. 3: only the main layer. 4: no crop. 5: no text. 6: no shapes. 7: no effects. 8: no joins. 9: no images and frame rate. Still opened, and only written again when the user saves
 const MAX_BYTES = 20 * 1024 * 1024; // the largest project has about 2 MB, and Steady needs half of one for 40 minutes
 const SETTINGS = {
     format: ['mp4', 'avi', 'mkv', 'mov', 'webm', 'flv', '3gp', 'mpeg', 'gif', 'mp3', 'wav', 'aac', 'flac'],
@@ -83,7 +84,7 @@ function check(data, extensions) {
     if ((Number.isInteger(versions[0]) && versions[0] > VERSION) || (Number.isInteger(versions[1]) && versions[1] > projects.VERSION)) {
         throw new ProjectError('This project was made with a newer VideoForge. Please update the app to open it. The file was not changed.');
     }
-    if (![1, 2, 3, 4, 5, 6, 7, 8, VERSION].includes(versions[0])) throw new ProjectError('The version of this project file is not valid.');
+    if (![1, 2, 3, 4, 5, 6, 7, 8, 9, VERSION].includes(versions[0])) throw new ProjectError('The version of this project file is not valid.');
     onlyKnown(data, FIELDS.file, 'its content');
     const { settings, outputName } = data;
     let { project } = data;
@@ -108,8 +109,9 @@ function check(data, extensions) {
         if (typeof relative !== 'string' || relative.length > 4000) throw new ProjectError('The place of a video in the project is not valid.');
         for (const place of [file, relative].filter(Boolean)) {
             if (!extensions.includes(path.extname(place).toLowerCase())) throw new ProjectError('The project names a file that is not a video.');
+            if (IMAGE_EXTS.includes(path.extname(place).toLowerCase()) !== (kind === 'image')) throw new ProjectError('A file in the project has the wrong kind.');
         }
-        if (!['video', 'sound'].includes(kind) || typeof hasSound !== 'boolean' || name.length > 300 || ![duration, size, modified].every(value => Number.isFinite(value) && value >= 0)) {
+        if (!['video', 'sound', 'image'].includes(kind) || typeof hasSound !== 'boolean' || name.length > 300 || ![duration, size, modified].every(value => Number.isFinite(value) && value >= 0)) {
             throw new ProjectError('A video in the project is not valid.');
         }
     }
@@ -117,10 +119,12 @@ function check(data, extensions) {
     if (!ids.every(id => /^[a-z]\d{1,9}$/.test(id)) || new Set(ids).size !== ids.length) throw new ProjectError('An id in the project is not valid.');
     if (project.nextId <= Math.max(...ids.map(id => Number(id.slice(1))))) throw new ProjectError('The project is damaged.'); // the next clip would get a used id
 
-    onlyKnown(settings, Object.keys(SETTINGS), 'the export settings');
+    onlyKnown(settings, [...Object.keys(SETTINGS), 'frameRate'], 'the export settings');
+    const { frameRate = 'source' } = settings; // older projects have none
+    if (frameRate !== 'source' && !projects.isExportRate(frameRate)) throw new ProjectError('An export setting in the project is not valid: frameRate.');
     for (const [name, values] of Object.entries(SETTINGS)) if (!values.includes(settings[name])) throw new ProjectError(`An export setting in the project is not valid: ${name}.`);
     if (typeof outputName !== 'string' || outputName.length > 300) throw new ProjectError('The name of the export is not valid.');
-    return { project: projects.normalize(project), settings: { ...settings }, outputName };
+    return { project: projects.normalize(project), settings: { ...settings, frameRate }, outputName };
 }
 
 // ─── Read and write ─────────────────────────────────────────────────

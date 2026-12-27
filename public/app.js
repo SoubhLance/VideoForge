@@ -9,7 +9,7 @@ const LOOK_NAMES = { natural: 'Natural', balanced: 'Balanced', sharp: 'Sharp' };
 const LONG_EXPORT_SECONDS = 30 * 60;
 const DEFAULTS = {
     format: 'mp4', scale: 'off', model: 'recommended', look: 'natural', deinterlace: false, noise: false,
-    encoder: 'gpu', resolution: 'source', quality: 'medium', sharpen: false,
+    encoder: 'gpu', resolution: 'source', quality: 'medium', sharpen: false, frameRate: 'source',
 };
 
 let file = null;             // the file of the first clip, see editor.js. Null if there is none, or it is missing
@@ -136,7 +136,7 @@ function placeFile(added) {
     }
     const isDone = current && exported.has(current.id) && !work.hasFile() && editor.untouched;
     const isFirstVideo = editor.main?.state === 'sound';
-    if (added.info.video && (isDone || isFirstVideo)) {
+    if (added.info.video && ((isDone && !added.info.isImage) || isFirstVideo)) {
         editor.replace(added);
         openInPlayer(added);
         if (isDone) showToast(`${added.name} is in the timeline now. ${current.name} stays in Media, under View.`, false, 6000);
@@ -163,7 +163,7 @@ function showFile() {
     const kind = { '.dat': 'VCD', '.vob': 'DVD' }[ext] || ext.slice(1).toUpperCase();
     $('fileName').textContent = name;
     $('fileFacts').textContent = used > 1 ? `${editor.clips.length} clips from ${used} files`
-        : [kind, info.video && `${info.video.fps} fps`, formatBytes(size)].filter(Boolean).join(', ');
+        : [kind, info.isImage ? `${info.video.width} × ${info.video.height}` : info.video && `${info.video.fps} fps`, formatBytes(size)].filter(Boolean).join(', ');
 }
 
 function clearWorkspace() {
@@ -183,14 +183,14 @@ function clearWorkspace() {
 
 let choosingLayer = false; // the chosen files become layers
 const ALL_FILES = $('fileInput').accept;
-const isSoundFile = (ext) => ['.mp3', '.wav', '.aac', '.flac'].includes(ext);
+const kindOfFile = (ext) => (['.mp3', '.wav', '.aac', '.flac'].includes(ext) ? 'sound' : ['.jpg', '.jpeg', '.png', '.webp', '.bmp'].includes(ext) ? 'image' : 'video');
 function openFileDialog(accept, forLayer) {
     choosingLayer = forLayer;
     $('fileInput').accept = accept;
     $('fileInput').click();
 }
 const chooseFile = () => openFileDialog(ALL_FILES, false);
-const chooseLayerFile = (kind) => openFileDialog(ALL_FILES.split(',').filter(ext => isSoundFile(ext) === (kind === 'sound')).join(), true);
+const chooseLayerFile = (kind) => openFileDialog(ALL_FILES.split(',').filter(ext => kindOfFile(ext) === kind).join(), true);
 $('importBtn').addEventListener('click', chooseFile);
 $('fileInput').addEventListener('change', () => {
     importFiles([...$('fileInput').files], choosingLayer);
@@ -213,7 +213,7 @@ window.addEventListener('drop', (e) => {
 });
 
 /** Seconds, from the counted frames if they are known. */
-const lengthOf = ({ found, info, length = 0 }) => (found ? found.duration / 1e6 : Number(info?.duration) || length);
+const lengthOf = ({ found, info, length = 0 }) => (info?.isImage ? 0 : found ? found.duration / 1e6 : Number(info?.duration) || length);
 
 $('fileName').addEventListener('click', () => showFileInfo(file, $('fileName')));
 
@@ -221,10 +221,11 @@ function showFileInfo(file, anchor) {
     const { info, size } = file;
     const facts = {
         Container: info.container,
-        Length: formatClock(lengthOf(file)),
+        Length: info.isImage ? '' : formatClock(lengthOf(file)),
         Size: formatBytes(size),
         Bitrate: info.bitrate === 'N/A' ? '' : `${info.bitrate} kbps`,
-        Video: info.video && `${info.video.codecShort}, ${info.video.width} × ${info.video.height}, ${info.video.fps} fps, ${info.video.pixelFormat}`,
+        Picture: info.isImage && `${info.video.width} × ${info.video.height}${info.video.pixelFormat && `, with ${info.video.pixelFormat}`}`,
+        Video: info.video && !info.isImage && `${info.video.codecShort}, ${info.video.width} × ${info.video.height}, ${info.video.fps} fps, ${info.video.pixelFormat}`,
         Audio: info.audio && `${info.audio.codecShort}, ${info.audio.sampleRate} Hz, ${info.audio.channels} channels`,
     };
     const copy = el('button', { type: 'button', className: 'btn', textContent: 'Copy' });
@@ -295,7 +296,8 @@ function settingsChanged() {
     $('encoders').querySelector('[data-encoder="gpu"]').disabled = Boolean(noFast);
     $('gpuEncoderNote').textContent = noFast || 'Uses the GPU';
 
-    for (const name of ['resolution', 'quality', 'sharpen']) $(name).disabled = !videoOn;
+    for (const name of ['resolution', 'quality', 'sharpen', 'frameRate', 'customRate']) $(name).disabled = !videoOn;
+    showRate();
     $('resolution').value = options.resolution;
     $('quality').value = options.quality;
     $('sharpen').checked = options.sharpen && !upscale;
@@ -347,6 +349,58 @@ $('models').addEventListener('click', (e) => {
 $('moreFormats').addEventListener('click', () => openMenu($('moreFormats'),
     MORE_FORMATS.map(format => ({ label: FORMAT_NAMES[format], checked: options.format === format, action: () => setOption('format', format) }))));
 for (const name of ['deinterlace', 'noise', 'sharpen']) $(name).addEventListener('change', (e) => setOption(name, e.target.checked));
+// ─── Frame rate ─────────────────────────────────────────────────────
+const LISTED_RATES = [...$('frameRate').options].map(({ value, text }) => ({ value, text })).slice(1, -1);
+const rateNumber = (fps) => Number(fps.split('/').reduce((a, b) => a / b).toFixed(3));
+let customRate = null; // the options for which Custom was chosen, also if its number is in the list
+
+/** The rate of the next export if it is another one than the timeline has, or null. */
+function chosenRate() {
+    const { frameRate } = options;
+    return frameRate !== 'source' && hasVideoOptions() && !(editor.project && VideoForgeProject.isSameRate(frameRate, editor.project.output.fps)) ? frameRate : null;
+}
+
+/** What was typed, as a rate like 25/1, or null. */
+function readRate(text) {
+    const value = Number(text.trim().replace(',', '.'));
+    const listed = LISTED_RATES.find(rate => rate.text === String(value));
+    if (listed) return listed.value;
+    const divide = (a, b) => (b ? divide(b, a % b) : a);
+    const num = Math.round(value * 1000);
+    const most = divide(num, 1000);
+    const rate = `${num / most}/${1000 / most}`;
+    return text.trim() && VideoForgeProject.isExportRate(rate) ? rate : null;
+}
+
+function showRate() {
+    const isCustom = customRate === options || (options.frameRate !== 'source' && !LISTED_RATES.some(({ value }) => value === options.frameRate));
+    $('frameRate').value = isCustom ? 'custom' : options.frameRate;
+    $('customRateRow').hidden = !isCustom;
+    const isTyping = document.activeElement === $('customRate');
+    if (isCustom && !isTyping) $('customRate').value = rateNumber(options.frameRate);
+    const isWrong = isCustom && isTyping && !readRate($('customRate').value);
+    $('customRate').setAttribute('aria-invalid', isWrong);
+    const rate = chosenRate();
+    const isMore = rate && editor.used.some(one => one && !editor.isImage(one)) && editor.project && rateNumber(rate) > rateNumber(editor.project.output.fps);
+    $('rateHint').textContent = isWrong ? 'Type a number from 1 to 120.' : isMore ? 'This does not make motion smoother.' : '';
+    $('rateHint').hidden = !$('rateHint').textContent;
+}
+$('frameRate').addEventListener('change', () => {
+    const { value } = $('frameRate');
+    customRate = value === 'custom' ? options : null;
+    if (value !== 'custom') return setOption('frameRate', value);
+    if (options.frameRate === 'source') options.frameRate = editor.project && VideoForgeProject.isExportRate(editor.project.output.fps) ? editor.project.output.fps : '30/1';
+    settingsChanged();
+    $('customRate').focus();
+    $('customRate').select();
+});
+$('customRate').addEventListener('input', () => {
+    const rate = readRate($('customRate').value);
+    if (rate) setOption('frameRate', rate);
+    else showRate();
+});
+$('customRate').addEventListener('blur', showRate); // a number that cannot be used goes back to the last one
+
 for (const name of ['resolution', 'quality']) $(name).addEventListener('change', (e) => setOption(name, e.target.value));
 
 // In a small window the options open below the visible part
@@ -430,7 +484,7 @@ function secondsFor(model, scale = options.scale) {
     const first = media.find(({ id }) => id === file.mediaId);
     const layers = VideoForgeProject.smallLayers(editor.project, size).reduce((sum, { media: source, frames, share }) => sum + frames * share * pixels(source) / pixels(first), 0);
     if (!editor.joined) {
-        const main = VideoForgeProject.keptParts(editor.project).reduce((sum, part) => sum + (part.out - part.in) * VideoForgeProject.shareOf(first, part), 0);
+        const main = VideoForgeProject.keptParts(editor.project).reduce((sum, part) => sum + VideoForgeProject.picturesIn(first, part.out - part.in) * VideoForgeProject.shareOf(first, part), 0);
         return measured.seconds * (main + layers) / measured.frames;
     }
     const work = VideoForgeProject.keptParts(editor.project).reduce((sum, part) => {
@@ -438,7 +492,7 @@ function secondsFor(model, scale = options.scale) {
         const seen = VideoForgeProject.seen(source, part);
         const fit = VideoForgeProject.place(size, seen, output.picture);
         const isLarge = seen.displayWidth >= fit.width && seen.displayHeight >= fit.height;
-        return sum + (isLarge ? 0 : (part.out - part.in) * pixels(source) * VideoForgeProject.shareOf(source, part));
+        return sum + (isLarge ? 0 : VideoForgeProject.picturesIn(source, part.out - part.in) * pixels(source) * VideoForgeProject.shareOf(source, part));
     }, 0);
     return measured.seconds / measured.frames * (work / pixels(first) + layers);
 }
@@ -498,6 +552,7 @@ function projectChanged() {
         if (isOther) settingsChanged(); // some of them depend on the file
     }
     showFile();
+    showRate();
     showJoin();
     viewer.update(finalSize());
     media.render();
@@ -511,6 +566,7 @@ function projectChanged() {
 function cutText() {
     if (editor.layered && VideoForgeProject.isLayered(editor.project)) return `${editor.project.layers.length} layers${editor.joined ? `, joined from ${editor.used.length} files` : ''}`;
     if (editor.joined) return `${editor.clips.length} clips joined from ${editor.used.length} files`;
+    if (editor.isImage(editor.used[0])) return editor.untouched ? '' : `${editor.clips.length} ${editor.clips.length === 1 ? 'clip' : 'clips'} of an image`;
     const whole = editor.used[0].found.frames;
     const cut = whole - editor.frames;
     if (!cut) return 'Clips moved, nothing cut out';
@@ -535,7 +591,7 @@ function showJoin() {
         const at = VideoForgeProject.place(whole, source);
         return at.width < whole.width || at.height < whole.height;
     });
-    const result = isAudio() ? '' : options.format === 'gif' ? '480 pixels wide at 10 fps' : `${size.width} × ${size.height} at ${rateText(fps)}`;
+    const result = isAudio() ? '' : options.format === 'gif' ? '480 pixels wide at 10 fps' : `${size.width} × ${size.height} at ${rateText(chosenRate() || fps)}`;
     const toStereo = lostSound && options.format !== 'gif';
     $('joinNote').hidden = !result && !toStereo;
     $('joinLine').textContent = result ? `Export: ${result}` : 'Surround sound becomes stereo';
@@ -553,7 +609,7 @@ function showJoin() {
     $('joinSizeText').textContent = larger ? `A clip is larger than ${width} × ${height}.` : 'You chose the larger size.';
     $('joinSizeBtn').textContent = choice ? `Use ${sizeName(choice)}` : '';
     $('joinSizeBtn').value = choice === first && !larger ? '' : choice || '';
-    $('joinRateRow').hidden = rates.length < 2 || !result || options.format === 'gif';
+    $('joinRateRow').hidden = rates.length < 2 || Boolean(chosenRate()) || !result || options.format === 'gif';
     $('joinRate').replaceChildren(...rates.map(rate => el('option', { value: rate, textContent: rateText(rate) })));
     $('joinRate').value = fps;
 }
@@ -585,7 +641,8 @@ function exportRequest() {
         encoder: usesCpu() ? 'cpu' : 'gpu',
         deinterlace: options.deinterlace,
         // Without any cut, the export is the one of a file that was never edited
-        ...(editor.edited || editor.framed ? { project: VideoForgeProject.tidy(editor.project) } : {}),
+        frameRate: chosenRate() || 'source',
+        ...(editor.edited || editor.framed || chosenRate() ? { project: VideoForgeProject.tidy(editor.project) } : {}),
         ...(editor.joined || (editor.edited && editor.layered) ? { files: Object.fromEntries(editor.allUsed.map(({ mediaId, id }) => [mediaId, id])) } : {}),
         ...(upscale
             ? { upscale: true, aiUpscale: true, ...aiRequest() }
@@ -607,6 +664,7 @@ async function acceptPastEnd() {
 async function startExport() {
     if (!file || starting || editor.empty) return;
     if (work.problem()) return showError(work.problem());
+    if (chosenRate() && !editor.project) return showError('The frame rate can only be changed when the timeline is ready. Wait for it, or choose Same as video.');
     if (editor.trimming) editor.endTrim();
     editor.endChange();
     editor.cropping?.done();
@@ -617,7 +675,7 @@ async function startExport() {
     const encoder = usesCpu() ? 'CPU' : 'GPU';
     const job = {
         body, fileId: file.id, sourceSize: editor.joined || editor.layered ? editor.allUsed.reduce((sum, { size }) => sum + size, 0) : file.size,
-        what: [usesAI() ? upscaleName() : 'Convert only', FORMAT_NAMES[options.format], hasVideoOptions() && encoder, editor.target && editor.project?.output.ratio !== 'original' && editor.project?.output.ratio, editor.target && editor.project && VideoForgeProject.isCropped(editor.project) && 'cropped', editor.edited && `${editor.joined ? `joined from ${editor.used.length} files,` : 'cut to'} ${formatClock(editor.seconds(editor.frames))}`].filter(Boolean).join(', '),
+        what: [usesAI() ? upscaleName() : 'Convert only', FORMAT_NAMES[options.format], hasVideoOptions() && encoder, chosenRate() && `${rateNumber(chosenRate())} fps`, editor.target && editor.project?.output.ratio !== 'original' && editor.project?.output.ratio, editor.target && editor.project && VideoForgeProject.isCropped(editor.project) && 'cropped', editor.edited && `${editor.joined ? `joined from ${editor.used.length} files,` : 'cut to'} ${formatClock(editor.seconds(editor.frames))}`].filter(Boolean).join(', '),
     };
     try {
         if (usesAI() && !await confirmTime(job)) return;
@@ -1141,7 +1199,8 @@ function openGuide() {
         'How do I cut a video?': 'Click a clip in the timeline and drag its ends, or move the playhead and press Split. Delete removes the selected clip and closes the gap. Drag a clip to give it another place. Undo brings everything back, and the original file is never changed.',
         'How do I join videos?': 'Import another video. It waits in Media, which you can turn on and off under View. Press + to add it to the end of the timeline, or drag it to a place. The first clip sets the size and the frame rate. Clips with another shape get black bars, and clips without sound are silent.',
         'How do I blend two clips?': 'Click the button where two clips meet and choose Dissolve, Fade to black or Slide in Properties. Or drag one there from Effects, Between clips. The sound fades across too. Dissolve and Slide let the clips overlap, so the video gets a little shorter. Layers keep their time. Use on every join does the same everywhere, and Plain cut or Delete takes it away.',
-        'How do I put a video or music on top?': 'Move the playhead to the place and press Add layer. Each layer has a row of its own, and the first row is in front. Drag a clip to another time, drag its ends to trim it, and drag the name of a layer up or down to change what is in front. The eye hides, the speaker mutes and the lock protects a layer. Properties has the place, size, opacity and volume. A video on top starts muted. What goes on after the end of the main video is not exported.',
+        'How do I use photos?': 'Import a JPG, PNG, WebP or BMP like a video. It is shown for 5 seconds, and you can drag its ends to any length. On a layer, the video shines through the transparent parts of a PNG. In the main video they are black.',
+        'How do I put a video or music on top?': 'Move the playhead to the place and press Add layer. Each layer has a row of its own, and the first row is in front. Drag a clip to another time, drag its ends to trim it, drag a clip up or down to put it in another row, or above all rows for a new layer, and drag the name of a layer up or down to change what is in front. The eye hides, the speaker mutes and the lock protects a layer. Properties has the place, size, opacity and volume. A video on top starts muted. What goes on after the end of the main video is not exported.',
         'How do I add a title?': 'Move the playhead and press Text beside the picture. The new title lasts 5 seconds, and you can type at once. Press Enter for another line. Properties has six looks, the fonts, the colours, an outline, a shadow and a background. Drag the title in the picture to move it, or a corner to resize it. In the timeline, drag its ends to change when it is seen. Letters that the chosen font does not have come from another font of the app, also Bengali and Hindi.',
         'How do I draw on the video?': 'The tools are beside the picture. Shape has a box, a circle and an arrow: choose one and drag in the picture. With the pen you draw freely, and lines that follow each other become one drawing. Press Escape or Select when you are done. All of them can be moved, resized, coloured, locked and trimmed like a title.',
         'How do I hide a face or a number plate?': 'Choose Shape, then Blur box, and drag it over the place. It blurs what is below it for as long as its clip lasts, so drag its ends in the timeline until the whole scene is covered. It stays where it is while things move in the video, so play the scene once and make the box large enough. If you crop or turn the video, the box moves along.',
@@ -1152,6 +1211,7 @@ function openGuide() {
         'Why do DAT and VOB files not open in my editor?': 'Newer editors dropped these old MPEG formats. Export to MP4 and the file opens normally. The preset "Premiere and After Effects" is made for this.',
         'How does AI upscale work?': 'Real-ESRGAN enlarges every frame on your graphics card and adds detail. Press "Preview upscale" to compare one frame before you start a long export.',
         'When should I deinterlace?': 'When moving edges show thin horizontal lines, as on many VHS tapes, VCDs and DVDs.',
+        'Which frame rate should I choose?': 'Same as video is right for nearly everything. Another rate, under More options, repeats or leaves out frames so that the length and the sound stay the same. A higher rate does not make motion smoother.',
         'How do I save only the sound?': 'Choose MP3, or WAV, AAC or FLAC under More.',
         ...(window.videoforge ? { 'How do I save my work?': 'Press Ctrl + S. The project file holds your cuts and the export settings, but not the video, so keep both. If you move them, move them together. Unsaved work is also copied for you, and offered again after a crash.' } : {}),
         'What about damaged discs?': 'The export goes on. Where nothing can be read, the last good picture stays, so picture and sound still fit together. After an AI export, the damaged times are shown in the queue and on the timeline.',
@@ -1162,7 +1222,7 @@ function openGuide() {
 const openShortcuts = () => openDialog('Keyboard shortcuts', factList({
     'Ctrl + O': 'Import, also several files', 'Ctrl + E': 'Export',
     ...(window.videoforge ? { 'Ctrl + N': 'New project', 'Ctrl + Shift + O': 'Open project', 'Ctrl + S': 'Save', 'Ctrl + Shift + S': 'Save as' } : { 'Ctrl + N': 'Clear workspace' }), Space: 'Play or pause', 'Left, Right': 'Move one frame', 'Home, End': 'Go to the start or the end',
-    S: 'Split at the playhead', C: 'Crop the clip', T: 'Add a text', V: 'Select', P: 'Pen. Tab and the arrows draw without a mouse', R: 'Add a shape or a blur box', 'Arrows on a crop handle': 'Move the edge, with Shift in larger steps', 'Alt while dragging': 'Do not snap', Delete: 'Delete the selected clip', 'Ctrl + Left, Ctrl + Right': 'Move the selected clip. In a layer: one frame, with Shift 10', 'Ctrl + Up, Ctrl + Down': 'Bring the layer forward or send it back', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
+    S: 'Split at the playhead', C: 'Crop the clip', T: 'Add a text', V: 'Select', P: 'Pen. Tab and the arrows draw without a mouse', R: 'Add a shape or a blur box', 'Arrows on a crop handle': 'Move the edge, with Shift in larger steps', 'Alt while dragging': 'Do not snap', Delete: 'Delete the selected clip', 'Ctrl + Left, Ctrl + Right': 'Move the selected clip. In a layer: one frame, with Shift 10', 'Ctrl + Up, Ctrl + Down': 'Bring the layer forward or send it back', 'Ctrl + Shift + Up, Ctrl + Shift + Down': 'Move the clip to the layer above or below', 'Ctrl + Z': 'Undo', 'Ctrl + Y, Ctrl + Shift + Z': 'Redo',
     'Left, Right on a trim handle': 'Trim one frame, with Shift 10 frames', 'Arrows on the frame in the picture': 'Move or resize the clip', H: 'Move the view while zoomed in', 'Ctrl + wheel on the picture': 'Shrink or enlarge the view', 'Arrows on a panel edge': 'Resize it, with Shift in larger steps', Esc: 'Stop a drag, close menus and dialogs',
 }));
 
@@ -1216,6 +1276,8 @@ const MENUS = {
                 { label: 'Bring the layer forward', keys: 'Ctrl+Up', action: () => editor.moveSelectedLayer(-1), disabled: !editor.selected },
                 { label: 'Send the layer back', keys: 'Ctrl+Down', action: () => editor.moveSelectedLayer(1), disabled: !editor.selected },
             ] : []),
+            { label: 'Move the clip to the layer above', keys: 'Ctrl+Shift+Up', action: () => editor.selectedToLayer(-1), disabled: !editor.selected },
+            { label: 'Move the clip to the layer below', keys: 'Ctrl+Shift+Down', action: () => editor.selectedToLayer(1), disabled: !editor.selected },
             { label: 'Add a text', keys: 'T', action: () => editor.addText(), disabled: editor.empty },
             { label: 'Add a shape or a blur box', keys: 'R', action: () => tools.choose('shape'), disabled: !tools.canDraw },
             { label: 'Draw with the pen', keys: 'P', action: () => tools.choose('pen'), disabled: !tools.canDraw },
@@ -1288,6 +1350,11 @@ function editorKey(e) {
     const undoes = (e.ctrlKey || e.metaKey) && ['z', 'y'].includes(e.key.toLowerCase()) && inBox?.matches('select'); // a list has no undo of its own
     if ((inBox && !undoes) || e.altKey) return;
     let action;
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && ['ArrowUp', 'ArrowDown'].includes(e.key)) {
+        if (!editor.files.length) return;
+        e.preventDefault();
+        return e.repeat ? undefined : editor.selectedToLayer(e.key === 'ArrowUp' ? -1 : 1);
+    }
     if (e.ctrlKey || e.metaKey) action = { z: e.shiftKey ? 'redo' : 'undo', y: 'redo', arrowleft: 'left', arrowright: 'right', ...(editor.layered && { arrowup: 'front', arrowdown: 'back' }) }[e.key.toLowerCase()];
     else if (e.key === ' ') action = !e.target.closest('button, summary, input:not([type="range"])') && 'toggle';
     else if (e.key.toLowerCase() === 's') action = 'split';

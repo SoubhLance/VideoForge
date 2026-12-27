@@ -46,7 +46,7 @@ const recent = createRecent(path.join(app.getPath('userData'), 'recent.json'));
 
 let serverModule = null;
 const PROJECT_TYPE = [{ name: 'VideoForge project', extensions: ['vforge'] }];
-const VIDEO_TYPES = () => [{ name: 'Videos', extensions: serverModule.ALLOWED_EXTS.map(ext => ext.slice(1)) }];
+const VIDEO_TYPES = () => [{ name: 'Videos, images and sound', extensions: serverModule.ALLOWED_EXTS.map(ext => ext.slice(1)) }];
 const chooseFile = async (title, filters, defaultPath) => {
     const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, { title, filters, defaultPath, properties: ['openFile'] });
     return canceled ? null : filePaths[0];
@@ -168,7 +168,8 @@ function endSplash() {
 /** Swap the splash for the app, once the splash is done and the app is painted. */
 function showApp() {
     if (!splashDone || !appPainted) return;
-    mainWindow.show();
+    mainWindow.maximize(); // shows it too, above the taskbar
+    mainWindow.focus();
     splashWindow?.destroy();
 }
 
@@ -288,7 +289,7 @@ function focusWindow(window) {
 
 /** A monitor was turned off or got smaller: bring the window back to one that is there. */
 function keepOnScreen() {
-    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized()) return;
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || mainWindow.isMaximized()) return; // Windows keeps a maximised one there
     const { x, y, width } = mainWindow.getBounds();
     const canBeMoved = screen.getAllDisplays().some(({ workArea: area }) => x + width > area.x + 100 && x < area.x + area.width - 100 && y >= area.y - 20 && y < area.y + area.height - 40);
     if (canBeMoved) return; // its title can be reached
@@ -296,12 +297,17 @@ function keepOnScreen() {
     mainWindow.setBounds({ x: workArea.x, y: workArea.y, width: Math.min(width, workArea.width), height: Math.min(mainWindow.getBounds().height, workArea.height) });
 }
 
+/** The window that the restore button gives: in the middle of the screen, with some room around it. */
+function restoredBounds() {
+    const { workArea: area } = screen.getPrimaryDisplay();
+    const [width, height] = [Math.min(1440, Math.max(960, Math.round(area.width * 0.85))), Math.min(940, Math.max(620, Math.round(area.height * 0.88)))];
+    return { width, height, x: Math.max(area.x, area.x + Math.round((area.width - width) / 2)), y: Math.max(area.y, area.y + Math.round((area.height - height) / 2)) };
+}
+
 function createWindow() {
     appPainted = false;
     mainWindow = new BrowserWindow({
-        width: 1440,
-        height: 900,
-        useContentSize: true,
+        ...restoredBounds(),
         minWidth: 960,
         minHeight: 620,
         title: 'VideoForge',
@@ -318,6 +324,7 @@ function createWindow() {
     });
 
     nameWindow(mainWindow);
+    mainWindow.on('unmaximize', () => setTimeout(keepOnScreen, 100)); // its monitor may be gone by now
 
     // Remove the extra native Electron top navbar (VideoForge has its own HTML UI navbar)
     mainWindow.setMenu(null);

@@ -22,6 +22,7 @@ const media = {
     dragged: null,
 
     isSound: ({ kind, info }) => (info ? !info.video : kind === 'sound'), // also of a file that is missing
+    kindOf(file) { return this.isSound(file) ? 'sound' : editor.isImage(file) ? 'image' : 'video'; },
 
     /** [text, class, longer text, damaged: also say that parts are damaged] */
     stateOf(file) {
@@ -40,16 +41,18 @@ const media = {
     render() {
         if ($('mediaPanel').hidden) return;
         const files = editor.listed;
-        const shown = files.filter(file => this.filter === 'all' || this.isSound(file) === (this.filter === 'sound'));
+        const shown = files.filter(file => this.filter === 'all' || this.kindOf(file) === this.filter);
         const gone = new Set(this.cards.keys());
         for (const [i, file] of shown.entries()) {
             gone.delete(file.key);
             const card = this.cards.get(file.key) || this.makeCard(file);
             const [text, className, more, damaged = false] = this.stateOf(file);
-            const length = lengthOf(file) ? formatClock(lengthOf(file)) : '';
+            const isImage = editor.isImage(file);
+            const length = isImage ? 'Image' : lengthOf(file) ? formatClock(lengthOf(file)) : '';
             card.name.textContent = file.name;
             card.length.textContent = length;
             card.length.hidden = !length;
+            card.picture.classList.toggle('whole', isImage);
             card.state.textContent = text;
             card.state.className = `media-state ${className}`;
             card.damaged.hidden = !damaged;

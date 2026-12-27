@@ -4,7 +4,7 @@
  *
  * A file is { key, id: of the server, mediaId: in the project, name, size, ext, info: from the server,
  * state, progress, error, found: { frames, fps, damaged, ... }, wave }. Its state is waiting, running,
- * ready, cancelled, error, sound for a file without a picture, or missing.
+ * ready, cancelled, error, sound for a file without a picture, or missing. info.isImage: a photo or another picture.
  */
 const editor = {
     files: [],        // in the order they were imported
@@ -45,8 +45,9 @@ const editor = {
     get state() { return this.deciding?.state || (this.history ? 'ready' : 'none'); },
     get progress() { return this.deciding?.progress ?? null; },
     get error() { return this.deciding?.error ?? null; },
-    /** The file that is alone, or the one of the first clip. */
-    get current() { return this.main || this.used[0] || null; },
+    /** The file that is alone, or the one of the first clip. An image only if there is no video. */
+    get current() { return this.main || this.used.find(file => file && !this.isImage(file)) || this.used[0] || null; },
+    isImage: ({ info, kind }) => (info ? Boolean(info.isImage) : kind === 'image'), // also of a file that is missing
     get ready() { return this.state === 'ready' && Boolean(this.project); },
     get clips() { return this.project ? VideoForgeProject.mainLayer(this.project).items : []; },
     get frames() { return this.project ? VideoForgeProject.totalFrames(this.project) : 0; },
@@ -191,10 +192,11 @@ const editor = {
         await file.stopping;
     },
 
-    mediaFrom({ name, state, info, found }) {
+    mediaFrom(file) {
+        const { name, state, info, found } = file;
         if (state === 'sound') return { kind: 'sound', name, path: '', duration: Math.round((Number(info.duration) || 0) * 1e6), hasSound: true };
         const { frames, numbering, fps, width, height, hasSound, displayWidth, displayHeight, sampleRate, channels, layout, hdr } = found;
-        return { kind: 'video', name, path: '', frames, numbering, fps, width, height, hasSound, displayWidth, displayHeight, sampleRate, channels, layout, hdr };
+        return { kind: this.isImage(file) ? 'image' : 'video', name, path: '', frames, numbering, fps, width, height, hasSound, displayWidth, displayHeight, sampleRate, channels, layout, hdr };
     },
 
     /** The frames of a file are known now. */
@@ -350,7 +352,7 @@ const editor = {
     placeOf(mediaId, item) {
         const { project } = this;
         const { ratio, picture } = project.output;
-        const isWhole = !this.joined && !VideoForgeProject.isCropped(project) && picture === 'fit' && ratio === 'original' && (this.target?.resolution ?? 'source') === 'source';
+        const isWhole = !this.joined && !this.isImage(this.fileOf(mediaId)) && !VideoForgeProject.isCropped(project) && picture === 'fit' && ratio === 'original' && (this.target?.resolution ?? 'source') === 'source';
         return isWhole ? null : VideoForgeProject.place(this.frame(), VideoForgeProject.seen(project.media.find(media => media.id === mediaId), item), picture);
     },
 
@@ -375,7 +377,7 @@ const editor = {
         const [num, den = 1] = found.fps.split('/').map(Number);
         return {
             key: mediaId, num, den, frames: found.frames, url: `/api/edit/${id}/video?${found.direct ? 'original' : 'copy'}`,
-            fit, item, view: this.viewOf(mediaId, item), fx, steady: this.steadyOf(mediaId, fx),
+            fit, item, view: this.viewOf(mediaId, item), fx, isStill: this.isImage(this.fileOf(mediaId)), steady: this.steadyOf(mediaId, fx),
         };
     },
 
@@ -681,13 +683,13 @@ const editor = {
         if (problem) showToast(problem);
         if (project === this.project) return false;
         this.change(VideoForgeProject.commit(this.history, project), position);
-        this.tell(before, check, joinId);
+        this.tell(before, check, joinId, edit.note);
         return true;
     },
 
     /** Say all that an edit did besides what was asked. joinId: of the join that the user changed. */
-    tell(before, check = false, joinId = null) {
-        const texts = [...(check ? ['A blur box lies on several clips that moved differently. Please check that it still hides everything it should.'] : []), ...this.joinTexts(before, joinId), this.pastEnd()].filter(Boolean);
+    tell(before, check = false, joinId = null, note = '') {
+        const texts = [note, ...(check ? ['A blur box lies on several clips that moved differently. Please check that it still hides everything it should.'] : []), ...this.joinTexts(before, joinId), this.pastEnd()].filter(Boolean);
         if (texts.length) showToast(texts.join(' '), false, check || texts.length > 1 ? 9000 : 6000);
     },
 
@@ -875,6 +877,28 @@ const editor = {
         panels.bring('properties');
     },
 
+    /** Take a clip to another layer, see toLayer() in project.js. */
+    toLayer(id, to) {
+        if (!this.canEdit()) return;
+        const edit = VideoForgeProject.toLayer(this.project, id, to);
+        const isMain = VideoForgeProject.mainLayer(edit.project).items.some(item => item.id === id);
+        if (!this.apply(edit, isMain && edit.project !== this.project ? this.middleOf(id, edit.project) : undefined)) return;
+        this.select(id);
+        timeline.reveal(id);
+        const { layer } = this.chosen;
+        timeline.said(`${layer.main ? 'Main video' : layer.name}, layer ${this.project.layers.indexOf(layer) + 1} of ${this.project.layers.length}`);
+    },
+
+    /** The selected clip one layer up (-1) or down (1). In front of all others, it gets a new one. */
+    selectedToLayer(step) {
+        if (!this.canEdit()) return;
+        if (!this.chosen) return showToast('Click a clip first, then move it to another layer.');
+        const { id } = this.chosen.item;
+        const { problem, ...to } = VideoForgeProject.nextLayer(this.project, id, step);
+        if (problem) return showToast(problem);
+        this.toLayer(id, to);
+    },
+
     /** Hide, mute or lock. That is one step too. */
     setLayer(layerId, changes) { if (this.canEdit()) this.apply(VideoForgeProject.setLayer(this.project, layerId, changes)); },
 
@@ -1043,7 +1067,7 @@ const editor = {
         const { project } = VideoForgeProject.trim(this.project, id, edge, frame);
         this.history = VideoForgeProject.drag(this.history, project);
         const { item, layer, media } = VideoForgeProject.find(project, id);
-        if (layer.main || media.kind === 'video') this.cut.look(this.sourceOf(item.mediaId, item), edge === 'in' ? item.inFrame : item.outFrame - 1);
+        if (layer.main || VideoForgeProject.layerTypeOf(media) === 'video') this.cut.look(this.sourceOf(item.mediaId, item), edge === 'in' ? item.inFrame : item.outFrame - 1);
         this.onChange();
     },
 

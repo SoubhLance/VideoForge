@@ -402,6 +402,30 @@ test('a file that failed does not stop the others', async () => {
     assert.deepEqual([editor.files.length, editor.clips.length], [2, 2]);
 });
 
+test('a clip goes to a layer and back, each as one step, and a locked layer refuses', async () => {
+    const { editor, toasts } = await openEditor();
+    const rows = () => editor.project.layers.map(({ main, items }) => (main ? 'main ' : '') + items.map(({ id }) => id).join(' '));
+    const steps = () => editor.history.past.length;
+    editor.seek(400);
+    editor.split();
+    const [first, second] = editor.clips.map(({ id }) => id);
+    editor.setJoin(second, { kind: 'dissolve', length: 400 });
+    const before = steps();
+    editor.select(second);
+    editor.selectedToLayer(-1);
+    assert.deepEqual([rows(), steps() - before, editor.frames, editor.selected], [[second, `main ${first}`], 1, 400, second]);
+    assert.match(toasts.at(-1), /dissolve is gone/);
+    const [layer] = editor.project.layers;
+    editor.setLayer(layer.id, { locked: true });
+    editor.selectedToLayer(1);
+    assert.match(toasts.at(-1), /is locked/);
+    editor.setLayer(layer.id, { locked: false });
+    editor.selectedToLayer(1);
+    assert.deepEqual([rows().filter(Boolean).at(-1).split(' ').length, steps() - before], [3, 4]);
+    editor.undo();
+    assert.deepEqual(rows(), [second, `main ${first}`]);
+});
+
 test('a preset keeps the look of AI upscale', () => {
     const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
     const part = app.slice(app.indexOf('const PRESETS'), app.indexOf('function presetsPage'));

@@ -207,13 +207,19 @@ const work = (() => {
 
     const showNote = (heading, text) => openDialog(heading, el('p', { textContent: text }));
 
+    /** Another kind of file cannot take the place of one. */
+    function checkKind({ kind }, info) {
+        if (kind === 'image' && !info.isImage) throw new Error('This file is not an image.');
+        if (kind === 'video' && (!info.video || info.isImage)) throw new Error(info.isImage ? 'This is an image, not a video.' : 'This file has no picture.');
+    }
+
     /** A file of the project, or what is known about it if it is not there. */
     async function fileFor(media, { file, reason, folder }) {
-        const known = { mediaId: media.id, kind: media.kind, name: media.name, size: media.size, length: media.duration / 1e6, folder };
+        const known = { mediaId: media.id, kind: media.kind, name: media.name, size: media.size, length: media.kind === 'image' ? 0 : media.duration / 1e6, folder };
         if (!file) return editor.makeFile(null, null, { ...known, state: 'missing', reason });
         try {
             const info = await getJson(`/api/probe/${file.id}`);
-            if (media.kind === 'video' && !info.video) throw new Error('This file has no picture.');
+            checkKind(media, info);
             return editor.makeFile(file, info, { mediaId: media.id, folder, state: media.kind === 'sound' ? 'sound' : 'waiting' });
         } catch (err) {
             return editor.makeFile(null, null, { ...known, state: 'missing', reason: err.message });
@@ -239,9 +245,9 @@ const work = (() => {
         try {
             const info = await getJson(`/api/probe/${found.id}`);
             const media = project().media.find(({ id }) => id === file.mediaId);
-            if (media.kind === 'video' && !info.video) throw new Error('This file has no picture.');
+            checkKind(media, info);
             const before = media.duration / 1e6;
-            if (Math.abs(info.duration - before) > 0.5 && !await ask('Use this video?',
+            if (media.kind !== 'image' && Math.abs(info.duration - before) > 0.5 && !await ask('Use this video?',
                 `${found.originalName} is ${formatClock(info.duration)} long, but the video of the project was ${formatClock(before)}. Your cuts may not fit.`, 'Use it')) return;
             recovered = true; // its new place is not in the file yet
             if (media.kind === 'sound') file.state = 'sound';
@@ -270,7 +276,9 @@ const work = (() => {
     }
 
     /** The frames are not the ones that were saved. Every clip is still there. */
-    editor.onNumbered = (changes) => {
+    editor.onNumbered = (all) => {
+        const changes = all.filter(({ before }) => before.frames !== VideoForgeProject.IMAGE.frames); // a photo of another size has no frames to check
+        if (!changes.length) return;
         if (changes.length > 1) {
             const names = changes.map(({ name: video }) => video).join(', ');
             const after = changes.some(({ outside }) => outside) ? ' Clips that lie after the end of their video are marked. Trim or delete them before you export.' : '';

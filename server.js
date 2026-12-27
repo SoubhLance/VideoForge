@@ -15,6 +15,7 @@ const { createGuard } = require('./security');
 const { LABELS, findWorkingEncoders, chooseEncoders, encoderOptions } = require('./encoders');
 const { TIMELINE_FRAMES, directPlayType, sendPreview, timelineFrame, editPicture, soundWave, previewSize } = require('./preview');
 const previewCopy = require('./preview-copy');
+const images = require('./image-copy');
 const cutExport = require('./cut-export');
 const cutJoin = require('./cut-join');
 const cropping = require('./crop');
@@ -103,7 +104,8 @@ const uploadStorage = multer.diskStorage({
     }
 });
 
-const ALLOWED_EXTS = ['.dat', '.mp4', '.avi', '.mkv', '.mov', '.flv', '.webm', '.mpeg', '.mpg', '.3gp', '.vob', '.mp3', '.wav', '.aac', '.flac'];
+const ALLOWED_EXTS = ['.dat', '.mp4', '.avi', '.mkv', '.mov', '.flv', '.webm', '.mpeg', '.mpg', '.3gp', '.vob', '.mp3', '.wav', '.aac', '.flac', ...images.EXTS];
+const unsupported = (ext) => images.whyNot(ext) || `Unsupported format: ${ext || 'none'}. Supported: ${ALLOWED_EXTS.join(', ')}`;
 
 const upload = multer({
     storage: uploadStorage,
@@ -111,7 +113,7 @@ const upload = multer({
     fileFilter: (req, file, cb) => {
         const ext = path.extname(file.originalname).toLowerCase();
         if (!ALLOWED_EXTS.includes(ext)) {
-            return cb(new Error(`Unsupported format: ${ext}. Supported: ${ALLOWED_EXTS.join(', ')}`));
+            return cb(new Error(unsupported(ext)));
         }
 
         // Validate basic MIME type prefix if present
@@ -119,7 +121,8 @@ const upload = multer({
             const isVideo = file.mimetype.startsWith('video/');
             const isAudio = file.mimetype.startsWith('audio/');
             const isOctet = file.mimetype === 'application/octet-stream'; // Common for .dat / raw formats
-            if (!isVideo && !isAudio && !isOctet) {
+            const isPicture = file.mimetype.startsWith('image/') && images.isImage(ext);
+            if (!isVideo && !isAudio && !isOctet && !isPicture) {
                 return cb(new Error(`Invalid MIME type '${file.mimetype}' for file '${file.originalname}'`));
             }
         }
@@ -248,7 +251,7 @@ function addJob(id, originalName, inputPath) {
 function importFile(filePath) {
     if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) throw new Error('Invalid file path');
     const ext = path.extname(filePath).toLowerCase();
-    if (!ALLOWED_EXTS.includes(ext)) throw new Error(`Unsupported format: ${ext || 'none'}`);
+    if (!ALLOWED_EXTS.includes(ext)) throw new Error(images.whyNot(ext) || `Unsupported format: ${ext || 'none'}`);
     const stat = fs.statSync(filePath, { throwIfNoEntry: false });
     if (!stat || !stat.isFile()) throw new Error('File not found');
     if (APP_DIRS.some(dir => storage.isInside(filePath, dir))) {
@@ -297,6 +300,7 @@ function sendMedia(res, file, type) {
 
 /** Facts about the picture, or null for a file without video. Read once. */
 async function sourceOf(job) {
+    if (images.isImage(job.inputExt)) return job.edit?.map?.source || null;
     if (job.source === undefined) {
         const metadata = await probeFile(job.inputPath);
         const hasVideo = metadata.streams.some(s => s.codec_type === 'video' && !s.disposition?.attached_pic);
@@ -328,6 +332,7 @@ app.get('/api/preview/:id', async (req, res) => {
 app.get('/api/frame/:id/:index', async (req, res) => {
     const job = getOrCreateJob(req.params.id);
     const index = Number(req.params.index);
+    if (images.isImage(job?.inputExt) && job.edit?.map) return res.redirect(`/api/edit/${job.id}/picture/0`);
     if (!job || !Number.isInteger(index) || index < 0 || index >= TIMELINE_FRAMES) return res.status(404).json({ error: 'Not found' });
     try {
         const source = await sourceOf(job);
@@ -376,11 +381,11 @@ function startEdit(job, forceCopy) {
         try {
             control.throwIfCancelled(task);
             edit.state = 'running';
-            edit.map = await previewCopy.prepare(task, {
+            edit.map = await (images.isImage(job.inputExt) ? images : previewCopy).prepare(task, {
                 ffmpegPath: ffmpegBinary, dir: PREVIEW_DIR, keepKeys: editKeysInUse(), forceCopy, watch,
                 onProgress: (progress) => { edit.progress = progress; },
             });
-            edit.hdr = (await aiUpscaler.probeSource(job.inputPath)).hdr;
+            edit.hdr = !edit.map.source.isImage && (await aiUpscaler.probeSource(job.inputPath)).hdr;
             edit.state = 'ready';
         } catch (err) {
             edit.state = task.cancelRequested ? 'cancelled' : 'error';
@@ -447,7 +452,7 @@ app.post('/api/edit/:id', (req, res) => {
     if (!job || !fs.existsSync(job.inputPath)) return res.status(404).json({ error: 'File not found' });
     const forceCopy = Boolean(req.body?.forceCopy); // the player could not show the original
     const state = job.edit?.state;
-    const hasFile = state === 'ready' && (job.edit.map.direct || fs.existsSync(previewCopy.copyPath(PREVIEW_DIR, job.edit.map)));
+    const hasFile = state === 'ready' && (job.edit.map.direct || fs.existsSync(editFile(job)));
     if (!['waiting', 'running'].includes(state) && (!hasFile || (forceCopy && job.edit.map.direct))) startEdit(job, forceCopy);
     res.json(describeEdit(job));
 });
@@ -471,12 +476,21 @@ app.get('/api/edit/:id/video', (req, res) => {
     const map = job?.edit?.map;
     if (!map) return res.status(404).json({ error: 'File not found' });
     if (map.direct) return sendMedia(res, job.inputPath, job.playType);
-    sendMedia(res, previewCopy.copyPath(PREVIEW_DIR, map), 'video/mp4');
+    sendMedia(res, editFile(job), map.source.isImage ? 'image/png' : 'video/mp4');
 });
 
 // Pictures and the sound wave are only decoration, so they are made behind everything else and
 // stop when the page does not want them any more.
-const editFile = (job) => (job.edit.map.direct ? job.inputPath : previewCopy.copyPath(PREVIEW_DIR, job.edit.map));
+const editFile = (job) => {
+    const { map } = job.edit;
+    if (map.source.isImage) return images.copyPath(PREVIEW_DIR, map, true);
+    return map.direct ? job.inputPath : previewCopy.copyPath(PREVIEW_DIR, map);
+};
+/** The file that an export reads. original: the one of the user, if that is another one. */
+const exportFile = ({ inputPath, inputExt, originalName }, map) => (map.source.isImage
+    ? { inputPath: images.copyPath(PREVIEW_DIR, map), inputExt: '.png', originalName, original: inputPath } : { inputPath, inputExt, originalName });
+/** Every frame of a picture is the same one, so only the first is looked at. */
+const partOf = ({ source }, from, out) => (source.isImage ? { num: 25, den: 1, in: 0, out: 1 } : { num: source.num, den: source.den, in: from, out });
 
 /** { crop, turn } from a request, or null if it is not valid for this file. */
 function readView(map, crop, turn) {
@@ -495,7 +509,7 @@ app.get('/api/edit/:id/picture/:frame', async (req, res) => {
     try {
         const source = await sourceOf(job);
         if (res.closed) return;
-        const seconds = (frame - 0.4) * map.source.den / map.source.num; // FFmpeg shows the first picture after a time
+        const seconds = map.source.isImage ? 0 : (frame - 0.4) * map.source.den / map.source.num; // FFmpeg shows the first picture after a time
         const [x, y, width, height] = String(req.query.crop || '').split(',').map(Number);
         const view = readView(map, req.query.crop ? { x, y, width, height } : null, Number(req.query.turn || 0));
         if (!view) return res.status(400).json({ error: 'Invalid crop' });
@@ -520,10 +534,10 @@ app.post('/api/edit/:id/borders', async (req, res) => {
     const running = new Set();
     res.on('close', () => { for (const proc of running) proc.kill(); });
     try {
-        const { width, height, num, den } = map.source;
-        const [across, down] = previewSize(map.source).split(':').map(Number);
+        const { width, height, isImage } = map.source;
+        const [across, down] = isImage ? [(map.small || map.source).width, (map.small || map.source).height] : previewSize(map.source).split(':').map(Number);
         const crop = await cropping.findBorders({
-            ffmpegPath: ffmpegBinary, file: editFile(job), size: map.direct ? null : { width: across, height: down }, source: { width, height }, num, den, in: from, out,
+            ffmpegPath: ffmpegBinary, file: editFile(job), size: map.direct ? null : { width: across, height: down }, source: { width, height }, ...partOf(map, from, out),
         }, proc => (res.closed ? proc.kill() : running.add(proc)));
         if (!res.closed) res.json({ crop });
     } catch (err) {
@@ -541,6 +555,7 @@ app.post('/api/edit/:id/study', async (req, res) => {
     const map = job?.edit?.map;
     const { kind, in: from, out } = req.body || {};
     if (!map) return res.status(404).json({ error: 'File not found' });
+    if (kind === 'steady' && map.source.isImage) return res.status(400).json({ error: 'A photo does not move, so there is nothing to hold still.' });
     if (!effectStudy.KINDS.includes(kind) || ![from, out].every(Number.isInteger) || from < 0 || out <= from || out > map.frames) return res.status(400).json({ error: 'Invalid part' });
     const running = new Set();
     res.on('close', () => { for (const proc of running) proc.kill(); });
@@ -550,8 +565,8 @@ app.post('/api/edit/:id/study', async (req, res) => {
     studyDirs.add(dir);
     let shown = -1;
     try {
-        const { width, height, num, den, matrix } = map.source;
-        const study = await effectStudy.study(kind, { ffmpegPath: ffmpegBinary, file: editFile(job), source: { width, height, matrix }, num, den, in: from, out, damaged: map.damaged, dir }, (proc) => {
+        const { width, height, matrix } = map.source;
+        const study = await effectStudy.study(kind, { ffmpegPath: ffmpegBinary, file: editFile(job), source: { width, height, matrix }, ...partOf(map, from, out), damaged: map.damaged, dir }, (proc) => {
             running.add(proc);
             if (!res.closed) return;
             proc.kill();
@@ -561,7 +576,7 @@ app.post('/api/edit/:id/study', async (req, res) => {
             shown = Math.floor(progress);
             say({ progress: shown });
         });
-        say({ study });
+        say({ study: { ...study, in: from, out } });
     } catch (err) {
         if (!res.closed) console.error(`[Study] ${job.originalName}: ${err.message}`);
         say({ error: err.message });
@@ -591,10 +606,13 @@ const COUNTED_AGAIN = 'The frames of this video were counted in another way when
  * there are clips from different files, or { status, error }. files: { media id: id of its job }. The
  * result does not change when the user goes on editing.
  */
-function readProject(project, job, files, target = null) {
+function readProject(project, job, files, target = null, rate = null) {
     if (project === undefined || project === null) return { clips: null };
+    if (project?.output) delete project.output.exportFps; // only set here
     const problem = projects.validate(project) || projects.exportProblem(project, target);
     if (problem) return { status: 400, error: problem };
+    if (target && rate) project = projects.atRate(project, rate);
+    const isTimed = Boolean(project.output.exportFps); // in another frame rate than the timeline has
     const jobOf = media => (files?.[media.id] ? getOrCreateJob(files[media.id]) : projects.usedMedia(project)[0]?.id === media.id ? job : null);
     let layers = null;
     if (projects.isLayered(project)) {
@@ -605,7 +623,7 @@ function readProject(project, job, files, target = null) {
         if (other) return { status: 400, error: other };
     }
     if (projects.isJoin(project)) return { ...readJoin(project, media => getOrCreateJob(files?.[media.id]), target), layers };
-    if (projects.hasJoins(project) || (target && (projects.isFramed(project, target) || projects.mainLayer(project).hidden))) return { ...readJoin(project, jobOf, target), layers };
+    if (projects.hasJoins(project) || isTimed || (target && (projects.isFramed(project, target) || projects.mainLayer(project).hidden))) return { ...readJoin(project, jobOf, target), layers };
     const clips = projects.keptParts(project);
     const media = project.media.find(({ id }) => id === clips[0].mediaId);
     const map = job.edit?.map;
@@ -642,7 +660,7 @@ function readLayers(project, jobOf) {
     return {
         known, layers: {
             project: known, sounds: projects.heardSounds(known), sound: projects.soundFor(known), hasPictures: projects.mainLayer(known).hidden || [projects.shownLayers, projects.shownDrawn, projects.shownBlurs].some(shown => shown(known).length > 0),
-            files: new Map([...files].map(([id, { job: { inputPath, inputExt, originalName }, map }]) => [id, { file: { inputPath, inputExt, originalName }, map, studies: projects.studiesOf(known, id) }])),
+            files: new Map([...files].map(([id, { job: own, map }]) => [id, { file: exportFile(own, map), map, studies: projects.studiesOf(known, id) }])),
         },
     };
 }
@@ -673,7 +691,7 @@ function readJoin(project, jobOf, target) {
             isHidden: Boolean(target) && projects.mainLayer(known).hidden, frames: projects.totalFrames(known),
             size: projects.frameSize(known, target || {}), picture, fps, sound: projects.soundFor(known), parts: projects.placedParts(known),
             sounds: projects.hasJoins(known) ? projects.heardSounds(known) : null, // they are heard at the same time there
-            files: new Map([...found].map(([id, { inputPath, inputExt, originalName, edit }]) => [id, { file: { inputPath, inputExt, originalName }, map: edit.map, studies: projects.studiesOf(known, id) }])),
+            files: new Map([...found].map(([id, own]) => [id, { file: exportFile(own, own.edit.map), map: own.edit.map, studies: projects.studiesOf(known, id) }])),
         },
     };
 }
@@ -774,6 +792,7 @@ app.get('/api/probe/:id', (req, res) => {
     const job = getOrCreateJob(req.params.id);
     if (!job) return res.status(404).json({ error: 'File not found' });
 
+    if (images.isImage(job.inputExt)) return void probeImage(job, res);
     const inputPath = job.inputPath;
 
     ffmpeg.ffprobe(inputPath, (err, metadata) => {
@@ -815,6 +834,23 @@ app.get('/api/probe/:id', (req, res) => {
     });
 });
 
+/** Facts about a picture. It is opened at once, so one that cannot be used never gets into Media. */
+async function probeImage(job, res) {
+    if (!job.edit?.map) {
+        if (!['waiting', 'running'].includes(job.edit?.state)) startEdit(job, false);
+        await job.edit.finished;
+    }
+    const { error, map } = job.edit;
+    if (!map) return res.status(422).json({ error: error || 'The picture was not opened.' });
+    const found = images.describe(job.inputPath);
+    const turned = found.orientation >= 5;
+    const { width, height } = map.source;
+    res.json({
+        isImage: true, preview: 'image', container: `${found.type.toUpperCase().replace('WEBP', 'WebP')} picture`, duration: 'N/A', bitrate: 'N/A', size: fs.statSync(job.inputPath, { throwIfNoEntry: false })?.size || 0, audio: null,
+        video: { codec: 'Picture', codecShort: found.type.toUpperCase(), width: turned ? found.height : found.width, height: turned ? found.width : found.height, fps: null, pixelFormat: found.hasAlpha ? 'transparent parts' : '', square: { width, height } },
+    });
+}
+
 // ─── GET /api/ai-status ─────────────────────────────────────────────
 app.get('/api/ai-status', (req, res) => {
     res.json({ ...aiStatus, ffmpegFound, encoders: encoders && encoders.map(name => LABELS[name]) });
@@ -848,10 +884,11 @@ app.post('/api/ai-estimate', async (req, res) => {
 
     // Timing next to a running AI export would be wrong and slow both down
     if ([...jobs.values()].some(other => other.useAI && storage.isRunningOrQueued(other))) return res.json({ busy: true });
+    const isPicture = job.edit?.map?.source.isImage;
     try {
-        res.json(await onGpu(res, task => aiUpscaler.estimateTime(job, {
+        res.json(await onGpu(res, task => aiUpscaler.estimateTime(isPicture ? { id, ...exportFile(job, job.edit.map) } : job, {
             ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, scale: AI_SCALES[upscaleMode], deinterlace, denoise, task,
-            frames: (cut.frames || job.edit?.map?.frames || 0) + layerFrames(cut.layers, job, AI_SCALES[upscaleMode]) || undefined, // counted. Without them, FFprobe's length decides
+            frames: isPicture ? 1 : (cut.frames || job.edit?.map?.frames || 0) + layerFrames(cut.layers, job, AI_SCALES[upscaleMode]) || undefined, // counted. Without them, FFprobe's length decides
         })));
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -910,14 +947,15 @@ app.post('/api/compare', async (req, res) => {
     const send = (line) => { if (!res.closed) res.write(`${JSON.stringify(line)}\n`); };
     const [width, height] = (joinSize || '').split('x').map(Number);
     const frame = joinSize ? { width, height } : null;
+    const isPicture = job.edit?.map?.source.isImage;
     const key = [at.toFixed(3), upscaleMode, aiModel, look, resolution, picture, Boolean(deinterlace), Boolean(denoise), JSON.stringify(view)].join('_');
     res.type('application/x-ndjson');
     try {
         if (comparison?.id !== id || comparison.key !== key) {
             const pictures = await onGpu(res, task => {
                 send({ progress: 0 });
-                return aiUpscaler.upscaleFrame(task, job, {
-                    ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, look, scale: AI_SCALES[upscaleMode], resolution, deinterlace, denoise, at, frame, picture, view, studies, number
+                return aiUpscaler.upscaleFrame(task, isPicture ? { id, ...exportFile(job, job.edit.map) } : job, {
+                    ai: aiStatus, ffmpegPath: ffmpegBinary, model: aiModel, look, scale: AI_SCALES[upscaleMode], resolution, deinterlace: deinterlace && !isPicture, denoise: denoise && !isPicture, at: isPicture ? 0 : at, frame, picture, view, studies, number
                 }, progress => send({ progress }));
             }, () => send({ state: 'waiting' }));
             comparison = { id, key, ...pictures };
@@ -1165,7 +1203,8 @@ app.post('/api/convert', (req, res) => {
         outputDir = null,
         project = null, // what the user cut, see public/project.js
         files = null, // of a project with several videos: { media id: id of the imported file }
-        texts = null // see readTexts()
+        texts = null, // see readTexts()
+        frameRate = 'source' // or text like 30000/1001. Frames are repeated or left out, and everything keeps its time
     } = req.body;
 
     // Validate parameters
@@ -1206,7 +1245,12 @@ app.post('/api/convert', (req, res) => {
 
     // GIFs have a size of their own, and sound has none
     const target = isAudioOnly ? null : { resolution: format === 'gif' ? 'source' : resolution, scale: useAI ? AI_SCALES[upscaleMode] : 1 };
-    const cut = readProject(project, job, files, target);
+    if (images.isImage(job.inputExt) && !project) return res.status(400).json({ error: 'A picture is exported from the timeline.' });
+    const rate = isAudioOnly || format === 'gif' || frameRate === 'source' ? null : frameRate; // a GIF always has 10 fps
+    if (rate && !projects.isExportRate(rate)) return res.status(400).json({ error: 'The frame rate must be from 1 to 120.' });
+    if (rate && !project) return res.status(400).json({ error: 'The frame rate can only be changed when the timeline is ready.' });
+    if (rate && format === 'mpeg' && !cutExport.isMpegRate(rate)) return res.status(400).json({ error: 'An MPEG file cannot have this frame rate. Choose 23.976, 24, 25, 29.97, 30, 50, 59.94 or 60, or another format.' });
+    const cut = readProject(project, job, files, target, rate);
     if (cut.error) return res.status(cut.status).json({ error: cut.error });
     if (target && cut.layers?.hasPictures) {
         const found = readTexts(cut, texts, pixelsOf(cut, { ...target, useAI }));
@@ -1417,8 +1461,9 @@ async function withCutDir(job, { useAI, partPath }, work) {
 /** Did any of these files change since they were counted? Throws. */
 async function checkFiles(files) {
     for (const { file, map } of files.values()) {
-        if (!fs.existsSync(file.inputPath)) throw new Error(`${file.originalName} was moved or deleted.`);
-        if (await previewCopy.keyOf(file.inputPath, ffmpegBinary) !== map.key) throw new Error(`${file.originalName} was changed after it was edited. Please import it again.`);
+        const own = file.original || file.inputPath;
+        if (![own, file.inputPath].every(one => fs.existsSync(one))) throw new Error(`${file.originalName} was moved or deleted.`);
+        if (await previewCopy.keyOf(own, ffmpegBinary) !== map.key) throw new Error(`${file.originalName} was changed after it was edited. Please import it again.`);
     }
 }
 

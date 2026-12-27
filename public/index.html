@@ -46,6 +46,7 @@
                     <div class="scales" id="mediaFilter" role="group" aria-label="Show">
                         <button type="button" data-filter="all" aria-pressed="true">All</button>
                         <button type="button" data-filter="video" aria-pressed="false">Video</button>
+                        <button type="button" data-filter="image" aria-pressed="false">Images</button>
                         <button type="button" data-filter="sound" aria-pressed="false">Sound</button>
                     </div>
                     <button type="button" class="btn" id="mediaImport">Import</button>
@@ -97,10 +98,10 @@
                     <button type="button" class="tool" data-tool="text" aria-label="Text" title="Add a text at the playhead (T)"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6V4h14v2M12 4v16M9 20h6"></path></svg></button>
                 </div>
             <section class="preview" id="preview" aria-label="Preview">
-                <input type="file" id="fileInput" hidden multiple accept=".dat,.mp4,.avi,.mkv,.mov,.flv,.webm,.mpeg,.mpg,.3gp,.vob,.mp3,.wav,.aac,.flac">
+                <input type="file" id="fileInput" hidden multiple accept=".dat,.mp4,.avi,.mkv,.mov,.flv,.webm,.mpeg,.mpg,.3gp,.vob,.mp3,.wav,.aac,.flac,.jpg,.jpeg,.png,.webp,.bmp">
 
                 <div class="empty" id="emptyView">
-                    <div class="empty-title">Drop a video here</div>
+                    <div class="empty-title">Drop a video or an image here</div>
                     <button type="button" class="btn" id="importBtn">Import</button>
                     <div class="small">MP4, MKV, MOV, WebM, AVI, FLV, 3GP, MPEG, DAT, VOB, MP3, WAV, AAC, FLAC</div>
                     <div class="recent" id="recent" hidden>
@@ -236,6 +237,7 @@
                             <div class="outside" id="outside" title="After the end of the main video. This is not exported." hidden></div>
                             <div class="drop-line" id="dropLine" aria-hidden="true" hidden></div>
                             <div class="snap-line" id="snapLine" aria-hidden="true" hidden></div>
+                            <div class="row-landing" id="rowLanding" aria-hidden="true" hidden><span></span></div>
                             <div class="landing" id="landing" aria-hidden="true" hidden></div>
                             <div class="trim" id="trimIn" role="slider" tabindex="0" aria-label="Start of the clip" aria-valuemin="0" hidden></div>
                             <div class="trim" id="trimOut" role="slider" tabindex="0" aria-label="End of the clip" aria-valuemin="0" hidden></div>
@@ -303,7 +305,7 @@
                         </div>
                     </div>
                     <div class="scales" id="shapeKinds" role="group" aria-label="Kind of shape" data-for="shape blur"><button type="button" data-shape="box">Box</button><button type="button" data-shape="circle">Circle</button><button type="button" data-shape="arrow">Arrow</button><button type="button" data-shape="blur">Blur</button></div>
-                    <div class="prop-align" id="propAlign" role="group" aria-label="Move to" data-for="video text shape blur drawing">
+                    <div class="prop-align" id="propAlign" role="group" aria-label="Move to" data-for="video image text shape blur drawing">
                     <button type="button" class="tool" data-place="left" aria-label="Left" title="Left"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M8 7h10v4H8zM8 14h6v4H8z"></path></svg></button>
                     <button type="button" class="tool" data-place="centre" aria-label="Centre" title="Centre"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M7 7h10v4H7zM9 14h6v4H9z"></path></svg></button>
                     <button type="button" class="tool" data-place="right" aria-label="Right" title="Right"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v16M6 7h10v4H6zM10 14h6v4h-6z"></path></svg></button>
@@ -311,8 +313,8 @@
                     <button type="button" class="tool" data-place="middle" aria-label="Middle" title="Middle"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h18M7 7h4v10H7zM14 9h4v6h-4z"></path></svg></button>
                     <button type="button" class="tool" data-place="bottom" aria-label="Bottom" title="Bottom"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16M7 6h4v10H7zM14 10h4v6h-4z"></path></svg></button>
                     </div>
-                    <div class="props three" data-for="video"><label class="prop"><span>X</span><input type="text" data-look="x" aria-label="Distance from the left, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Y</span><input type="text" data-look="y" aria-label="Distance from the top, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>W</span><input type="text" data-look="w" aria-label="Width, in percent" autocomplete="off" spellcheck="false"></label></div>
-                    <div class="props two" data-for="video"><label class="prop"><span>Turn</span><input type="text" data-look="angle" aria-label="Turn, in degrees" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Round</span><input type="text" data-look="round" aria-label="Round corners, 0 to 100" autocomplete="off" spellcheck="false"></label></div>
+                    <div class="props three" data-for="video image"><label class="prop"><span>X</span><input type="text" data-look="x" aria-label="Distance from the left, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Y</span><input type="text" data-look="y" aria-label="Distance from the top, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>W</span><input type="text" data-look="w" aria-label="Width, in percent" autocomplete="off" spellcheck="false"></label></div>
+                    <div class="props two" data-for="video image"><label class="prop"><span>Turn</span><input type="text" data-look="angle" aria-label="Turn, in degrees" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Round</span><input type="text" data-look="round" aria-label="Round corners, 0 to 100" autocomplete="off" spellcheck="false"></label></div>
                     <div class="props three" data-for="text"><label class="prop"><span>X</span><input type="text" data-look="x" aria-label="Middle of the text from the left, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Y</span><input type="text" data-look="y" aria-label="Middle of the text from the top, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Size</span><input type="text" data-look="size" aria-label="Size of the letters, in percent of the picture" autocomplete="off" spellcheck="false"></label></div>
                     <div class="props two" data-for="text"><label class="prop"><span>Turn</span><input type="text" data-look="angle" aria-label="Turn, in degrees" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Opacity</span><input type="text" data-look="opacity" aria-label="Opacity, in percent" autocomplete="off" spellcheck="false"></label></div>
                     <div class="props three" data-for="shape blur drawing"><label class="prop"><span>X</span><input type="text" data-look="x" aria-label="Middle from the left, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>Y</span><input type="text" data-look="y" aria-label="Middle from the top, in percent" autocomplete="off" spellcheck="false"></label><label class="prop"><span>W</span><input type="text" data-look="w" aria-label="Width, in percent" autocomplete="off" spellcheck="false"></label></div>
@@ -322,8 +324,8 @@
                     <div class="props" data-for="blur"><label class="prop"><span>Strength</span><input type="text" data-look="strength" aria-label="Strength of the blur, 0 to 100" autocomplete="off" spellcheck="false"></label></div>
                     <p class="small mute" data-for="blur">It hides what is below it. Check the whole scene, because the box does not follow what moves.</p>
                     <div id="paints" data-for="text shape drawing"></div>
-                    <div class="props" data-for="video"><label class="prop"><span>Opacity</span><input type="text" data-look="opacity" aria-label="Opacity, in percent" autocomplete="off" spellcheck="false"></label></div>
-                    <div class="prop-places" data-for="video">
+                    <div class="props" data-for="video image"><label class="prop"><span>Opacity</span><input type="text" data-look="opacity" aria-label="Opacity, in percent" autocomplete="off" spellcheck="false"></label></div>
+                    <div class="prop-places" data-for="video image">
                         <h2>Place it</h2>
                         <div class="scales" id="propPlaces">
                             <button type="button" data-place="topLeft">Top left</button>
@@ -420,6 +422,20 @@
                             <option value="854x480">854 × 480</option>
                         </select></label>
                         <div class="small num scale-hint" id="scaleHint" role="status" hidden></div>
+                        <label class="field"><span>Frame rate</span><select id="frameRate">
+                            <option value="source">Same as video</option>
+                            <option value="24000/1001">23.976</option>
+                            <option value="24/1">24</option>
+                            <option value="25/1">25</option>
+                            <option value="30000/1001">29.97</option>
+                            <option value="30/1">30</option>
+                            <option value="50/1">50</option>
+                            <option value="60000/1001">59.94</option>
+                            <option value="60/1">60</option>
+                            <option value="custom">Custom</option>
+                        </select></label>
+                        <label class="field" id="customRateRow" hidden><span>1 to 120</span><input type="text" inputmode="decimal" class="num" id="customRate" aria-label="Custom frame rate, from 1 to 120" autocomplete="off" spellcheck="false"></label>
+                        <div class="small rate-hint" id="rateHint" role="status" hidden></div>
                         <label class="field"><span>Quality</span><select id="quality">
                             <option value="high">High</option>
                             <option value="medium">Medium</option>
@@ -479,6 +495,7 @@
     <script src="meter.js"></script>
     <script src="mix.js"></script>
     <script src="effect-painter.js"></script>
+    <script src="still.js"></script>
     <script src="layer-player.js"></script>
     <script src="sound-player.js"></script>
     <script src="cut-player.js"></script>

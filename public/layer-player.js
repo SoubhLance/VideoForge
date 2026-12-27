@@ -56,12 +56,13 @@ class LayerPlayer {
 
     /** A player for a clip. One that has the file already is the best. */
     take(clip) {
-        const unused = this.slots.filter(slot => !slot.clip);
+        const isStill = Boolean(clip.source.isStill); // it needs no real player
+        const unused = this.slots.filter(slot => !slot.clip && slot.isStill === isStill);
         let slot = unused.find(({ url }) => url === clip.url) || (this.slots.length >= LayerPlayer.WAITING ? unused[0] : null);
         if (!slot) {
-            const video = el('video', { preload: 'auto', playsInline: true, muted: true, tabIndex: -1 });
-            $('players').append(video);
-            slot = { video, url: null, clip: null, turn: 0, state: 'free', from: -1, pictures: [], spare: [], at: 0 };
+            const video = isStill ? new StillVideo() : el('video', { preload: 'auto', playsInline: true, muted: true, tabIndex: -1 });
+            if (!isStill) $('players').append(video);
+            slot = { video, isStill, url: null, clip: null, turn: 0, state: 'free', from: -1, pictures: [], spare: [], at: 0 };
             video.addEventListener('error', () => { if (video.getAttribute('src') && slot.clip) this.onProblem(slot.clip.source); });
             this.slots.push(slot);
         }
@@ -162,7 +163,7 @@ class LayerPlayer {
     nearest(slot, place) {
         const wanted = this.frameAt(slot.clip, place);
         const awayOf = frame => (frame === wanted ? 0 : frame < wanted ? place - slot.clip.placeOf(frame + 1) + 1 : slot.clip.placeOf(frame) - place);
-        return slot.pictures.map(({ canvas, plain, frame }) => ({ canvas, plain, away: awayOf(frame) })).reduce((best, one) => (best && best.away <= one.away ? best : one), null);
+        return slot.pictures.map(({ canvas, plain, frame }) => ({ canvas, plain, away: slot.isStill ? 0 : awayOf(frame) })).reduce((best, one) => (best && best.away <= one.away ? best : one), null);
     }
 
     /** What belongs to a place, front first: [{ clip, canvas }]. null: a layer is not there yet. */
@@ -259,12 +260,13 @@ class LayerPlayer {
     }
 
     newest(slot) { return slot.pictures.at(-1)?.frame ?? -1; }
-    ahead(slot) { return this.newest(slot) - this.frameAt(slot.clip, Math.max(this.place, slot.clip.start)); }
+    ahead(slot) { return slot.isStill && slot.pictures.length ? Infinity : this.newest(slot) - this.frameAt(slot.clip, Math.max(this.place, slot.clip.start)); }
     /** Its last picture is there. */
-    isOver({ clip, pictures }) { return (pictures.at(-1)?.frame ?? -1) >= this.frameAt(clip, clip.start + clip.length - 1); }
+    isOver({ clip, pictures, isStill }) { return (isStill && pictures.length > 0) || (pictures.at(-1)?.frame ?? -1) >= this.frameAt(clip, clip.start + clip.length - 1); }
 
     run(slot) {
         slot.state = 'running';
+        if (slot.isStill) return; // its only picture is there
         const { turn, video, clip } = slot;
         const isInFront = this.clips.indexOf(clip) < this.clips.length / 2;
         const next = () => video.requestVideoFrameCallback(() => {

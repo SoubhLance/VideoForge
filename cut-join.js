@@ -22,6 +22,7 @@ const { encoderOptions } = require('./encoders');
 const { viewFilters } = require('./crop');
 const { steadyFilters, colourFilters } = require('./effect-export');
 const { mixesOf, createMixer } = require('./join-mixer');
+const { repeatFilters } = require('./image-copy');
 const { REPORT_EVERY, lengthOf, anyOf, readings, pictureInput, firstFrame, readKept, expectedFrames, keptDamage, layerReaders } = require('./cut-export');
 
 /*
@@ -85,6 +86,7 @@ function evenPictures(join, piece, source, after, dir) {
         `scale=${at.width}:${at.height}:flags=bicubic+accurate_rnd${colours.length ? '' : `:in_color_matrix=${source.matrix}`}:out_color_matrix=${coloursOf(join).matrix}:out_range=tv`,
         'format=yuv420p', 'setsar=1', placeFilter(at), ...after,
     ];
+    if (source.isImage) return [...size, ...repeatFilters(piece.length)];
     // The resize is the slow part, so it never works on repeated pictures
     return [...(from > to ? [...size, ...rate] : [...rate, ...size]), `trim=end_frame=${piece.length}`];
 }
@@ -164,7 +166,7 @@ async function exportJoin(job, join, options) {
     const mixes = hasPicture && !join.isHidden ? mixesOf(join.parts) : [];
     const mixerOf = () => (mixes.length ? createMixer(join.size, mixes, dir) : null);
     mixerOf()?.check();
-    const work = pieces.reduce((sum, { mediaId, clips }) => sum + clips.at(-1).out - firstFrame(join.files.get(mediaId).map, clips[0]), 0); // frames to read
+    const work = pieces.reduce((sum, { mediaId, clips }) => (join.files.get(mediaId).map.source.isImage ? sum : sum + clips.at(-1).out - firstFrame(join.files.get(mediaId).map, clips[0])), 0); // frames to read
     const rate = parseRate(join.fps);
     const expected = hasPicture ? expectedFrames(format, rate, total) : null;
     const { space, primaries, transfer } = coloursOf(join);
@@ -249,6 +251,7 @@ async function aiJoin(job, join, options) {
         const own = seenSize(source, piece.view);
         return { ...piece, segment: { source, view: piece.view, fit, plain: files.size > 1 && own.displayWidth >= fit.width && own.displayHeight >= fit.height } };
     });
+    const readOf = ({ segment, clips }) => (segment.source.isImage ? 1 : lengthOf(clips)); // pictures that are read
     const bars = new Map(); // the light grain must not lie on the black bars
     for (const { at, length, segment: { fit } } of pieces) {
         const key = [fit.width, fit.height, fit.x, fit.y].join();
@@ -258,9 +261,9 @@ async function aiJoin(job, join, options) {
     async function* readers(onStart) {
         for (const [i, piece] of pieces.entries()) {
             const { file, map, studies } = files.get(piece.mediaId);
-            const last = lengthOf(piece.clips) - 1;
+            const last = readOf(piece) - 1;
             let n = 0;
-            const repeat = () => {
+            const repeat = piece.segment.source.isImage ? () => piece.length : () => {
                 const place = placeIn(piece, n);
                 return (n++ === last ? piece.length : placeIn(piece, n)) - place; // 0: left out, before the AI works on it
             };
@@ -268,7 +271,7 @@ async function aiJoin(job, join, options) {
         }
     }
     return {
-        source: { fps, ...size }, size, dir: options.dir, total: sentOf(join), overlap: sentOf(join) - totalOf(join), read: pieces.reduce((sum, { clips }) => sum + lengthOf(clips), 0),
+        source: { fps, ...size }, size, dir: options.dir, total: sentOf(join), overlap: sentOf(join) - totalOf(join), read: pieces.reduce((sum, piece) => sum + readOf(piece), 0),
         sound: sound && soundInput(mixed?.format || join.sound, sound), readers, boxes: boxesOf(join), layersFor: options.layersFor, layerReaders: layerReaders(job, options),
         mixer: mixes.length ? createMixer(size, mixes, options.dir) : null,
         damaged: parts.flatMap((part) => {

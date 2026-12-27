@@ -21,6 +21,7 @@ const { saveSound, soundInput } = require('./cut-sound');
 const { roomFilters } = require('./crop');
 const { steadyFilters } = require('./effect-export');
 const { encoderOptions } = require('./encoders');
+const images = require('./image-copy');
 
 const SEEK_BEFORE = 5; // seconds in front of the first clip, enough for every picture to be complete
 const REPORT_EVERY = 25; // frames between two signs of life of a reading that starts again
@@ -110,6 +111,7 @@ function isolateParts(perClip, clips, fps) {
 /** The kept pictures: FFmpeg options up to a stream called [v]. filters: see splitFilters() in server.js. alone: no other reading runs. */
 function pictureInput(job, map, clips, { filters: { perClip = [], lead = () => [], after = [] } = {}, dir, every = 1, alone = false }) {
     const { source } = map;
+    if (source.isImage) return images.pictureInput(job, source, after, dir);
     const passes = readings(job, map, clips);
     // Several readings of a small picture at the same time are a third faster if each has only a few threads
     const threads = every > 1 && !alone && !source.oneThread && isSmall(source) ? ['-threads', '2'] : [];
@@ -255,8 +257,9 @@ async function cutSound(job, map, clips, { ffmpegPath, dir, watch }) {
 /** Pictures an export of this format has. Null if the format cannot keep the rate. */
 function expectedFrames(format, { num, den }, total) {
     if (format === 'gif') return null;
-    return format !== 'mpeg' || MPEG_RATES.some(rate => Math.abs(rate - num / den) < 0.001) ? total : null;
+    return format !== 'mpeg' || isMpegRate(`${num}/${den}`) ? total : null;
 }
+const isMpegRate = (fps) => { const [num, den] = fps.split('/'); return MPEG_RATES.some(rate => Math.abs(rate - num / den) < 0.001); };
 
 /** What layer-export.js has to know about the pictures. The pixels of a disc are not square. */
 function frameOf(source, { width, height, isFull }, filters) {
@@ -372,6 +375,7 @@ async function exportCut(job, map, clips, options) {
 
 /** The kept pictures as PNG, from one FFmpeg after the other. See inTurn(). file: if it is not the one of the job. view: crop and turn, see roomFilters(). */
 function readKept(job, map, clips, { ffmpegPath, dir, deinterlace, denoise, file, view, studies }, onStart) {
+    if (map.source.isImage) clips = [{ in: 0, out: 1 }]; // one picture, however long it is shown
     const perClip = [deinterlace && 'yadif=0:-1:0', denoise && 'hqdn3d=2:1.5:3:3'].filter(Boolean);
     const after = [...roomFilters(map.source, view), `scale=in_color_matrix=${map.source.matrix}:flags=lanczos+accurate_rnd+full_chroma_int`, 'format=rgb24'];
     const lead = (kept, folder) => steadyFilters(view, studies, kept, folder);
@@ -404,5 +408,5 @@ function keptDamage({ source, damaged = [] }, clips) {
 }
 
 module.exports = {
-    REPORT_EVERY, passesOf, lengthOf, anyOf, firstFrame, readings, pictureInput, readKept, expectedFrames, exportCut, cutSound, aiCut, keptDamage, layerReaders,
+    REPORT_EVERY, isMpegRate, passesOf, lengthOf, anyOf, firstFrame, readings, pictureInput, readKept, expectedFrames, exportCut, cutSound, aiCut, keptDamage, layerReaders,
 };

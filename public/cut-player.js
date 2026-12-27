@@ -6,7 +6,7 @@
  * to the part, so a late timer can never show a removed frame. The sound of a part ends on the
  * clock of the sound device, a moment before the cut.
  *
- * Parts can come from different files. A source is { key, url, num, den, frames, fit }: its rate, its
+ * Parts can come from different files. A source is { key, url, num, den, frames, fit, isStill: a picture, see still.js }: its rate, its
  * number of frames, and its place in the picture of a join, or null if it is the only file. view: what is seen of it,
  * { part: { x, y, width, height } as shares of the picture, turn }, or null for all of it. fx: what its effects do, or
  * null, and steady: the study that one of them needs. See effect-painter.js.
@@ -46,8 +46,8 @@ class CutPlayer {
             const gain = this.sound.createGain();
             gain.gain.value = 0;
             this.sound.createMediaElementSource(video).connect(gain).connect(this.output);
-            const slot = { video, gain, part: null, source: null, from: -1, ready: null, live: null };
-            video.addEventListener('error', () => { if (video.getAttribute('src')) this.fail(slot.source); });
+            const slot = { video, element: video, still: new StillVideo(true), gain, part: null, source: null, from: -1, ready: null, live: null };
+            for (const one of [video, slot.still]) one.addEventListener('error', () => { if (one === slot.video && one.getAttribute('src')) this.fail(slot.source); });
             return slot;
         });
     }
@@ -59,8 +59,10 @@ class CutPlayer {
         this.position = 0;
         for (const slot of this.slots) {
             Object.assign(slot, { from: -1, source: null });
-            slot.video.removeAttribute('src');
-            slot.video.load(); // ends its requests
+            for (const video of [slot.element, slot.still]) {
+                video.removeAttribute('src');
+                video.load(); // ends its requests
+            }
         }
     }
 
@@ -68,6 +70,7 @@ class CutPlayer {
     load(slot, source) {
         if (slot.source?.url !== source.url) {
             slot.from = -1;
+            slot.video = source.isStill ? slot.still : slot.element;
             slot.video.src = source.url;
         }
         slot.source = source;
@@ -147,6 +150,7 @@ class CutPlayer {
     // ─── Pictures ───────────────────────────────────────────────────
     /** The picture that a player has now, and its number. */
     static grab(video, { num, den }) {
+        if (video instanceof StillVideo) return video.grab({ num, den });
         const picture = new VideoFrame(video);
         return { picture, frame: Math.round(picture.timestamp * num / den / 1e6) };
     }
@@ -259,10 +263,10 @@ class CutPlayer {
     /** Make a player wait at a frame of the source. Resolves to true when it has the right picture. */
     cue(slot, part, source, frame) {
         const { turn } = this;
-        const { video } = slot;
         slot.part = part;
         this.quiet(slot);
         this.load(slot, source);
+        const { video } = slot;
         if (slot.from === frame && !video.seeking) return slot.ready = Promise.resolve(true);
         slot.from = -1;
         return slot.ready = (async () => {
@@ -450,7 +454,7 @@ class CutPlayer {
             const { picture, frame } = CutPlayer.grab(video, source);
             this.followSound(slot, { mediaTime, expectedDisplayTime });
             // With a lower rate in the result, some pictures are left out there. So they are here.
-            const inside = frame >= part.in && frame < part.out && part.placeOf(frame) < part.placeOf(frame + 1);
+            const inside = frame >= part.in && frame < part.out && (source.isStill ? part.placeOf(frame) > part.placeOf(last) : part.placeOf(frame) < part.placeOf(frame + 1));
             if (inside && frame > last) show(frame, picture);
             picture.close();
             if (frame >= part.out) return leave();

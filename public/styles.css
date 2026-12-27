@@ -211,6 +211,7 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
 .media-picture { position: relative; display: block; height: 68px; border-radius: 8px; overflow: hidden; background: #17303a; }
 .media-picture img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .media-wave { position: absolute; inset: 0; width: 100%; height: 100%; color: #8fc3cf; }
+.media-picture img.whole { object-fit: contain; }
 .media-length { position: absolute; left: 5px; bottom: 5px; padding: 1px 6px; border-radius: 5px; background: rgba(6, 10, 13, .82); color: #fff; font-size: 12px; }
 .media-add { position: absolute; top: 4px; right: 4px; width: 30px; height: 30px; border-radius: 7px; background: rgba(6, 10, 13, .82); color: #fff; display: grid; place-items: center; }
 .media-add:hover { background: var(--selected); }
@@ -416,6 +417,7 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
 .clip.ghost { top: 26px; z-index: 2; opacity: .85; pointer-events: none; }
 .tl-view.at-playhead .clip { cursor: ew-resize; }
 .tl-view.moving { cursor: grabbing; }
+.clip.ghost.between { z-index: 6; opacity: .75; }
 .tl-view.moving .trim { visibility: hidden; }
 /* Layers: names on the left, a lane for each on the right. Both scroll together, below the ruler. */
 .layered .tl-view { height: 100cqh; overflow: auto; }
@@ -460,6 +462,12 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
 
 /* Where the dragged clip will land */
 .landing { position: absolute; z-index: 3; top: 20px; bottom: 0; left: -2px; width: 4px; border-radius: 2px; background: var(--accent); pointer-events: none; }
+/* Where a clip lands in another row, or as a new layer */
+.row-landing { position: absolute; z-index: 5; top: 0; left: 0; min-width: 4px; border: 2px dashed var(--accent); border-radius: 7px; background: rgba(249, 177, 122, .22); pointer-events: none; }
+.row-landing.new { height: 0; border: 0; border-top: 3px solid var(--accent); border-radius: 0; background: none; }
+.row-landing span { position: absolute; top: 4px; left: 0; padding: 2px 8px; border-radius: 6px; background: var(--raised); color: var(--text); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.row-landing:not(.new) span { display: none; }
+.tl-view.moving.refused { cursor: not-allowed; }
 .landing::before { content: ''; position: absolute; top: -4px; left: -5px; border: 7px solid transparent; border-top-color: var(--accent); border-bottom: 0; }
 .only-read { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .damage {
@@ -579,6 +587,7 @@ fieldset:disabled .models.off { opacity: 1; }
 .field input, .field select { width: 100%; height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); }
 .field :disabled { opacity: .45; }
 .scale-hint { padding: 2px 0 6px; white-space: nowrap; }
+.rate-hint { padding: 2px 0 6px; }
 .settings-foot { flex: none; margin: 0 16px; padding: 10px 0 16px; border-top: 1px solid var(--line); }
 @container (min-width: 760px) {
   .settings { flex-direction: row; }

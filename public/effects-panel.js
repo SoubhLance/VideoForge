@@ -80,6 +80,7 @@ const effectsPanel = {
         let text = this.HINTS[this.group];
         if (!clip && editor.chosen) text = 'Effects change video clips, not titles, shapes or sounds. Click a video clip in the timeline first.';
         else if (clip?.media.hdr) text = 'This is an HDR video. This version cannot use effects on HDR.';
+        else if (this.group === 'repair' && VideoForgeProject.isImage(clip?.media)) text = 'This is a photo, so Steady is not offered.';
         else if (this.tried && clip && !this.has(this.tried, clip)) {
             const { start, length } = clip.layer.main ? VideoForgeProject.placeOfItem(editor.project, clip.item.id) : VideoForgeProject.placedLayers(editor.project).find(({ item }) => item === clip.item) || {};
             if (KINDS[this.tried].study) text = `${KINDS[this.tried].name} has to look at the whole clip first. Press + to start.`;
@@ -94,7 +95,8 @@ const effectsPanel = {
         for (const [kind, card] of this.cards) {
             const { name, about } = VideoForgeEffects.KINDS[kind];
             const isOn = this.has(kind, clip);
-            card.node.hidden = card.node.dataset.group !== this.group;
+            const isUseless = Boolean(clip && VideoForgeProject.whyNoEffects(clip, kind) && !clip.media.hdr); // Steady for a photo
+            card.node.hidden = card.node.dataset.group !== this.group || isUseless;
             card.state.textContent = isOn ? 'On this clip' : about;
             card.state.classList.toggle('ok', isOn);
             card.open.setAttribute('aria-label', `${name}, ${card.state.textContent}`);

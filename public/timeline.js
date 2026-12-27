@@ -335,7 +335,11 @@ const timeline = {
         const size = Math.max(50, entry.pictures.clientHeight) * pictures.shape(clip.media && VideoForgeProject.seen(clip.media, clip.item));
         const tiles = [];
         if (clip.media && (!clip.file?.found || clip.media.kind === 'sound')) return []; // missing, or not counted yet
-        if (!editor.project) {
+        if (clip.media?.kind === 'image') { // the same picture again and again
+            const { crop, turn } = clip.item;
+            const asked = [crop && `crop=${[crop.x, crop.y, crop.width, crop.height]}`, turn && `turn=${turn}`].filter(Boolean).join('&');
+            for (let i = Math.max(0, Math.floor((viewStart - left) / size)); i * size < width && left + i * size < viewEnd; i++) tiles.push({ url: `/api/edit/${clip.file.id}/picture/0${asked && `?${asked}`}#${i}`, x: i * size, width: size });
+        } else if (!editor.project) {
             for (let i = 0; i < 12; i++) tiles.push({ url: `/api/frame/${player.id}/${i}`, x: i * width / 12, width: width / 12 });
         } else {
             const { rate } = clip;
@@ -390,7 +394,7 @@ const timeline = {
             const outside = width < 40 ? 12 : 0; // a small clip has no room for them
             const x = clip.start * this.scale + (edge === 'in' ? -outside : width - 12 + outside);
             handle.style.transform = `translateX(${Math.max(0, x)}px)`;
-            if (clip.media.isDrawn) { // it has no file with frames
+            if (clip.media.isDrawn || clip.media.kind === 'image') { // it has no file with frames
                 const at = clip.start + (edge === 'in' ? 0 : clip.length);
                 handle.setAttribute('aria-valuemax', Math.ceil(this.length));
                 handle.setAttribute('aria-valuenow', Math.round(at * 100) / 100);
@@ -696,7 +700,11 @@ const timeline = {
         const dragged = this.dragFrom(startX);
         const { start, length, layer } = VideoForgeProject.placedLayers(editor.project).find(({ item }) => item.id === id);
         const times = this.snapTimes([id]);
+        const { node } = this.clips.get(id);
+        const { lane } = this.rows.get(layer.id);
         let isMoving = false;
+        let ghost = null; // while the pointer is over another row
+        let to = null;    // where it lands there
         this.startDrag(e, {
             edge: () => (isMoving ? MOVE_EDGE : 0),
             move: (clientX, clientY = startY) => {
@@ -712,15 +720,112 @@ const timeline = {
                 }
                 const wanted = editor.seconds(start) + dragged(clientX);
                 const snapped = this.snap([wanted, wanted + editor.seconds(length)], times);
+                const row = this.rowAt(clientY, layer);
+                if (row.layer !== layer) {
+                    if (!ghost) {
+                        editor.tryChange(project => ({ project }), { isPlace: true }); // back to where it was
+                        ghost = this.makeGhost(node, lane);
+                    }
+                    to = row.refused ? row : this.placeIn(row, wanted + (snapped?.by ?? 0), clientX);
+                    this.placeGhost(ghost, wanted * this.scale, clientY, lane, true);
+                    this.showRow(id, row.refused ? null : to, Boolean(row.refused));
+                    this.showSnap(null);
+                    return;
+                }
+                if (ghost) {
+                    this.endGhost(ghost, node);
+                    $('tlView').classList.add('moving');
+                    ghost = to = null;
+                }
                 editor.tryChange(project => VideoForgeProject.moveTo(project, id, Math.round((wanted + (snapped?.by ?? 0)) * this.fps)), { isPlace: true });
                 this.showSnap(snapped?.at ?? null, id);
             },
             end: (keep) => {
-                $('tlView').classList.remove('moving');
-                if (isMoving) return editor.endChange(keep);
+                this.endGhost(ghost, node);
+                if (isMoving) editor.endChange(keep && !ghost);
+                if (keep && ghost) return to.refused ? showToast(to.refused) : editor.toLayer(id, to);
+                if (isMoving) return;
                 if (keep) this.clickAt(startX);
             },
         });
+    },
+
+    // ─── To another row ─────────────────────────────────────────────
+    /**
+     * The row at the pointer, for a clip of layer: { layer }, { index } for a new layer at that place, or { refused: why }.
+     * Free space is above the first row, and for a sound also below the last one.
+     */
+    rowAt(clientY, layer) {
+        const view = $('tlView');
+        const { layers } = editor.project;
+        const rows = layers.map(one => ({ layer: one, box: (editor.layered ? this.rows.get(one.id).lane : $('lane')).getBoundingClientRect() }));
+        const box = view.getBoundingClientRect();
+        const top = box.top + (editor.layered ? $('ruler').offsetHeight : 0);
+        if (clientY > box.bottom - 14) view.scrollTop += 8;
+        if (clientY < top + 6 && view.scrollTop > 0) view.scrollTop -= 8;
+        else if (clientY < rows[0].box.top) return { index: 0 };
+        if (clientY > rows.at(-1).box.bottom + 4 && layer.type === 'sound') return { index: layers.length };
+        const { layer: found } = rows.find(row => clientY <= row.box.bottom + 4) || rows.at(-1);
+        if (found === layer) return { layer };
+        if (found.type !== layer.type) return { refused: 'This clip does not belong in this layer.' };
+        return found.locked ? { refused: `The layer ${found.name} is locked.` } : { layer: found };
+    },
+
+    /** What toLayer() in project.js needs for a row. start: where the clip starts, in seconds. */
+    placeIn({ layer, index }, start, clientX) {
+        const place = Math.max(0, Math.round(start * this.fps));
+        if (layer?.main) return { layerId: layer.id, border: this.borderAt(clientX) };
+        return layer ? { layerId: layer.id, place } : { index, place };
+    },
+
+    /** Show where a clip lands in another row. to: see placeIn(), or null. */
+    showRow(id, to, refused = false) {
+        const node = $('rowLanding');
+        $('tlView').classList.toggle('refused', refused);
+        const target = to?.layerId && editor.project.layers.find(layer => layer.id === to.layerId);
+        this.showLanding(target?.main ? to.border : null);
+        const { project } = to && !target?.main ? VideoForgeProject.toLayer(editor.project, id, to) : {};
+        node.hidden = !project || project === editor.project;
+        if (node.hidden) return;
+        const { start, length } = VideoForgeProject.placedLayers(project).find(({ item }) => item.id === id);
+        const seconds = frames => VideoForgeProject.toMicroseconds(frames, project.output.fps) / 1e6;
+        const lane = !editor.layered ? $('lane') : this.rows.get(target?.id ?? editor.project.layers[Math.min(to.index, editor.project.layers.length - 1)].id).lane;
+        const top = lane.offsetTop + (lane.parentNode === $('tlInner') ? 0 : lane.parentNode.offsetTop);
+        node.classList.toggle('new', !target);
+        node.firstElementChild.textContent = 'New layer';
+        node.style.top = `${target ? top : to.index ? top + lane.offsetHeight + 1 : top - 3}px`;
+        node.style.height = target ? `${lane.offsetHeight}px` : '';
+        node.style.transform = `translateX(${seconds(start) * this.scale}px)`;
+        node.style.width = `${seconds(length) * this.scale}px`;
+    },
+
+    /** A copy of a clip that follows the pointer. The clip itself stays where it is until the end. */
+    makeGhost(node, lane) {
+        const ghost = node.cloneNode(true);
+        ghost.classList.add('ghost');
+        for (const name of ['tabindex', 'role']) ghost.removeAttribute(name);
+        ghost.setAttribute('aria-hidden', 'true');
+        delete ghost.dataset.clip;
+        ghost.style.setProperty('--lane', `${lane.offsetHeight}px`);
+        $('tlInner').append(ghost);
+        node.classList.add('leaving');
+        $('tlView').classList.add('moving');
+        return ghost;
+    },
+
+    /** between: it is over another row, so it follows the pointer up and down too. */
+    placeGhost(ghost, x, clientY, lane, between) {
+        const own = lane.offsetTop + (lane.parentNode === $('tlInner') ? 0 : lane.parentNode.offsetTop);
+        ghost.classList.toggle('between', between);
+        ghost.style.top = `${between ? Math.max(0, clientY - $('tlInner').getBoundingClientRect().top - 14) : own}px`;
+        ghost.style.transform = `translateX(${x}px)`;
+    },
+
+    endGhost(ghost, node) {
+        ghost?.remove();
+        node.classList.remove('leaving');
+        $('tlView').classList.remove('moving', 'refused');
+        $('landing').hidden = $('rowLanding').hidden = true;
     },
 
     /** Put the playhead where a clip was clicked. */
@@ -734,13 +839,15 @@ const timeline = {
 
     /** The menu of Add layer: files from Media, or another one. */
     openLayerMenu(anchor) {
-        const files = (isSound) => editor.listed.filter(file => file.state !== 'missing' && media.isSound(file) === isSound)
+        const files = kind => editor.listed.filter(file => file.state !== 'missing' && media.kindOf(file) === kind)
             .map(file => ({ label: file.name, action: () => editor.addLayer(file) }));
         openMenu(anchor, [
             ...(editor.ready && !editor.empty ? [{ label: 'Text', keys: 'T', action: () => editor.addText() }, null] : []),
-            { heading: 'Video on top' }, ...files(false), { label: 'Choose a video file', action: () => chooseLayerFile('video') },
+            { heading: 'Video on top' }, ...files('video'), { label: 'Choose a video file', action: () => chooseLayerFile('video') },
             null,
-            { heading: 'Sound' }, ...files(true), { label: 'Choose a sound file', action: () => chooseLayerFile('sound') },
+            { heading: 'Image on top' }, ...files('image'), { label: 'Choose an image', action: () => chooseLayerFile('image') },
+            null,
+            { heading: 'Sound' }, ...files('sound'), { label: 'Choose a sound file', action: () => chooseLayerFile('sound') },
         ]);
     },
 
@@ -837,20 +944,13 @@ const timeline = {
         const index = list.findIndex(clip => clip.id === id);
         const { node } = this.clips.get(id);
         const from = this.timeAtFree(startX);
+        const layer = VideoForgeProject.mainLayer(editor.project);
         let place = index;
         let ghost = null;
+        let to = null; // in another row
         const begin = () => {
             editor.moving = true;
-            ghost = node.cloneNode(true); // the clip itself stays where it is until the end
-            ghost.classList.add('ghost');
-            ghost.removeAttribute('tabindex');
-            ghost.removeAttribute('role');
-            ghost.setAttribute('aria-hidden', 'true');
-            delete ghost.dataset.clip;
-            ghost.style.top = `${$('lane').offsetTop}px`;
-            $('tlInner').append(ghost);
-            node.classList.add('leaving');
-            $('tlView').classList.add('moving');
+            ghost = this.makeGhost(node, $('lane'));
         };
         this.startDrag(e, {
             edge: () => (ghost ? MOVE_EDGE : 0),
@@ -861,18 +961,21 @@ const timeline = {
                     return this.endDrag(false);
                 }
                 if (!ghost) begin();
-                ghost.style.transform = `translateX(${(list[index].start + this.timeAtFree(clientX) - from) * this.scale}px)`;
+                const start = list[index].start + this.timeAtFree(clientX) - from;
+                const row = this.rowAt(clientY, layer);
+                this.placeGhost(ghost, start * this.scale, clientY, $('lane'), row.layer !== layer);
+                to = row.layer === layer ? null : row.refused ? row : this.placeIn(row, start, clientX);
+                this.showRow(id, to?.refused ? null : to, Boolean(to?.refused));
+                if (to) return;
                 const border = this.borderAt(clientX);
                 place = border > index ? border - 1 : border;
                 this.showLanding(place === index ? null : border);
             },
             end: (keep) => {
                 editor.moving = false;
-                ghost?.remove();
-                node.classList.remove('leaving');
-                $('tlView').classList.remove('moving');
-                $('landing').hidden = true;
+                this.endGhost(ghost, node);
                 if (!keep) return;
+                if (to) return to.refused ? showToast(to.refused) : editor.toLayer(id, to);
                 if (ghost) return editor.move(id, place);
                 this.clickAt(startX);
             },

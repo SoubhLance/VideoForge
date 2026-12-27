@@ -11,6 +11,7 @@
  *          ratio and picture change the shape of the export, see frameSize() and place().
  * Media:   { id, path, name, kind, duration, width, height, fps, frames, numbering, hasSound, size, modified,
  *            displayWidth, displayHeight, sampleRate, channels, layout, hdr }. A sound file counts thousandths of a second.
+ *          An image does too, and shows the same picture in all of them. It belongs in the layers of videos, see layerTypeOf().
  * Layer:   { id, type, main, name, muted, hidden, locked, items: [...] }, front first
  *          The main layer is the video itself: its clips lie end to end, and it decides the length.
  * Item:    { id, mediaId, inFrame, outFrame, start, in, out }. In the other layers start is the truth, and
@@ -34,7 +35,7 @@
 const VideoForgeProject = (() => {
     const { FONTS } = typeof module === 'undefined' ? VideoForgeFonts : require('./fonts');
     const effectsOf = typeof module === 'undefined' ? VideoForgeEffects : require('./effects');
-    const VERSION = 9; // 1: one video, without the facts from displayWidth on. 2: without ratio and picture. 3: only the main layer. 4: without crop and turn. 5: without text. 6: without shapes and drawings. 7: without effects. 8: without joins
+    const VERSION = 10; // 1: one video, without the facts from displayWidth on. 2: without ratio and picture. 3: only the main layer. 4: without crop and turn. 5: without text. 6: without shapes and drawings. 7: without effects. 8: without joins. 9: without images
     const RATIOS = { original: null, '16:9': 16 / 9, '1:1': 1, '9:16': 9 / 16, '2.35:1': 2.35 };
     const PICTURES = ['fit', 'fill', 'stretch'];
     /** Between two clips. overlaps: both are seen at the same time, so the video gets shorter. */
@@ -71,6 +72,11 @@ const VideoForgeProject = (() => {
     /** What a text, a shape or a drawing is cut from. They have no file. */
     const drawnMedia = (kind, name) => ({ id: undefined, kind, name, isDrawn: true, fps: SOUND_FPS, frames: 1e8, duration: 1e11, hasSound: false, hdr: false });
     const DRAWN = { text: drawnMedia('text', 'Text'), shape: drawnMedia('shape', 'Shape'), drawing: drawnMedia('drawing', 'Drawing') };
+
+    /** An image has no length of its own. A new clip lies in the middle, so both of its ends can be pulled as far as anybody wants. */
+    const IMAGE = { fps: SOUND_FPS, frames: 1e8, start: TEXT_START, length: TEXT_SECONDS * 1000 };
+    /** The size and rate of an export with nothing but images in the main layer. */
+    const IMAGE_OUTPUT = { width: 1920, height: 1080, fps: '30/1' };
 
     const paint = (kind, more = {}) => ({
         color: COLOURS[kind], ...Object.fromEntries(Object.entries(PAINTS[kind]).map(([key, [, , usual]]) => [key, usual])), ...(kind === 'fill' ? { to: '' } : {}), hidden: false, ...more,
@@ -115,6 +121,13 @@ const VideoForgeProject = (() => {
     const mainLayer = (project) => project.layers.find(layer => layer.main);
     const kindOf = (item) => (typeof item.text === 'string' ? 'text' : typeof item.shape === 'string' ? 'shape' : Array.isArray(item.strokes) ? 'drawing' : null);
     const mediaOf = (project, item) => DRAWN[kindOf(item)] || project.media.find(media => media.id === item.mediaId);
+    const isImage = (media) => media?.kind === 'image';
+    /** The type of the layers that a file belongs in. */
+    const layerTypeOf = ({ kind }) => (kind === 'image' ? 'video' : kind);
+    /** What a new clip of a file keeps. */
+    const wholeRange = (media) => (isImage(media) ? { inFrame: IMAGE.start, outFrame: IMAGE.start + IMAGE.length } : { inFrame: 0, outFrame: media.frames });
+    /** How many different pictures of a file are read for a part of it. */
+    const picturesIn = (media, length) => (isImage(media) ? 1 : length);
     const isBlur = (item) => item.shape === 'blur';
     /** What a clip is called: its file, the first line of a text, or the kind of a shape. */
     const nameOf = (item, media) => (typeof item.text === 'string' ? item.text.trim().split('\n')[0].slice(0, 60).trim() || 'Empty text' : SHAPES[item.shape] || media.name);
@@ -273,6 +286,29 @@ const VideoForgeProject = (() => {
         }
     }
 
+    /**
+     * The joins of the timeline for an export in another rate, see atRate(). An overlap has only whole frames, so what one of them is too
+     * short or too long goes into the next one. So nothing after 50 joins is away from its time by more than a part of a frame.
+     */
+    function rateJoins(project, lengths) {
+        const { exportFps, ...output } = project.output;
+        const [timeline, wanted] = [ownOutput(project).fps, exportFps].map(parseFps);
+        const share = timeline.den * wanted.num / (timeline.num * wanted.den); // new frames for one of the timeline
+        const [used, joins] = [[], []];
+        let [exact, spent] = [0, 0];
+        for (const one of layout({ ...project, output: { ...output, fps: ownOutput(project).fps } }).joins) {
+            const { overlaps } = JOINS[one.join.kind];
+            const { index } = one;
+            if (overlaps) exact += one.side * share;
+            const side = Math.min(Math.round(overlaps ? exact - spent : one.side * share), lengths[index - 1] - 1 - (used[index - 1] || 0), lengths[index] - 1);
+            if (side < 1) continue; // there is no picture at this time
+            used[index] = side;
+            if (overlaps) spent += side;
+            joins.push({ ...one, side, wanted: side, limit: null });
+        }
+        return joins;
+    }
+
     const layouts = new WeakMap();
     /**
      * The main layer on the frames of the output: { clips, total, joins }. clips: see placeClips(), and also from and to: between them, a
@@ -284,7 +320,8 @@ const VideoForgeProject = (() => {
         const { items } = mainLayer(project);
         const { fps } = project.output;
         let { clips, total } = placeClips(project, items, fps);
-        const joins = project.joins?.length ? fitJoins(items, clips.map(({ length }) => length), project.joins, fps) : [];
+        const lengths = clips.map(({ length }) => length);
+        const joins = !project.joins?.length ? [] : project.output.exportFps ? rateJoins(project, lengths) : fitJoins(items, lengths, project.joins, fps);
         const overlaps = [];
         for (const { index, join, side } of joins) if (JOINS[join.kind].overlaps) overlaps[index] = side;
         if (overlaps.length) ({ clips, total } = placeClips(project, items, fps, overlaps));
@@ -452,7 +489,7 @@ const VideoForgeProject = (() => {
         const { width, height } = placeLayer(size, media, item);
         const { displayWidth, displayHeight } = seen(media, item);
         return displayWidth < width || displayHeight < height;
-    }).map(({ media, item }) => ({ media, frames: lengthOf(item), share: shareOf(media, item) }));
+    }).map(({ media, item }) => ({ media, frames: picturesIn(media, lengthOf(item)), share: shareOf(media, item) }));
 
     // ─── Size, frame rate and sound of the export ───────────────────
     /** The files in the main layer, in the order of their first clip. */
@@ -476,17 +513,43 @@ const VideoForgeProject = (() => {
 
     /**
      * One file keeps its own size and pixels. A join has square pixels, and the first clip decides,
-     * unless the user picked the size or the rate of another clip that is still there.
+     * unless the user picked the size or the rate of another clip that is still there. An image never decides.
      */
-    function outputFor(project) {
+    function ownOutput(project) {
         const used = usedMedia(project);
         const { output } = project;
         if (!used.length) return output;
-        const [first] = used;
+        const videos = used.filter(media => !isImage(media));
+        if (!videos.length) return { ...output, ...IMAGE_OUTPUT };
+        const [first] = videos;
         if (used.length === 1) return { ...output, width: first.width, height: first.height, fps: first.fps };
-        const all = shapes(project);
+        const all = shapes(project).filter(media => !isImage(media));
         const { displayWidth: width, displayHeight: height } = all.find(media => sizeText(media) === output.pickedSize) || all[0];
-        return { ...output, width, height, fps: used.some(({ fps }) => fps === output.pickedFps) ? output.pickedFps : first.fps };
+        return { ...output, width, height, fps: videos.some(({ fps }) => fps === output.pickedFps) ? output.pickedFps : first.fps };
+    }
+
+    /** The same, or in the frame rate that was chosen for one export, see atRate(). */
+    function outputFor(project) {
+        const { exportFps } = project.output;
+        return exportFps ? { ...ownOutput(project), fps: exportFps } : ownOutput(project);
+    }
+
+    /** Can this be chosen as the rate of an export? As text like 30000/1001, from 1 to 120. */
+    function isExportRate(text) {
+        const [, num, den] = String(text).match(/^([1-9]\d{0,6})\/([1-9]\d{0,3})$/) || [];
+        return Boolean(num) && num / den >= 1 && num / den <= 120;
+    }
+
+    const isSameRate = (a, b) => { const [one, other] = [parseFps(a), parseFps(b)]; return one.num * other.den === other.num * one.den; };
+
+    /**
+     * The project in another frame rate, only for an export. Everything keeps its time: frames are repeated or left out.
+     * null, or the rate that it has: the project as it is.
+     */
+    function atRate(project, fps = null) {
+        const { exportFps, ...output } = project.output;
+        const plain = exportFps === undefined ? project : { ...project, output };
+        return !fps || isSameRate(fps, project.output.fps) ? plain : settle({ ...plain, output: { ...output, exportFps: fps } });
     }
 
     const even = (n) => Math.max(2, Math.round(n / 2) * 2);
@@ -508,7 +571,7 @@ const VideoForgeProject = (() => {
     /** The size before ratio and resolution: of the join, or of the only file as people see it. */
     function baseSize(project) {
         const used = usedMedia(project);
-        if (used.length !== 1) return { width: project.output.width, height: project.output.height };
+        if (used.length !== 1 || isImage(used[0])) return { width: project.output.width, height: project.output.height };
         const [first] = shapes(project);
         return { width: first.displayWidth, height: first.displayHeight };
     }
@@ -538,6 +601,7 @@ const VideoForgeProject = (() => {
         const { ratio, picture } = project.output;
         const used = usedMedia(project);
         if (used.length !== 1) return false;
+        if (isImage(used[0])) return true;
         if (isCropped(project) || hasEffects(project) || hasJoins(project)) return true;
         if (ratio === 'original' && picture === 'fit') return false;
         const [size, usual] = [frameSize(project, target), frameSize({ ...project, output: { ...project.output, ratio: 'original' } }, target)];
@@ -555,10 +619,10 @@ const VideoForgeProject = (() => {
 
     /** What the user has to know about a join, or null if nothing differs. larger: a size that keeps more detail. */
     function differences(project) {
-        const used = usedMedia(project);
+        const used = usedMedia(project).filter(media => !isImage(media)); // an image always gets the size of the others
         if (used.length < 2) return null;
         const { width, height, pickedSize } = project.output;
-        const all = shapes(project);
+        const all = shapes(project).filter(media => !isImage(media));
         const sizes = [...new Set(all.map(sizeText))];
         const rates = [...new Set(used.map(({ fps }) => fps))];
         const sound = soundFor(project);
@@ -602,6 +666,7 @@ const VideoForgeProject = (() => {
     const FACTS = { displayWidth: 0, displayHeight: 0, sampleRate: 0, channels: 0, layout: '', hdr: false };
     const asMedia = (found, id) => {
         const known = Object.fromEntries(Object.entries(FACTS).map(([key, value]) => [key, found[key] ?? value]));
+        if (isImage(found)) return { ...found, ...known, id, fps: IMAGE.fps, frames: IMAGE.frames, duration: toMicroseconds(IMAGE.frames, IMAGE.fps), hasSound: false, displayWidth: known.displayWidth || found.width, displayHeight: known.displayHeight || found.height };
         return {
             ...found, ...known, id, kind: found.kind || 'video', displayWidth: known.displayWidth || found.width, displayHeight: known.displayHeight || found.height,
             ...(found.kind === 'sound' ? { fps: SOUND_FPS, frames: found.frames || Math.max(1, Math.round(found.duration / 1000)) } : {}),
@@ -617,14 +682,14 @@ const VideoForgeProject = (() => {
             media: [asMedia(media, 'm1')],
             layers: [{
                 id: 'l2', type: 'video', main: true, name: 'Video', muted: false, hidden: false, locked: false,
-                items: [{ id: 'i3', mediaId: 'm1', inFrame: 0, outFrame: media.frames }],
+                items: [{ id: 'i3', mediaId: 'm1', ...wholeRange(media) }],
             }],
         });
     }
 
     /** A project of an older version, with what it did not know yet. */
     function upgrade(project) {
-        if (![1, 2, 3, 4, 5, 6, 7, 8].includes(project.version)) return project;
+        if (![1, 2, 3, 4, 5, 6, 7, 8, 9].includes(project.version)) return project;
         const picked = project.version === 1 ? { pickedSize: '', pickedFps: '' } : {};
         const shape = project.version >= 3 ? {} : { ratio: 'original', picture: 'fit' };
         const media = project.media.map(one => (project.version === 1 || one.kind === 'sound' ? asMedia(one, one.id) : one));
@@ -740,14 +805,87 @@ const VideoForgeProject = (() => {
         return { project: replaceLayer(project, layer, { ...layer, items }), problem: null };
     }
 
+    /** What a new layer is besides its clips. */
+    const newLayer = (project, type, name, more = {}) => ({ id: `l${project.nextId}`, type, main: false, name: name.slice(0, 60), muted: false, hidden: false, locked: false, ...more });
+
+    /**
+     * Take a clip to another layer of its kind. to: { layerId, place: where it starts, in frames of the output } or { index, place } for a
+     * new layer at that place, 0 is in front, or { layerId: of the main one, border: 0 is in front of its first clip }. No other clip is
+     * covered or cut: it takes the nearest free place. Returns also note: what the user has to know.
+     */
+    function toLayer(project, itemId, { layerId = null, index = 0, place: wanted = 0, border = 0 }) {
+        const { problem, layer: old, item, media } = editable(project, itemId);
+        if (problem) return refuse(project, problem);
+        const target = layerId === null ? null : project.layers.find(({ id }) => id === layerId);
+        if (target === undefined) return refuse(project, 'This layer is not there any more.');
+        if (target?.locked) return refuse(project, `The layer ${target.name} is locked.`);
+        if (target && target.type !== old.type) return refuse(project, 'This clip does not belong in this layer.');
+        if (![index, wanted, border].every(Number.isInteger)) return refuse(project, 'This is not a place in the timeline.');
+        if (target === old) return old.main ? move(project, itemId, border > old.items.indexOf(item) ? border - 1 : border) : moveTo(project, itemId, wanted);
+        const isAlone = old.items.length === 1;
+        if (old.main && isAlone) return refuse(project, 'The main video needs at least one clip.');
+        const at = project.layers.indexOf(old);
+        if (!target && !old.main && isAlone && (index === at || index === at + 1)) return moveTo(project, itemId, wanted); // it is there already
+        const { x, y, w, angle, round, opacity, volume, ...plain } = item;
+        const isShown = old.type === 'video' && !old.main;
+        const time = toMicroseconds(Math.max(0, wanted), project.output.fps);
+        const layers = project.layers.map(layer => (layer === old ? { ...old, items: old.items.filter(other => other !== item) } : layer));
+        if (target?.main) {
+            const items = [...target.items];
+            items.splice(Math.max(0, Math.min(items.length, border)), 0, isShown ? plain : item);
+            const result = settle({ ...project, layers: layers.map(layer => (layer === target ? { ...target, items } : layer)).filter(layer => layer.main || layer.items.length) });
+            const isReset = Object.entries({ x, y, w, angle, round, opacity, volume }).some(([key, value]) => value !== { x: 0, y: 0, w: 100, angle: 0, round: 0, opacity: 100, volume: 100 }[key]);
+            return { project: result, problem: null, note: isReset ? 'The clip fills the main video now, so its place, size, opacity and volume were reset.' : '' };
+        }
+        // Without the clip, the output can have another size and rate
+        const rest = settle({ ...project, layers });
+        let changed = { ...item, start: time };
+        if (old.main) {
+            const frame = frameSize(rest);
+            const { picture } = project.output;
+            const box = place(frame, seen(media, item), picture === 'stretch' ? 'fit' : picture);
+            const usual = Object.fromEntries(Object.entries(LOOKS.video).map(([key, [, , value]]) => [key, value]));
+            const fit = (key, value) => Math.max(LOOKS.video[key][0], Math.min(LOOKS.video[key][1], Math.round(value * 10000) / 10000));
+            changed = { ...changed, ...usual, x: fit('x', box.x / frame.width * 100), y: fit('y', box.y / frame.height * 100), w: fit('w', box.width / frame.width * 100), volume: old.muted && target ? 0 : 100 };
+        }
+        const { fps } = rest.output;
+        const { length } = placeClips(rest, [changed], fps).clips[0];
+        const last = Math.max(0, totalFrames(rest) - 1); // a clip nobody can see is hard to find again
+        const start = Math.min(last, toFrame(time, fps));
+        const taken = target ? placedLayers(rest).filter(one => one.layer.id === target.id) : [];
+        changed.start = toMicroseconds(freePlace(taken, length, start), fps);
+        const placed = target
+            ? rest.layers.map(layer => (layer.id === target.id ? { ...layer, items: [...layer.items, changed].sort((a, b) => a.start - b.start) } : layer))
+            : rest.layers.toSpliced(Math.max(0, Math.min(rest.layers.length, index)), 0, newLayer(project, old.type, nameOf(item, media), { hidden: old.hidden, muted: old.muted, items: [changed] }));
+        const result = settle({ ...rest, layers: placed.filter(layer => layer.main || layer.items.length), nextId: project.nextId + (target ? 0 : 1) });
+        return { project: result, problem: null, note: '' };
+    }
+
+    /** The place one layer up (-1) or down (1) for a clip: what toLayer() needs, or { problem }. In front of all others it gets a new layer. */
+    function nextLayer(project, itemId, step) {
+        const { layer: old, item } = find(project, itemId);
+        const at = project.layers.indexOf(old);
+        const others = (step < 0 ? project.layers.slice(0, at).reverse() : project.layers.slice(at + 1)).filter(({ type }) => type === old.type);
+        const place = old.main ? placeOfItem(project, itemId).from : toFrame(item.start, project.output.fps);
+        if (others.length && others[0].main) {
+            const { clips } = layout(project);
+            const borders = [...clips.map(({ from }) => from), totalFrames(project)];
+            return { layerId: others[0].id, border: borders.reduce((best, one, i) => (Math.abs(one - place) < Math.abs(borders[best] - place) ? i : best), 0) };
+        }
+        if (others.length) return { layerId: others[0].id, place };
+        if (step > 0 && old.type !== 'sound') return { problem: 'There is no layer of this kind below it.' };
+        if (old.items.length === 1 && !old.main) return { problem: 'This clip already has a layer of its own there.' };
+        return { index: step < 0 ? 0 : project.layers.length, place };
+    }
+
     /** Add a file: as a new layer, or in the layer layerId. place: a frame of the output. The new clip is i{nextId}. */
     function addLayer(project, mediaId, place = 0, layerId = null) {
         const media = project.media.find(({ id }) => id === mediaId);
         if (!media) return refuse(project, 'This file is not in Media.');
-        const type = media.kind;
+        const type = layerTypeOf(media);
         const looks = Object.fromEntries(Object.entries(LOOKS[type]).map(([key, [, , usual]]) => [key, usual]));
         const start = Math.max(0, Math.round(place));
-        const item = { id: `i${project.nextId}`, mediaId, inFrame: 0, outFrame: media.frames, start: toMicroseconds(start, project.output.fps), in: 0, out: 0, ...looks };
+        const item = { id: `i${project.nextId}`, mediaId, ...wholeRange(media), start: toMicroseconds(start, project.output.fps), in: 0, out: 0, ...looks };
         const next = { ...project, nextId: project.nextId + 2 };
         const layer = project.layers.find(({ id }) => id === layerId);
         if (!layer) {
@@ -991,7 +1129,7 @@ const VideoForgeProject = (() => {
     function setCrop(project, itemId, { crop = null, turn = 0 }, frame = frameSize(project)) {
         const { problem, layer, item, media } = editable(project, itemId);
         if (problem) return refuse(project, problem);
-        if (media?.kind !== 'video' || ![0, ...TURNS].includes(turn) || (crop && !['x', 'y', 'width', 'height'].every(key => Number.isFinite(crop[key])))) return refuse(project, 'This clip cannot be cropped like this.');
+        if (!['video', 'image'].includes(media?.kind) || ![0, ...TURNS].includes(turn) || (crop && !['x', 'y', 'width', 'height'].every(key => Number.isFinite(crop[key])))) return refuse(project, 'This clip cannot be cropped like this.');
         const view = viewOf({ crop: fitCrop(media, crop), turn });
         if (sameView(view, item)) return refuse(project, null);
         const { crop: oldCrop, turn: oldTurn, ...rest } = item;
@@ -1039,9 +1177,10 @@ const VideoForgeProject = (() => {
     }
 
     // ─── Effects ────────────────────────────────────────────────────
-    /** Why a clip cannot have effects, or null. */
-    function whyNoEffects({ layer, media }) {
+    /** Why a clip cannot have effects, or this one, or null. */
+    function whyNoEffects({ layer, media }, kind = null) {
         if (layer.type !== 'video') return 'Effects work on video clips. Click one in the timeline first.';
+        if (kind === 'steady' && isImage(media)) return 'A photo does not move, so there is nothing to hold still.';
         return media.hdr ? `${media.name} is an HDR video. This version cannot use effects on HDR.` : null;
     }
 
@@ -1052,6 +1191,8 @@ const VideoForgeProject = (() => {
         if (problem) return refuse(project, problem);
         const { layer, item } = found;
         const effects = change(item.effects || []);
+        const unfit = effects.map(({ kind }) => whyNoEffects(found, kind)).find(Boolean);
+        if (unfit) return refuse(project, unfit);
         if (JSON.stringify(effects) === JSON.stringify(item.effects || [])) return refuse(project, null);
         const wrong = effectsOf.problemOf(effects);
         if (wrong) return refuse(project, wrong);
@@ -1091,7 +1232,7 @@ const VideoForgeProject = (() => {
             const found = find(next, id);
             if (layer.locked || whyNoEffects(found)) { left++; continue; }
             const own = (kind) => (found.item.effects || []).find(effect => effect.kind === kind);
-            const copy = (item.effects || []).map(effect => (effect.in === undefined ? effect : { ...effect, ...(own(effect.kind) ? { in: own(effect.kind).in, out: own(effect.kind).out } : rangeOf(found.item)) }));
+            const copy = (item.effects || []).filter(({ kind }) => !whyNoEffects(found, kind)).map(effect => (effect.in === undefined ? effect : { ...effect, ...(own(effect.kind) ? { in: own(effect.kind).in, out: own(effect.kind).out } : rangeOf(found.item)) }));
             const changed = setEffects(next, id, () => copy).project;
             if (changed !== next) count++;
             next = changed;
@@ -1201,7 +1342,7 @@ const VideoForgeProject = (() => {
         if (media.kind === 'sound') return refuse(project, 'A sound file cannot be a part of the video. Add it as a layer.');
         if (layer.locked) return refuse(project, `The layer ${layer.name} is locked.`);
         const items = [...layer.items];
-        items.splice(Math.max(0, Math.min(items.length, index)), 0, { id: `i${project.nextId}`, mediaId, inFrame: 0, outFrame: media.frames });
+        items.splice(Math.max(0, Math.min(items.length, index)), 0, { id: `i${project.nextId}`, mediaId, ...wholeRange(media) });
         return { project: { ...replaceLayer(project, layer, { ...layer, items }), nextId: project.nextId + 1 }, problem: null };
     }
 
@@ -1332,7 +1473,10 @@ const VideoForgeProject = (() => {
     /** Nothing that would be missed: one whole video, as after an import. Files that wait in Media do not count. */
     function isUntouched(project) {
         const { ratio, picture } = project.output;
-        return isPlain(project) && mainLayer(project).items.length === 1 && isUnedited(project) && !isCropped(project) && !mainLayer(project).items[0].effects && ratio === 'original' && picture === 'fit';
+        const [first] = mainLayer(project).items;
+        const media = first && mediaOf(project, first);
+        const isWhole = isImage(media) ? first.inFrame === IMAGE.start && lengthOf(first) === IMAGE.length : first && isUnedited(project);
+        return isPlain(project) && mainLayer(project).items.length === 1 && isWhole && !isCropped(project) && !mainLayer(project).items[0].effects && ratio === 'original' && picture === 'fit';
     }
 
     /** One whole video. It is exported without any cutting. Its ratio can be another one, and it can be cropped, see isFramed(). */
@@ -1369,11 +1513,13 @@ const VideoForgeProject = (() => {
             const flash = shown.find(({ length }) => !length);
             if (flash) return `${flash.media.isDrawn ? `The ${flash.media.kind} ${nameOf(flash.item, flash.media)}` : `A clip of ${flash.media.name}`} is too short for the frame rate of the export. Make it longer or delete it.`;
         }
-        if (!isJoin(project) && !(target && (isFramed(project, target) || main.hidden))) return null;
+        const { exportFps } = project.output;
+        if (!isJoin(project) && !(target && (isFramed(project, target) || main.hidden || exportFps))) return null;
         const { width, height } = frameSize(project, target || {});
         if (target && Math.max(width, height) > MAX_SIDE) return `The result would be ${width} × ${height}, which is too large. Choose a Resolution under More options.`;
         const hdr = usedMedia(project).find(media => media.hdr);
         if (hdr && hasJoins(project)) return `${hdr.name} is an HDR video. This version can only make plain cuts between its clips.`;
+        if (hdr && !isJoin(project) && exportFps && !isFramed(project, target)) return `${hdr.name} is an HDR video. This version cannot change its frame rate. Choose Same as video.`;
         if (hdr && !isJoin(project)) return `${hdr.name} is an HDR video. This version cannot crop it or change its ratio or picture. ${isCropped(project) ? 'Reset the crop' : 'Choose Original and Fit'}.`;
         if (hdr) return `${hdr.name} is an HDR video. This version cannot join HDR with other videos. Export it on its own.`;
         const short = placedParts(project).find(({ length }) => !length);
@@ -1389,7 +1535,7 @@ const VideoForgeProject = (() => {
     const isUnique = (list) => new Set(list.map(({ id }) => id)).size === list.length;
 
     function isView(media, { crop, turn }) {
-        if (media.kind !== 'video' || (turn !== undefined && !TURNS.includes(turn))) return false;
+        if (!['video', 'image'].includes(media.kind) || (turn !== undefined && !TURNS.includes(turn))) return false;
         if (crop === undefined) return true;
         if (!isObject(crop) || Object.keys(crop).sort().join() !== 'height,width,x,y' || !Object.values(crop).every(Number.isInteger)) return false;
         const { x, y, width, height } = crop;
@@ -1412,7 +1558,8 @@ const VideoForgeProject = (() => {
             if (kind === 'sound' && isText(id) && isText(name) && fps === SOUND_FPS && isCount(frames)) continue;
             if (![sampleRate, channels].every(value => Number.isInteger(value) && value >= 0) || typeof layout !== 'string' || !/^[\w.()]{0,60}$/.test(layout) || typeof hdr !== 'boolean') return 'A video in the project is not valid.';
             if (![displayWidth, displayHeight].every(value => isCount(value, 100000))) return 'A video in the project is not valid.';
-            if (kind !== 'video' || ![id, name, numbering].every(isText) || !isCount(frames) || !isFps(fps) || !isCount(width, 100000) || !isCount(height, 100000)) return 'A video in the project is not valid.';
+            if (kind === 'image' && (frames !== IMAGE.frames || fps !== IMAGE.fps)) return 'An image in the project is not valid.';
+            if (!['video', 'image'].includes(kind) || ![id, name, numbering].every(isText) || !isCount(frames) || !isFps(fps) || !isCount(width, 100000) || !isCount(height, 100000)) return 'A video in the project is not valid.';
         }
         if (!Array.isArray(layers) || layers.length > MAX_ITEMS || !layers.every(isObject) || !isUnique(layers)) return 'The layers of the project are not valid.';
         if (layers.filter(layer => layer.main).length !== 1) return 'The project needs one main video layer.';
@@ -1424,7 +1571,7 @@ const VideoForgeProject = (() => {
         const { studies = [] } = project;
         if (!Array.isArray(studies) || studies.length > MAX_ITEMS) return 'What was found out about a video is not valid.';
         for (const { mediaId, ...study } of studies.map(one => (isObject(one) ? one : {}))) {
-            const problem = media.some(({ id, kind }) => id === mediaId && kind === 'video') ? effectsOf.problemOfStudy(study) : 'What was found out about a video is not valid.';
+            const problem = media.some(({ id, kind }) => id === mediaId && (kind === 'video' || (kind === 'image' && study.kind !== 'steady'))) ? effectsOf.problemOfStudy(study) : 'What was found out about a video is not valid.';
             if (problem) return problem;
         }
         const { joins = [] } = project;
@@ -1443,13 +1590,13 @@ const VideoForgeProject = (() => {
             const own = STYLES_OF[layer.type];
             if (own ? item.mediaId !== undefined || !own.isValid(item) : ['text', 'shape', 'strokes'].some(key => item[key] !== undefined)) return `${own ? `A ${layer.type}` : 'A clip'} in the project is not valid.`;
             const source = mediaOf(project, item);
-            if (!source || source.kind !== layer.type) return 'A clip in the project has no video.';
+            if (!source || layerTypeOf(source) !== layer.type) return 'A clip in the project has no video.';
             if (!layer.main && (!Number.isInteger(item.start) || item.start < 0 || item.start > 1e13)) return 'A clip in the project has no place in the timeline.';
             if (!layer.main && Object.entries(LOOKS[layer.type]).some(([key, [least, most]]) => !Number.isFinite(item[key]) || item[key] < least || item[key] > most)) return 'A setting of a clip in the project is not valid.';
             const { inFrame, outFrame, crop, turn } = item;
             if ((crop !== undefined || turn !== undefined) && !isView(source, item)) return 'The crop of a clip in the project is not valid.';
             if (item.effects !== undefined) {
-                const problem = source.kind === 'video' ? effectsOf.problemOf(item.effects) : 'Only a video can have effects.';
+                const problem = layer.type !== 'video' ? 'Only a video can have effects.' : effectsOf.problemOf(item.effects) || (item.effects.some(({ kind }) => kind === 'steady') && isImage(source) ? 'A photo cannot have the effect Steady.' : null);
                 if (problem) return problem;
             }
             if (!Number.isInteger(inFrame) || !isCount(outFrame) || inFrame < 0 || outFrame <= inFrame || (outFrame > source.frames && !allowOutside)) return 'A clip in the project is outside its video.';
@@ -1461,10 +1608,10 @@ const VideoForgeProject = (() => {
     const normalize = (project) => settle(project);
 
     return {
-        VERSION, RATIOS, PICTURES, LAYER_TYPES, LOOKS, PAINTS, ALIGNS, STYLES, TEXT_KEYS, MAX_TEXT, SOUND_FPS, SHAPES, SPAN, STYLES_OF, paint, isBlur, shownTexts, shownDrawn, shownBlurs, placeBlur, underBlur, addText, addShape, addStroke, setStyle, nameOf, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, placedLayers, endOf, pastEnd, shownLayers, heardSounds, isLayered, isPlain,
+        VERSION, atRate, isExportRate, isSameRate, IMAGE, isImage, layerTypeOf, picturesIn, RATIOS, PICTURES, LAYER_TYPES, LOOKS, PAINTS, ALIGNS, STYLES, TEXT_KEYS, MAX_TEXT, SOUND_FPS, SHAPES, SPAN, STYLES_OF, paint, isBlur, shownTexts, shownDrawn, shownBlurs, placeBlur, underBlur, addText, addShape, addStroke, setStyle, nameOf, MAX_ITEMS, toMicroseconds, toFrame, mainLayer, placedLayers, endOf, pastEnd, shownLayers, heardSounds, isLayered, isPlain,
         JOINS, JOIN_LENGTH, hasJoins, blendAt, borderOf, setJoin, copyJoin, joinChanges,
         studiesOf, lookOf, hasEffects, whyNoEffects, addEffect, removeEffect, setEffect, copyEffects, missingStudies, addStudy, tidy,
-        seen, isCut, viewOf, sameView, turnRect, fitCrop, roomyCrop, shareOf, setCrop: withBlurs(setCrop), shapes, isCropped, placeLayer, smallLayers, allUsed, moveTo, addLayer, setLook: withBlurs(setLook, false), setLayer, moveLayer, whyKeepMedia, totalFrames, duration, find, frameAt, layout, placeOfItem,
+        seen, isCut, viewOf, sameView, turnRect, fitCrop, roomyCrop, shareOf, setCrop: withBlurs(setCrop), shapes, isCropped, placeLayer, smallLayers, allUsed, moveTo, toLayer: withBlurs(toLayer), nextLayer, addLayer, setLook: withBlurs(setLook, false), setLayer, moveLayer, whyKeepMedia, totalFrames, duration, find, frameAt, layout, placeOfItem,
         create, upgrade, trim, split, remove: withBlurs(remove), move: withBlurs(move), insert: withBlurs(insert), showOnly, removeMedia, pickOutput: withBlurs(pickOutput),
         createHistory, everywhere, addMedia, drag, commit, cancelDrag, undo, redo, renumber, outsideOf,
         usedMedia, isJoin, place, baseSize, frameSize, isFramed, soundFor, differences, keptParts, placedParts, isUnedited, isUntouched, exportProblem, validate, normalize,

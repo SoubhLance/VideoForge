@@ -48,7 +48,8 @@ class EffectPainter {
                 c = clamp(c + (c - soft / 16.0) * sharp, 0.0, 1.0);
             }
             float along = sideways ? place.x / size.x : place.y / size.y;
-            result = vec4(c * (1.0 - dark * (0.5 - 0.5 * cos(6.283185307 * ${VideoForgeEffects.LINES}.0 * along))), 1);
+            float solid = moves ? 1.0 : texture(picture, part.xy + place / size * part.zw).a; // less than 1 only in some pictures
+            result = vec4(c * (1.0 - dark * (0.5 - 0.5 * cos(6.283185307 * ${VideoForgeEffects.LINES}.0 * along))) * solid, solid);
         }`;
 
     static onSlow = () => {};
@@ -58,7 +59,7 @@ class EffectPainter {
 
     static open() {
         const canvas = document.createElement('canvas');
-        const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, premultipliedAlpha: false, preserveDrawingBuffer: false });
+        const gl = canvas.getContext('webgl2', { alpha: true, antialias: false, depth: false, premultipliedAlpha: true, preserveDrawingBuffer: false });
         if (!gl) throw new Error('there is no WebGL');
         const program = gl.createProgram();
         for (const [type, text] of [[gl.VERTEX_SHADER, this.VERTEX], [gl.FRAGMENT_SHADER, this.FRAGMENT]]) {
@@ -180,7 +181,8 @@ class EffectPainter {
         this.own ??= document.createElement('canvas');
         const canvas = this.own;
         if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
-        const pen = canvas.getContext('2d', { willReadFrequently: true, alpha: false });
+        const pen = canvas.getContext('2d', { willReadFrequently: true });
+        pen.clearRect(0, 0, width, height);
         const [wide, high] = [width / part.width, height / part.height]; // of the whole picture
         pen.save();
         pen.translate(-part.x * wide, -part.y * high);

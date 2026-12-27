@@ -21,7 +21,7 @@ const { LOSSLESS_DAMAGE, describe, inputArgs, grid, readBoth, isProblem, numberi
 const VIDEO_RATE = 4e6; // most bits per second of a copy
 const SOUND_RATE = 128e3;
 const limits = { totalBytes: 20e9, reserveBytes: 2e9, checkMs: 2000 }; // changed by the tests
-const OUR_FILE = /^[0-9a-f]{32}(\.\d+-[0-9a-f]{8}\.part)?\.(mp4|json|pcm)$/;
+const OUR_FILE = /^[0-9a-f]{32}(\.small)?(\.\d+-[0-9a-f]{8}\.part)?\.(mp4|json|pcm|png)$/; // png: see image-copy.js
 
 // ─── The folder ─────────────────────────────────────────────────────
 /** Our files, oldest first. A link is never followed, and other files are not ours to delete. */

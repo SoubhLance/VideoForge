@@ -60,7 +60,7 @@ const properties = {
         if (isShown) {
             const { layer, item, media } = chosen;
             const { layers } = editor.project;
-            const kind = layer.main ? 'main' : VideoForgeProject.isBlur(item) ? 'blur' : layer.type;
+            const kind = layer.main ? 'main' : VideoForgeProject.isBlur(item) ? 'blur' : VideoForgeProject.isImage(media) ? 'image' : layer.type;
             $('propName').textContent = $('propName').title = VideoForgeProject.nameOf(item, media);
             $('propUp').hidden = $('propDown').hidden = !editor.layered;
             $('propUp').disabled = layer.locked || layers[0] === layer;
@@ -84,7 +84,7 @@ const properties = {
             }
             if (kind === 'text') textPanel.render();
             for (const button of $('shapeKinds').children) button.setAttribute('aria-pressed', button.dataset.shape === item.shape);
-            if (kind === 'video') {
+            if (kind === 'video' || kind === 'image') {
                 for (const button of $('propPlaces').children) {
                     const looks = this.placeFor(button.dataset.place);
                     button.setAttribute('aria-pressed', Object.entries(looks).every(([key, value]) => Math.abs(item[key] - value) < 0.05));

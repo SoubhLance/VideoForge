@@ -504,3 +504,55 @@ test('what is left of a cropped layer stays where it was', () => {
         for (const [i, value] of turned.entries()) assert.ok(Math.abs(value - [before[0], before[1], before[3], before[2]][i]) < 2);
     }
 });
+
+test('a clip goes to another layer and back, and never covers or cuts another one', () => {
+    let project = P.create(media({ frames: 300 }));
+    project = P.split(P.split(project, 'i3', 100).project, 'i4', 200).project;
+    const [a, b, c] = items(project).map(({ id }) => id);
+    project = P.addEffect(P.setJoin(P.setJoin(project, b, { kind: 'dissolve' }).project, c, { kind: 'black' }).project, b, 'sepia').project;
+    project = P.setCrop(project, b, { crop: { x: 0, y: 0, width: 160, height: 160 }, turn: 0 }).project;
+
+    // Out of the main video: the gap closes, both joins are gone, and the picture is as large as it was
+    const up = P.toLayer(project, b, { index: 0, place: 90 });
+    assertValid(up.project);
+    const [layer] = up.project.layers;
+    assert.deepEqual([layer.main, items(up.project).map(({ id }) => id), P.totalFrames(up.project), up.project.joins], [false, [a, c], 200, undefined]);
+    const [moved] = layer.items;
+    assert.deepEqual([moved.id, moved.inFrame, moved.outFrame, moved.volume, moved.crop, moved.effects.length, placed(up.project, b)], [b, 100, 200, 100, P.find(project, b).item.crop, 1, [90, 100]]);
+    const frame = P.frameSize(up.project);
+    const [inMain, onTop] = [P.place(P.frameSize(project), P.seen(P.find(project, b).media, moved)), P.placeLayer(frame, P.find(project, b).media, moved)];
+    for (const key of ['x', 'y', 'width', 'height']) assert.ok(Math.abs(inMain[key] - onTop[key]) <= 1, `${key}: ${inMain[key]} ${onTop[key]}`);
+    assert.equal(P.joinChanges(project, up.project).length, 2);
+
+    // Back, between the two: its looks are reset, and the user is told
+    const small = P.setLook(up.project, b, { x: 10, w: 20, volume: 0 }).project;
+    const back = P.toLayer(small, b, { layerId: P.mainLayer(small).id, border: 1 });
+    assertValid(back.project);
+    assert.match(back.note, /were reset/);
+    assert.deepEqual([back.project.layers.length, items(back.project).map(({ id }) => id), Object.keys(P.find(back.project, b).item).sort()], [1, [a, b, c], ['crop', 'effects', 'id', 'in', 'inFrame', 'mediaId', 'out', 'outFrame', 'start']]);
+
+    // A place that is taken: the nearest free one
+    const two = P.addLayer(up.project, 'm1', 10).project;
+    const other = two.layers[0].items[0];
+    const cut = P.trim(two, other.id, 'out', 50).project; // from 10 to 60
+    const joined = P.toLayer(cut, other.id, { layerId: layer.id, place: 100 }).project;
+    assertValid(joined);
+    assert.deepEqual([joined.layers.length, placed(joined, other.id), placed(joined, b)], [2, [40, 50], [90, 100]]);
+
+    // Refused
+    const locked = P.setLayer(up.project, layer.id, { locked: true }).project;
+    assert.match(P.toLayer(locked, b, { layerId: P.mainLayer(locked).id }).problem, /locked/);
+    assert.match(P.toLayer(locked, a, { layerId: layer.id }).problem, /locked/);
+    const one = P.remove(up.project, a).project;
+    assert.match(P.toLayer(one, c, { index: 0 }).problem, /at least one clip/);
+    const titled = P.addText(up.project, 'Hello', 5).project;
+    const title = titled.layers[0].items[0].id;
+    assert.match(P.toLayer(titled, title, { layerId: layer.id }).problem, /does not belong/);
+
+    // With the keyboard
+    assert.deepEqual(P.nextLayer(up.project, a, -1), { layerId: layer.id, place: 0 });
+    assert.deepEqual(P.nextLayer(up.project, b, 1), { layerId: P.mainLayer(up.project).id, border: 1 });
+    assert.match(P.nextLayer(up.project, b, -1).problem, /already/);
+    assert.match(P.nextLayer(up.project, a, 1).problem, /no layer/);
+    assert.deepEqual(P.nextLayer(project, a, -1), { index: 0, place: 0 });
+});
