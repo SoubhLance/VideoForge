@@ -512,6 +512,7 @@ const timeline = {
             for (const [key, button] of Object.entries(buttons)) {
                 const [on, off, icons] = this.LAYER_BUTTONS[key];
                 const isSilent = key === 'muted' && this.isSilent(layer);
+                button.hidden = key === 'muted' && this.hasOnlyImages(layer);
                 button.setAttribute('aria-pressed', layer[key] || isSilent);
                 button.title = isSilent ? 'Muted, because the volume is 0. Raise it in Properties.' : layer[key] ? off : on;
                 button.setAttribute('aria-label', isSilent ? `${label}: ${button.title}` : `${layer[key] ? off : on} ${label}`);
@@ -542,6 +543,9 @@ const timeline = {
         const others = layers.filter(({ main }) => !main).length * 48;
         $('tracks').style.setProperty('--others', `${others}px`);
     },
+
+    /** Nothing in this layer can have a sound, so there is nothing to mute. */
+    hasOnlyImages: ({ items }) => items.length > 0 && items.every(({ mediaId }) => VideoForgeProject.isImage(editor.project.media.find(({ id }) => id === mediaId))),
 
     /** Not muted, but nothing is heard: the volume of all its clips is 0. */
     isSilent: ({ main, muted, items }) => !main && !muted && items.every(({ volume }) => volume === 0),

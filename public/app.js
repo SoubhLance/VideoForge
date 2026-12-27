@@ -22,7 +22,8 @@ async function checkStatus() {
     try {
         ai = await getJson('/api/ai-status');
         if (ai.checking || ai.ffmpegFound === null || !ai.encoders) setTimeout(checkStatus, 300);
-        if (ai.ffmpegFound === false) showPreviewMessage('FFmpeg was not found, so files cannot be opened or exported.');
+        if (ai.blocked?.ffmpeg) showBlocked(ai.blocked.ffmpeg);
+        else if (ai.ffmpegFound === false) showPreviewMessage('FFmpeg was not found, so files cannot be opened or exported.');
     } catch (err) {
         ai = { checking: false, available: false, models: {}, warning: 'Could not check the GPU.' };
     }
@@ -41,7 +42,8 @@ function noFastReason() {
 }
 
 function showStatus() {
-    const [text, state] = ai.ffmpegFound === false ? ['FFmpeg not found', 'bad']
+    const [text, state] = ai.blocked?.ffmpeg ? ['FFmpeg cannot start', 'bad'] : ai.blocked?.ai ? ['AI cannot start', 'bad']
+        : ai.ffmpegFound === false ? ['FFmpeg not found', 'bad']
         : ai.checking ? ['Checking GPU', '']
         : ai.available ? [`${shortGpuName(ai.gpu.name)} ready`, 'ok']
         : ai.installed ? ['CPU ready, no GPU found', ''] : ['AI not installed', 'bad'];
@@ -55,7 +57,7 @@ const statusFacts = () => factList({
     'AI upscale': ai.checking ? 'Checking' : ai.available ? 'Ready' : 'Not available',
     GPU: ai.gpu?.name || (ai.checking ? '' : 'None found'),
     'GPU encoder': ai.encoders ? ai.encoders.join(', ') || `None, using the CPU. ${noFastReason()}.` : 'Checking',
-    FFmpeg: ai.ffmpegFound === null ? 'Checking' : ai.ffmpegFound ? 'Ready' : 'Not found',
+    FFmpeg: ai.ffmpegFound === null ? 'Checking' : ai.blocked?.ffmpeg || (ai.ffmpegFound ? 'Ready' : 'Not found'),
     Note: ai.warning,
 });
 
@@ -1209,7 +1211,7 @@ function openGuide() {
         'How do I crop or turn a video?': 'Click a clip and press Crop. Drag the edges, or press Remove black borders to find them. Rotate turns the picture by 90 degrees. Done keeps the crop, and Escape leaves everything as it was. The first clip decides the size of the export while Ratio is Original.',
         'How do I move the panels?': 'Drag the name of a panel to a side, or onto another panel to make tabs. Drag the edges to resize. The three dots do the same with the keyboard. View has ready layouts, keeps your own one, and Reset layout brings everything back.',
         'Why do DAT and VOB files not open in my editor?': 'Newer editors dropped these old MPEG formats. Export to MP4 and the file opens normally. The preset "Premiere and After Effects" is made for this.',
-        'How does AI upscale work?': 'Real-ESRGAN enlarges every frame on your graphics card and adds detail. Press "Preview upscale" to compare one frame before you start a long export.',
+        'How does AI upscale work?': 'Real-ESRGAN enlarges every frame on your graphics card and draws clean edges. It cannot bring back detail that was lost, so what it adds is a guess. Press "Preview upscale" to compare one frame before you start a long export.',
         'When should I deinterlace?': 'When moving edges show thin horizontal lines, as on many VHS tapes, VCDs and DVDs.',
         'Which frame rate should I choose?': 'Same as video is right for nearly everything. Another rate, under More options, repeats or leaves out frames so that the length and the sound stay the same. A higher rate does not make motion smoother.',
         'How do I save only the sound?': 'Choose MP3, or WAV, AAC or FLAC under More.',

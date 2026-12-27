@@ -8,6 +8,7 @@
 const { spawn } = require('child_process');
 const os = require('os');
 const control = require('./job-control');
+const processes = require('./processes');
 const { sourceArgs, clockArgs, skipWrongTimes, outputSize, hasSteadyClock } = require('./ai-upscaler');
 
 const MAX_WIDTH = 1280;
@@ -43,18 +44,15 @@ function directPlayType({ format, streams }) {
 
 // How a program ends when Windows does not let it, or one of its DLLs, start
 const BLOCKED_EXIT_CODES = [
-    0xC0000022, // access denied
     0xC000007B, // a DLL is not valid
     0xC0000135, // a DLL is missing
-    0xC0000142, // a DLL could not start
-    0xC0000428, // the signature is not accepted
-    0xC0E90002, // Smart App Control or another policy
+    ...processes.BLOCKED_EXIT_CODES,
 ];
 
 /** FFmpeg could not start. The player shows its own message for this. */
 function sendBlocked(res) {
     if (res.headersSent) return res.destroy();
-    res.status(503).json({ error: 'FFmpeg could not start', blocked: process.platform === 'win32' });
+    res.status(503).json({ error: processes.problemOf('ffmpeg') || 'FFmpeg could not start.', blocked: process.platform === 'win32' });
 }
 
 /** Start FFmpeg behind everything else, so exports and the app come first. */

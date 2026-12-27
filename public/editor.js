@@ -12,6 +12,7 @@ const editor = {
     history: null,
     opening: false,   // a project was opened, and its videos are not counted yet
     selected: null,   // id of a clip
+    pickedMain: false, // a clip of the main video was selected, so Properties stay open
     joinId: null,     // of the second clip of the chosen join. A selected clip hides it.
     stopAt: null,     // where Play this join ends
     trimming: null,   // { id, edge } while an end of a clip is moved
@@ -57,7 +58,7 @@ const editor = {
     /** There is something besides the main video, so the timeline shows its layers. */
     get layered() { return Boolean(this.project) && !VideoForgeProject.isPlain(this.project); },
     /** There is something that the Properties panel can change. */
-    get hasProperties() { return this.layered || Boolean(this.project?.joins || this.chosenJoin || this.project?.layers.some(({ items }) => items.some(({ effects }) => effects))); },
+    get hasProperties() { return this.layered || this.pickedMain || Boolean(this.project?.joins || this.chosenJoin || this.project?.layers.some(({ items }) => items.some(({ effects }) => effects))); },
     /** { layer, index, item, media } of the selected clip, or null. */
     get chosen() { return this.project ? VideoForgeProject.find(this.project, this.selected) : null; },
     /** The join that the user works on, see borderOf() in project.js, or null. */
@@ -111,6 +112,7 @@ const editor = {
         this.toldPastEnd = 0;
         file.shown = true;
         this.selected = null;
+        this.pickedMain = false;
         this.session++;
         this.onChange();
         this.prepare(file);
@@ -141,7 +143,7 @@ const editor = {
     close() {
         for (const file of this.files) if (['waiting', 'running'].includes(file.state)) this.cancel(file).catch(() => {});
         this.leavePlayer();
-        Object.assign(this, { files: [], main: null, history: null, opening: false, selected: null, trimming: null, moving: false, changing: null, finished: false, changes: [] });
+        Object.assign(this, { files: [], main: null, history: null, opening: false, selected: null, pickedMain: false, trimming: null, moving: false, changing: null, finished: false, changes: [] });
         this.session++;
         this.onChange();
     },
@@ -731,11 +733,17 @@ const editor = {
     },
 
     select(id) {
-        if ((this.selected === id && !this.joinId) || this.cropping) return;
-        this.endTyping();
-        this.selected = id;
-        this.joinId = null;
-        this.onChange();
+        if (this.cropping) return;
+        const isNew = this.selected !== id || this.joinId;
+        if (isNew) {
+            this.endTyping();
+            this.selected = id;
+            this.joinId = null;
+        }
+        const isMain = Boolean(this.chosen?.layer.main);
+        if (isMain) this.pickedMain = true;
+        if (isNew) this.onChange();
+        if (isMain) panels.bring('properties');
     },
 
     // ─── Between clips ──────────────────────────────────────────────

@@ -79,7 +79,7 @@ class StreamSource {
             if (!this.ranges().length) throw new Error('nothing could be read');
             if (this.media.readyState === 'open') this.media.endOfStream();
         } catch (err) {
-            if (!signal.aborted) player.fail(err.blocked);
+            if (!signal.aborted) player.fail(err.blocked && err.message);
         }
     }
 
@@ -181,7 +181,7 @@ const player = {
     },
 
     /** The player could not show the file. Try the converted stream once. */
-    fail(blocked = false) {
+    fail(blocked = '') {
         if (!this.id) return;
         if (!this.stream && this.duration) {
             this.stream = new StreamSource(this.id, this.info);
@@ -190,10 +190,8 @@ const player = {
         this.stream?.close();
         video.hidden = true;
         $('playBtn').disabled = true;
-        if (blocked) {
-            showPreviewMessage('Windows may have blocked part of VideoForge. ',
-                el('a', { href: BLOCKED_HELP, target: '_blank', rel: 'noopener noreferrer', textContent: 'What to do' }));
-        } else showPreviewMessage('There is no preview for this file. You can still export it.');
+        if (blocked) showBlocked(blocked);
+        else showPreviewMessage('There is no preview for this file. You can still export it.');
     },
 
     toggle() {
@@ -254,6 +252,9 @@ function showPreviewMessage(text, link = '') {
     $('previewMessage').replaceChildren(text, link);
     $('previewMessage').hidden = !text;
 }
+
+/** A program of the app does not start. problem: see startProblem() in processes.js. */
+const showBlocked = (problem) => showPreviewMessage(`${problem} `, el('a', { href: BLOCKED_HELP, target: '_blank', rel: 'noopener noreferrer', textContent: 'What to do' }));
 
 function showTime(time) {
     const { duration } = player;

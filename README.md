@@ -1,8 +1,8 @@
 # 🎬 VideoForge
 
-> **Version 2.0 is ready on `main`, but not released yet.** The [releases page](https://github.com/SoubhLance/VideoForge/releases) still has version 1.0. **Version 1.0 deletes videos in its default `outputs` folder after about an hour**, so move your exports to another folder right away.
+**A free video editor and converter for Windows that opens old videos and works offline.**
 
-**A local-first video conversion and AI upscaling workstation, built for footage nothing else will open.**
+> **Do you still have version 1.0?** It deletes videos in its `outputs` folder after about an hour. Copy your exports to another folder first, then [update](#updating-from-10).
 
 Developed by **[Soubhik Sadhu](https://github.com/SoubhLance)**
 
@@ -16,56 +16,67 @@ Developed by **[Soubhik Sadhu](https://github.com/SoubhLance)**
 
 ## Why VideoForge
 
-Old `.dat`, `.vob`, `.flv`, `.3gp`, and `.mpeg` files — VCD rips, DVD backups, early-2000s camcorder exports — routinely fail to import into modern NLEs like **Adobe Premiere Pro** and **After Effects**. Commercial converters that handle this reliably are usually paid, subscription-gated, or bundled with bloatware.
+Old `.dat`, `.vob`, `.flv`, `.3gp` and `.mpeg` files, such as VCD and DVD copies or early camcorder videos, often do not open in modern editors. Programs that handle them well usually cost money.
 
-VideoForge was built to solve that specific problem after running into it firsthand: a free, local, open-source tool that transcodes legacy formats into edit-ready modern containers, with optional AI upscaling for recovering detail from low-resolution source footage.
-
-No uploads, no cloud processing, no subscription — everything runs on your machine.
+VideoForge opens them, lets you cut and repair them, and saves them in a format that works everywhere. Nothing is uploaded, there is no account and no subscription, and your original files are never changed.
 
 ---
 
 ## Screenshots
 
-**Editor** — preview, timeline and queue, with the export settings on the right:
+**Editor.** Two videos and a photo with a dissolve, a logo and a title:
 
-![The VideoForge editor with an old video, its timeline and the export settings](docs/editor.png)
+![The VideoForge editor with two videos, a photo, a logo and a title on the timeline](docs/editor.png)
 
+**Effects.** Fix faded colours, before and after:
+
+![A faded video before and after Fix faded colours](docs/effects.png)
+
+**AI upscale.** One frame before and after, to compare before a long export:
+
+![One frame of an old video before and after AI upscaling](docs/upscale.png)
+
+All pictures show generated test videos.
 
 ---
 
 ## Features
 
-- **Format Conversion** — MP4, AVI, MKV, MOV, WebM, FLV, 3GP, MPEG, GIF, and audio extraction (MP3, WAV, AAC, FLAC), including legacy DAT (VCD) and VOB (DVD) sources
-- **Cut Before Exporting** — Trim, split, delete and rearrange parts on the timeline, with undo. The export has exactly the frames that the preview shows, and the original file is never changed
-- **Join Videos** — Files wait in Media and go to the timeline with **+** or by dragging. They can have another size, shape, frame rate and sound: the first clip decides, the others fit inside without stretching, and you can choose a larger size or another rate
-- **Photos and Images** — JPG, PNG, WebP and BMP go into the main video or on a layer, for as long as you want. Phone photos are turned the right way. A transparent PNG lets the video shine through on a layer and is black in the main video. The first video sets the size of the export; only images give 1920 × 1080 at 30 fps
-- **Frame Rate** — The same as the video, or any rate from 1 to 120 under **More options**. Frames are repeated or left out, never blended, and length, sound, titles and joins keep their time
-- **Any Shape** — Choose a ratio such as 16:9, 1:1, 9:16 or 2.35:1, and if the picture gets black bars, loses its edges or is stretched. The preview shows the export, and undo works
-- **Layers** — Put videos, images and sounds on top of the main video with **Add layer**, or drag a clip up or down to another row. Move, resize, turn, round and fade them, set their volume, and lock, hide or mute a layer. A video on top starts muted, and what goes on after the end of the main video is not exported
-- **Text** — Add titles with **Text** or `T`, in 17 fonts, also for Bengali and Hindi. Six looks give a quick start, and fill, outline, shadow and background can each be changed. A letter that no font has is shown as an empty box, never in another font of Windows. A title looks the same in the export as in the preview, also after AI upscaling
-- **Shapes and Pen** — Draw a box, a circle or an arrow, or use the pen, whose lines join one drawing. They move, resize, turn and lock like a title
-- **Blur Box** — Hides a face or a number plate below it. It also covers the first and the last frame of its clip, and moves along when the clip below is cropped or turned. It does not follow what moves inside the video
-- **Colours** — A picker with gradients, Hex, RGB, CSS, HSL and HSB, an eyedropper, the main colours of the video and your saved ones. For titles it says if the words are easy to read there, and **Fix it** corrects them
-- **Effects** — The Effects panel, under View, repairs a clip or gives it a look: Fix faded colours, Light and colour, Sharpen, Steady, Warm film, Black and white, Sepia and Old tape. Point at one to try it, press **+** to keep it. Fix faded colours and Steady look at the whole clip once, while you go on working, and use the same correction from start to end. **Before and after** compares in the viewer. HDR videos cannot have effects
-- **Between clips** — Click the button where two clips meet, or drag Dissolve, Fade to black or Slide onto it, 0.1 to 2 seconds long. The sound fades across too. Only frames that you kept are used. A clip that is too short makes the join shorter, and the app says so
-- **Crop, Rotate and Black Borders** — Crop any clip with the handles, turn it in steps of 90 degrees, or let **Remove black borders** find the borders from several places in the clip. The crop is made before AI upscaling, so no time is spent on what is cut off
-- **Snapping** — Clips snap to the middle and the edges of the picture, and to the playhead and other clips in the timeline. Hold `Alt` to turn it off
-- **Movable Panels** — Drag Media, Export settings, Timeline and Queue to any side, make tabs, and resize them, by mouse or keyboard. View has the layouts Simple, Editing and Big timeline, and keeps one of your own
-- **AI Upscaling** — Neural super-resolution via Real-ESRGAN (2×, 4×, with three models)
-- **Enhancement Filters** — FFmpeg-powered noise reduction (`hqdn3d`) and edge sharpening (`unsharp`)
-- **Deinterlacing** — YADIF filter for fixing interlacing artifacts on old DAT/VOB/VHS-sourced video
-- **Honest AI Status** — AI options are disabled when Real-ESRGAN or a compatible GPU is missing, never replaced by a plain resize
-- **Damaged Sources** — Exports go on past damaged frames and keep picture and sound in sync. AI exports also list the damaged times
-- **Full-length Preview** — Every file plays from the timeline. Old formats are converted while you watch, never as a whole file first
-- **Upscale Preview** — Compare one frame before and after AI upscaling, before a long export
-- **Native-style File Browser** — Pick output directories without leaving the app
-- **Encode Queue** — FIFO job queue with live progress, speed and time left
-- **One-click Presets** — Web (720p), High Quality (1080p), 4K Master, GIF, Archive, and Audio-only
-- **Notifications** — Windows tells you when an export ends while you use another program
-- **Works Offline** — FFmpeg, the AI models, the fonts and all images are part of the installed app
-- **Projects** — Save cuts and export settings in a `.vforge` file. Unsaved work is offered again after a crash (desktop app)
-- **Keyboard Shortcuts** — Import, export, playback and every edit, see [Keyboard Shortcuts](#keyboard-shortcuts)
-- **Metadata Probe** — FFprobe integration for codec, resolution, FPS, and bitrate inspection
+**Edit**
+
+- **Cut and join.** Split, trim, delete and move clips, with undo. Videos of another size, shape or frame rate can be joined and are never stretched
+- **Layers.** Put videos, photos, logos and music on top of the main video. Move, resize, turn and fade them
+- **Photos.** JPG, PNG, WebP and BMP, for as long as you want. Transparent PNGs work on layers
+- **Text and shapes.** Titles in 17 fonts, also for Bengali and Hindi, with boxes, circles, arrows and a pen
+- **Blur box.** Hides a face or a number plate. It does not follow what moves inside the video
+- **Between clips.** Dissolve, Fade to black and Slide
+- **Shape and crop.** 16:9, 1:1, 9:16 and other ratios, crop, turn, and Remove black borders
+- **Projects.** Save your work in a `.vforge` file. Unsaved work is offered again after a crash (desktop app)
+
+**Repair and improve**
+
+- **Effects.** Fix faded colours, Light and colour, Sharpen, Steady, Warm film, Black and white, Sepia and Old tape. HDR videos cannot have effects
+- **AI upscale.** 2× or 4× with Real-ESRGAN on your graphics card, see [what it can and cannot do](#ai-upscaling)
+- **Old discs and tapes.** Deinterlace, reduce noise, and export damaged files with picture and sound in sync
+
+**Export**
+
+- **Formats.** MP4, MKV, MOV, WebM, AVI, FLV, 3GP, MPEG, GIF, MP3, WAV, AAC and FLAC
+- **Frame rate.** The same as the video, or 1 to 120. Frames are repeated or left out, never blended
+- **Queue.** Several exports with progress, speed and time left. Existing files are never overwritten
+- **The preview shows the export.** What you see in the editor is what you get
+
+**Works offline.** FFmpeg, the AI models and the fonts are part of the app.
+
+---
+
+## Limits
+
+- **AI cannot bring back lost detail.** It draws detail that looks likely. Faces, text and number plates can look sharper and still be wrong, so do not use it as proof of anything. Use **Preview upscale** first
+- **Only tested on Windows 11 with an NVIDIA card** (GeForce RTX 4060 Laptop GPU). AI upscale should also run on AMD and Intel cards with Vulkan, but nobody has checked it. Fast export needs NVIDIA. Without it, exports use the processor
+- **macOS and Linux are not tested**, and there is no download for them
+- **AI upscale is slow.** VideoForge measures your PC and asks before exports of more than 30 minutes
+- **The app is not code signed**, so Windows can warn about it or block it, see [If Windows blocks VideoForge](#if-windows-blocks-videoforge)
 
 ---
 
@@ -113,26 +124,36 @@ Real-ESRGAN NCNN Vulkan requires a Vulkan-compatible GPU. Without one, the AI op
 
 ## Install on Windows
 
-These steps are for version 2.0, which is not released yet. Until then, you can [run it from the source code](#quick-start).
-
-1. When 2.0 is released, download `VideoForge Setup 2.0.0.exe` from the [releases page](https://github.com/SoubhLance/VideoForge/releases).
-2. Optional: check the file. Run this in PowerShell in the download folder, and compare the result with the SHA-256 given with the download:
+1. Download `VideoForge.Setup.2.0.0.exe` from the [releases page](https://github.com/SoubhLance/VideoForge/releases). There is also `VideoForge.2.0.0.exe`, the portable version: it runs without installing, but it starts more slowly and shows no Windows notifications.
+2. Optional: check the file. Run this in PowerShell in the download folder, and compare the result with the SHA-256 on the releases page:
 
    ```powershell
-   Get-FileHash "VideoForge Setup 2.0.0.exe"
+   Get-FileHash "VideoForge.Setup.2.0.0.exe"
    ```
 3. Start the installer, choose a folder and finish. FFmpeg and the AI models are included, so nothing else is needed.
 4. Open **VideoForge** from the Start menu or the desktop. The first start can take up to a minute, because Windows checks new programs.
 
 To remove it, use **Settings > Apps > Installed apps**. Your exported videos stay in `Videos\VideoForge`. Do not install the app into that folder.
 
-**Updating from 1.0:** when 2.0 is released, install it over the old version. Version 1.0 kept its exports in an `outputs` folder inside its install folder. The installer moves them to `Videos\VideoForge` before it removes the old version, and never overwrites a file: a second `clip.mp4` becomes `clip_1.mp4`. If a video cannot be moved, the installer stops and the old version stays. Do not wait for the update to save your videos: while it runs, version 1.0 deletes files in `outputs` that are older than one hour.
+### Updating from 1.0
+
+**First copy everything out of the `outputs` folder of version 1.0.** While version 1.0 runs, it deletes files in there that are older than one hour, and removing it deletes the rest.
+
+Then install 2.0 over the old version. The installer moves what is still in `outputs` to `Videos\VideoForge` before it removes the old version, and never overwrites a file: a second `clip.mp4` becomes `clip_1.mp4`. If a video cannot be moved, the installer stops and the old version stays.
 
 ### If Windows blocks VideoForge
 
 **The app is not code signed yet.** Windows does not know who made it, so SmartScreen can show "Windows protected your PC" with an unknown publisher. Only continue if you downloaded it from the releases page above and the SHA-256 matches.
 
-**Smart App Control** in Windows 11 may block the installer, the app, or only a part of it, such as the FFmpeg that converts and plays videos. Then the app opens, but says "Windows may have blocked part of VideoForge". There is no "run anyway" for this. Please leave the protection on and wait for a signed version, or use VideoForge on another PC.
+**Smart App Control** in Windows 11 or a virus scanner may block the installer, the app, or only one of its programs. Then VideoForge says which one:
+
+| Program | What does not work without it |
+|---|---|
+| FFmpeg (`ffmpeg.exe`) | Opening and exporting videos |
+| FFprobe (`ffprobe.exe`) | Reading videos |
+| Real-ESRGAN (`realesrgan-ncnn-vulkan.exe`) | AI upscale. The rest still works |
+
+There is no "run anyway" for this. **Please leave the protection on.** Wait for a signed version, or use VideoForge on another PC. If VideoForge says that a program is missing or damaged, install it again.
 
 ---
 
@@ -168,7 +189,7 @@ npm run dev
 
 Open **http://localhost:3000** in your browser.
 
-To run the desktop app instead, use `npm run electron`. To build the Windows installer, use `npm run dist:installer`. It ends up in `dist/`. GitHub also builds it, installs it and tests it on every push to `main` and `v2.1`, and attaches it to the run.
+To run the desktop app instead, use `npm run electron`. To build the Windows installer and the portable app, use `npm run dist`. They end up in `dist/`. GitHub also builds it, installs it and tests it on every push to `main` and `v2.1`, and attaches it to the run.
 
 **Windows is supported. The macOS version is untested**, and its build only starts by hand.
 
@@ -194,17 +215,18 @@ VideoForge/
 ├── project-session.js     # The open project of the desktop app: save, open, recover
 ├── autosave.js            # Copies of unsaved work for after a crash
 ├── unfinished.js          # Remembers .part files until their export has ended
-├── processes.js           # Knows every running FFmpeg, FFprobe and AI process
+├── processes.js           # Knows every running FFmpeg, FFprobe and AI process, and says why one does not start
 ├── about.js               # Licenses and system info for the About popup
 ├── job-control.js         # Tracks and stops running processes
 ├── encoders.js            # NVENC test and encoder choice
 ├── preview.js             # Direct playback, on-demand conversion and timeline pictures
 ├── ai-tools.js            # Real-ESRGAN and FFmpeg downloads and file lists
-├── security.js            # Request checks and content policy
+├── security.js            # Request checks, content policy, and videos that are only lists of other files
 ├── effect-export.js       # FFmpeg filters for the effects
 ├── effect-study.js        # Looks at a whole clip, for Fix faded colours and Steady
 ├── preload.js             # Desktop bridge: import in place, folder dialog, history file
 ├── setup-tools.js         # Downloads Real-ESRGAN and FFmpeg into tools/
+├── make-licenses.js       # Writes the licenses of all npm packages into licenses/
 ├── package.json
 ├── public/
 │   ├── index.html         # Main UI — desktop shell layout
@@ -244,7 +266,7 @@ VideoForge/
 ├── build/                 # App icon, and the installer step that saves the exports of version 1.0
 ├── docs/                  # Pictures for this page
 ├── models/                # The Recommended AI model and the Real-ESRGAN licenses
-├── licenses/              # License and source notice of the bundled FFmpeg
+├── licenses/              # Source notice of the bundled FFmpeg, and the licenses of Electron and the npm packages
 ├── tools/                 # FFmpeg, Real-ESRGAN and its models (auto-installed)
 ├── uploads/                # Copies of imported files in browser mode (auto-cleaned)
 ├── outputs/                # Exports in browser mode (never auto-cleaned)
@@ -273,9 +295,9 @@ VideoForge/
 
 ---
 
-## AI Upscaling & Enhancement
+## AI Upscaling
 
-VideoForge integrates **Real-ESRGAN NCNN Vulkan** for GPU-accelerated upscaling:
+Real-ESRGAN enlarges every frame on your graphics card. It removes blocks and noise and draws clean edges. **It cannot bring back detail that was lost when the video was recorded or compressed.** What it adds is a guess. The **Look** decides how much of it you see: Natural keeps the most of the original.
 
 1. Run `node setup-tools.js` to download the portable binary and its models. The Recommended model is already in `models/`
 2. In the export settings, set **AI upscale** to 2× or 4×
@@ -380,6 +402,8 @@ The server only accepts connections from this computer. In the desktop app, ever
 
 ## Supported Formats
 
+**Pictures:** `.jpg` `.png` `.webp` `.bmp`
+
 **Input:** `.mp4` `.avi` `.mkv` `.mov` `.flv` `.webm` `.mpeg` `.mpg` `.3gp` `.dat` `.vob` `.mp3` `.wav` `.aac` `.flac`
 
 **Output:** `MP4` `AVI` `MKV` `MOV` `WebM` `FLV` `3GP` `MPEG` `GIF` `MP3` `WAV` `AAC` `FLAC`
@@ -405,7 +429,7 @@ DAT and VOB files (VCD/DVD) are auto-detected and decoded as raw video/audio str
 
 ## Roadmap
 
-- [x] Electron + NSIS packaged installer for Windows (`VideoForge Setup 2.0.0.exe`)
+- [x] Electron + NSIS packaged installer for Windows (`VideoForge.Setup.2.0.0.exe`)
 - [ ] macOS (untested, the build can be started by hand on GitHub)
 - [ ] Linux AppImage / Deb packaging (Coming Soon)
 - [ ] Batch conversion queue improvements
@@ -440,10 +464,20 @@ VideoForge is released under the **[MIT License](LICENSE)**. In short: you're fr
 Copyright (c) 2026 Soubhik Sadhu
 ```
 
-The Windows installer also contains FFmpeg as a separate program, under the **GNU GPL v3**. Its license, build details and source are in [licenses/ffmpeg-SOURCE.txt](licenses/ffmpeg-SOURCE.txt) and in **Help > About > Licenses**.
+The Windows app also contains the work of others. All license texts are in the installer and in **Help > Licenses**:
+
+| Part | License | Where |
+|---|---|---|
+| FFmpeg 9.0.2 and FFprobe | **GNU GPL v3**, separate programs | [Notice with the exact source](licenses/ffmpeg-SOURCE.txt) |
+| Real-ESRGAN, ncnn, libwebp, glslang | MIT, BSD 3-Clause and others | [models/THIRD-PARTY-LICENSES.txt](models/THIRD-PARTY-LICENSES.txt) |
+| AI models | BSD 3-Clause | [models/THIRD-PARTY-LICENSES.txt](models/THIRD-PARTY-LICENSES.txt) |
+| `vcomp140.dll` | Microsoft, not open source | [models/THIRD-PARTY-LICENSES.txt](models/THIRD-PARTY-LICENSES.txt) |
+| Fonts | SIL Open Font License 1.1 | `public/fonts/` |
+| Electron | MIT, with Chromium and Node.js | [licenses/electron-LICENSE.txt](licenses/electron-LICENSE.txt) |
+| npm packages | MIT, ISC, BSD 3-Clause | [licenses/packages-LICENSES.txt](licenses/packages-LICENSES.txt) |
 
 ---
 
 ## Acknowledgments
 
-Built on [FFmpeg](https://ffmpeg.org/) and [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD 3-Clause). The license notices are in [models/THIRD-PARTY-LICENSES.txt](models/THIRD-PARTY-LICENSES.txt). The font is [Hanken Grotesk](public/fonts/OFL-LICENSE.txt) (SIL Open Font License).
+Built on [FFmpeg](https://ffmpeg.org/), [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) and [Electron](https://www.electronjs.org/). The font of the app is [Hanken Grotesk](public/fonts/OFL-LICENSE.txt) (SIL Open Font License).

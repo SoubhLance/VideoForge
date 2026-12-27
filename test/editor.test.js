@@ -426,6 +426,17 @@ test('a clip goes to a layer and back, each as one step, and a locked layer refu
     assert.deepEqual(rows(), [second, `main ${first}`]);
 });
 
+test('a selected clip of the main video always has Properties, and they stay until another video is opened', async () => {
+    const { editor } = await openEditor();
+    assert.equal(editor.hasProperties, false);
+    editor.select(editor.clips[0].id);
+    assert.equal(editor.hasProperties, true);
+    editor.select(null);
+    assert.equal(editor.hasProperties, true);
+    editor.close();
+    assert.equal(editor.hasProperties, false);
+});
+
 test('a preset keeps the look of AI upscale', () => {
     const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
     const part = app.slice(app.indexOf('const PRESETS'), app.indexOf('function presetsPage'));

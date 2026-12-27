@@ -72,7 +72,7 @@ test('playback that hangs just before the end stops', async () => {
 
 test('the message tells a blocked player from a file that cannot be shown', async () => {
     for (const [error, expected] of [
-        [Object.assign(new Error('x'), { blocked: true }), 'Windows may have blocked part of VideoForge. '],
+        [Object.assign(new Error('Windows blocked FFmpeg (ffmpeg.exe).'), { blocked: true }), 'Windows blocked FFmpeg (ffmpeg.exe). '],
         [new Error('x'), 'There is no preview for this file. You can still export it.'],
     ]) {
         const { player, page, elements } = openPlayer();

@@ -19,6 +19,7 @@ function checkTools(context) {
     const files = [
         ...['realesr-general-x4v3.param', 'realesr-general-x4v3.bin', 'THIRD-PARTY-LICENSES.txt'].map(name => `models/${name}`),
         ...(context.electronPlatformName === 'win32' ? [...Object.keys(FFMPEG.files), 'ffmpeg-SOURCE.txt', EXE_NAME, 'vcomp140.dll'].map(name => `tools/${name}`) : []),
+        ...['electron-LICENSE.txt', 'packages-LICENSES.txt'].map(name => `licenses/${name}`),
     ];
     const missing = [...files.filter(name => !isFilled(path.join(dir, name))), ...missingModels(path.join(dir, 'tools'))];
     if (missing.length) throw new Error(`The packaged app has no ${missing.join(', ')}. Run "node setup-tools.js" first.`);

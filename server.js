@@ -11,7 +11,7 @@ const paths = require('./paths');
 const storage = require('./storage');
 const settings = require('./settings');
 const control = require('./job-control');
-const { createGuard } = require('./security');
+const { createGuard, isFileList } = require('./security');
 const { LABELS, findWorkingEncoders, chooseEncoders, encoderOptions } = require('./encoders');
 const { TIMELINE_FRAMES, directPlayType, sendPreview, timelineFrame, editPicture, soundWave, previewSize } = require('./preview');
 const previewCopy = require('./preview-copy');
@@ -243,6 +243,8 @@ function addJob(id, originalName, inputPath) {
     jobs.set(id, { id, originalName, inputPath, inputExt, status: 'uploaded', progress: 0, stage: '' });
 }
 
+const NOT_A_VIDEO = 'This is not a video. It is a list that points to other files, so VideoForge does not open it.';
+
 /**
  * Desktop import: read the user's file where it is. Nothing in the app writes to
  * or deletes job.inputPath, and cleanup only looks inside the work folders.
@@ -254,6 +256,7 @@ function importFile(filePath) {
     if (!ALLOWED_EXTS.includes(ext)) throw new Error(images.whyNot(ext) || `Unsupported format: ${ext || 'none'}`);
     const stat = fs.statSync(filePath, { throwIfNoEntry: false });
     if (!stat || !stat.isFile()) throw new Error('File not found');
+    if (!images.isImage(ext) && isFileList(filePath)) throw new Error(NOT_A_VIDEO); // for pictures see image-copy.js
     if (APP_DIRS.some(dir => storage.isInside(filePath, dir))) {
         throw new Error('This file is in a temporary folder that VideoForge cleans. Move it to another folder first.');
     }
@@ -269,6 +272,10 @@ function importFile(filePath) {
 app.post('/api/upload', upload.single('video'), (req, res) => {
     if (!req.file) {
         return res.status(400).json({ error: 'No file uploaded' });
+    }
+    if (!images.isImage(path.extname(req.file.originalname).toLowerCase()) && isFileList(req.file.path)) {
+        fs.rmSync(req.file.path, { force: true }); // our own copy
+        return res.status(400).json({ error: NOT_A_VIDEO });
     }
     const fileId = path.basename(req.file.filename, path.extname(req.file.filename));
     const ext = path.extname(req.file.originalname).toLowerCase();
@@ -324,7 +331,7 @@ app.get('/api/preview/:id', async (req, res) => {
         if (!res.closed) await sendPreview(job, source, from, ffmpegBinary, res);
     } catch (err) {
         console.error('[Preview] Could not read the file:', err.message);
-        res.status(500).json({ error: 'No preview for this file' });
+        res.status(500).json(err.blocked ? { error: err.message, blocked: true } : { error: 'No preview for this file' });
     }
 });
 
@@ -798,7 +805,7 @@ app.get('/api/probe/:id', (req, res) => {
     ffmpeg.ffprobe(inputPath, (err, metadata) => {
         if (err) {
             console.error(`[ProbeError] Failed to probe file ${req.params.id}:`, err.message);
-            return res.status(500).json({ error: 'Failed to analyze video file metadata.' });
+            return res.status(500).json(err.blocked ? { error: err.message, blocked: true } : { error: 'Failed to analyze video file metadata.' });
         }
 
         job.playType = directPlayType(metadata);
@@ -853,7 +860,7 @@ async function probeImage(job, res) {
 
 // ─── GET /api/ai-status ─────────────────────────────────────────────
 app.get('/api/ai-status', (req, res) => {
-    res.json({ ...aiStatus, ffmpegFound, encoders: encoders && encoders.map(name => LABELS[name]) });
+    res.json({ ...aiStatus, blocked: { ffmpeg: processes.problemOf('ffmpeg') || processes.problemOf('ffprobe'), ai: processes.problemOf('realesrgan-ncnn-vulkan') }, ffmpegFound, encoders: encoders && encoders.map(name => LABELS[name]) });
 });
 
 // Check again, for example after installing AI or a graphics driver
@@ -1364,6 +1371,8 @@ async function runJob(job, partPath, encode) {
 /** What went wrong, in words for the user. FFmpeg's own message stays in errorDetail. */
 function plainReason(message = '', { inputPath, outputFormat, joined }, lastLines) {
     const text = `${message}\n${lastLines}`;
+    const blocked = processes.findProblem(text);
+    if (blocked) return blocked;
     if (/no space left|not enough space|ENOSPC/i.test(text)) return 'The disk is full. Free some space or choose another export folder.';
     if (/permission denied|access is denied|EACCES|EPERM/i.test(text)) return 'Windows does not let VideoForge read the source file or write to the export folder.';
     const gone = joined?.find(file => !fs.existsSync(file.inputPath));

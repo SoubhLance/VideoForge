@@ -54,7 +54,7 @@ const properties = {
     // ─── Show ───────────────────────────────────────────────────────
     render() {
         const { chosen } = editor;
-        const isShown = editor.ready && chosen && (editor.layered || chosen.item.effects);
+        const isShown = editor.ready && chosen;
         $('propEmpty').hidden = Boolean(isShown || editor.chosenJoin);
         $('propBody').hidden = !isShown;
         if (isShown) {

@@ -152,7 +152,7 @@ async function detectGpu(exePath) {
 }
 
 function checkProblem(test, code, timedOut) {
-    if (test.startError) return `Real-ESRGAN could not start (${test.startError.message}).`;
+    if (test.startError) return test.startError.blocked ? test.startError.message : `Real-ESRGAN could not start (${test.startError.message}).`;
     if (timedOut) return `the check did not finish in ${Math.round(limits.gpuCheckMs / 1000)} seconds.`;
     if (code === 0xC0000135) return 'a Windows file such as vulkan-1.dll is missing. Update the graphics driver.';
     const failed = test.output.match(/^.*failed.*$/m);
@@ -873,7 +873,7 @@ function createEnlarger(job, options, { gpu = createLock(), session = { closed: 
             const maker = run(job, ffmpegPath, ['-y', '-v', 'error', '-nostats', '-f', 'image2pipe', '-c:v', 'png', '-i', 'pipe:0', '-vf', piece.shape.filters.join(','),
                 '-fps_mode', 'passthrough', '-c:v', 'rawvideo', '-f', 'rawvideo', output], { stdio: ['pipe', 'pipe', 'pipe'] });
             maker.proc.stdin.on('error', () => {}); // reported by its exit code
-            maker.failed = maker.done.then((code) => { throw new Error(`Making a layer failed: ${lastLine(maker.output) || `exit code ${code}`}`); });
+            maker.failed = maker.done.then((code) => { throw new Error(`Making a layer failed: ${maker.startError?.message || lastLine(maker.output) || `exit code ${code}`}`); });
             maker.failed.catch(() => {});
             session.processes.push(maker);
             const ended = maker.done;
